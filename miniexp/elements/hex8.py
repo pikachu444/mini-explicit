@@ -272,7 +272,7 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         dt_old: f_t,
         cfl: f_t,
         dt_min_buf: wp.array(dtype=f_t),
-        energy_buf: wp.array(dtype=f_t),
+        energy_buf: wp.array(dtype=wp.float64),
         status_buf: wp.array(dtype=wp.int32),
     ):
         e = wp.tid()
@@ -477,9 +477,9 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         wp.atomic_add(f, n7, f7)
 
         if dt_old > f_t(0.0):
-            wp.atomic_add(energy_buf, 0, dE_int)
+            wp.atomic_add(energy_buf, 0, wp.float64(dE_int))
             if has_hg:
-                wp.atomic_add(energy_buf, 1, dE_hg)
+                wp.atomic_add(energy_buf, 1, wp.float64(dE_hg))
 
         # 8. Courant stable time step with bulk-viscosity & coupled damped HG bound (H1/H2 fix)
         b_eff = prop_p.q2_lin

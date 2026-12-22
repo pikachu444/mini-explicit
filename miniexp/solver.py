@@ -17,18 +17,27 @@ Per-cycle sequence (OpenCourant RESOL):
   2. External concentrated loads & penalty contact forces
   3. Element block internal forces, Courant dt_min, internal/hourglass energy increments
   4. Read back scalar dt (and status flag) ONLY
+  4b. Output triggers (energy history CSV, VTK .vtu/.pvd) — synchronized at exact time t
+      so x, stress, plastic strain, IE, HG, W_ext, and W_rwall match with zero 1-step lag
   5. Nodal acceleration a = f / m and fixed-DOF boundary conditions
   6. Kinematic constraints (rigid walls, tied constraints)
   7. Leapfrog update: v += 0.5 * (dt_old + dt) * a; x += dt * v; accumulate external work
-  8. Output triggers (energy history CSV, VTK .vtu/.pvd)
 
-After the loop reaches t_end, one final internal-force evaluation is executed at
-(x(t_end), v(t_end+dt/2)) using dt_old (without advancing x/v) so stress, plastic
-strain, internal/hourglass energy, and inversion status strictly match t_end.
+After the loop reaches t_end (or terminates early due to max_cycles), one final
+internal-force evaluation is executed at (x(t), v(t-dt_old/2)) using dt_old
+(without advancing x/v) so stress, plastic strain, internal/hourglass energy,
+and inversion status strictly match final_time.
 
-Note on velocity timing: leapfrog stores velocity at staggered time t + dt/2.
+Note on velocity timing: leapfrog stores velocity at staggered time t - dt_old/2
+at Step 4b and final synchronization (and advances it to t + dt/2 during Step 7).
 Kinetic energy and momentum diagnostics use the stored staggered velocity (and
 external work uses the exact displacement increment dx = dt * v_new).
+
+Status codes:
+  - STATUS_OK = 0 (completed normally to t_end)
+  - STATUS_INVERSION = 1 (element inversion/failure; returned if abort_on_inversion=False)
+  - STATUS_DT_COLLAPSE = 2 (diagnostic code recorded on solver.last_status_code before raising RuntimeError)
+  - STATUS_MAX_CYCLES = 3 (early stop due to max_cycles before reaching t_end)
 """
 
 from dataclasses import dataclass, field
@@ -36,6 +45,7 @@ import functools
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+import warnings
 
 import numpy as np
 import warp as wp
@@ -44,6 +54,11 @@ from miniexp.elements import get_element_handler
 from miniexp.io.vtk import EnergyHistory, VtkWriter
 from miniexp.model import ElementBlock, Model, OutputRequest
 from miniexp.precision import Precision, get_precision, select_device
+
+STATUS_OK = 0
+STATUS_INVERSION = 1
+STATUS_DT_COLLAPSE = 2
+STATUS_MAX_CYCLES = 3
 
 
 @functools.lru_cache(maxsize=4)
@@ -78,12 +93,12 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         load_forces: wp.array(dtype=vec3_t),
         v: wp.array(dtype=vec3_t),
         dt: f_t,
-        energy_buf: wp.array(dtype=f_t),
+        energy_buf: wp.array(dtype=wp.float64),
     ):
         tid = wp.tid()
         nid = load_nodes[tid]
         dw = wp.dot(load_forces[tid], v[nid]) * dt
-        wp.atomic_add(energy_buf, 2, dw)
+        wp.atomic_add(energy_buf, 2, wp.float64(dw))
 
     @wp.kernel
     def project_bc_velocity(
@@ -230,10 +245,13 @@ class RunResult:
     energy_history: EnergyHistory
     vtk_pvd_path: Optional[Path] = None
     energy_csv_path: Optional[Path] = None
-    status_code: int = 0
+    status_code: int = STATUS_OK
     terminated_by_max_cycles: bool = False
+    reached_t_end: bool = True
+    termination_reason: str = "completed"
     cell_blocks: List[tuple[str, np.ndarray]] = field(default_factory=list)
     cell_fields: Dict[str, np.ndarray] = field(default_factory=dict)
+    rwall_impulses: Dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
 
 class Solver:
@@ -284,8 +302,10 @@ class Solver:
 
         # Scalar buffers on device (diagnostics always float64)
         self.dt_min_buf = wp.zeros(1, dtype=wp_f, device=self.device)
-        # energy_buf[0] = internal energy, [1] = hourglass energy, [2] = external work
-        self.energy_buf = wp.zeros(3, dtype=wp_f, device=self.device)
+        # energy_buf (always float64 to avoid drift in float32 runs):
+        #   [0] = internal energy, [1] = hourglass energy, [2] = external work,
+        #   [3] = rigid wall normal work, [4] = rigid wall friction work
+        self.energy_buf = wp.zeros(5, dtype=wp.float64, device=self.device)
         self.ke_buf = wp.zeros(1, dtype=wp.float64, device=self.device)
         self.mom_buf = wp.zeros(1, dtype=wp.vec3d, device=self.device)
         # status_buf[0] = error flag (0=ok, 1=inversion), [1] = min failing global elem id
@@ -345,8 +365,10 @@ class Solver:
             device=self.device,
         )
 
+        self.last_status_code: int = STATUS_OK
         # Initialize rigid walls (M1) if present
         self.rwall_states: List[Any] = []
+        self._rwall_v_ref: Optional[wp.array] = None
         if model.rigid_walls:
             from miniexp.contact.rwall import RigidWallHandler
 
@@ -354,6 +376,29 @@ class Solver:
                 self.rwall_states.append(
                     RigidWallHandler(rw, self.num_nodes, self.device, self.prec)
                 )
+            if len(self.rwall_states) > 1:
+                self._rwall_v_ref = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
+            # Warn on sequential Gauss-Seidel ordering dependence for multiple non-orthogonal walls
+            if len(model.rigid_walls) > 1:
+                for i in range(len(model.rigid_walls)):
+                    rw_i = model.rigid_walls[i]
+                    ni = np.asarray(rw_i.normal, dtype=np.float64)
+                    ni = ni / np.linalg.norm(ni)
+                    si = None if rw_i.node_indices is None else set(rw_i.node_indices.tolist())
+                    for j in range(i + 1, len(model.rigid_walls)):
+                        rw_j = model.rigid_walls[j]
+                        nj = np.asarray(rw_j.normal, dtype=np.float64)
+                        nj = nj / np.linalg.norm(nj)
+                        dot_ij = float(np.dot(ni, nj))
+                        if abs(dot_ij) > 1e-6:
+                            sj = None if rw_j.node_indices is None else set(rw_j.node_indices.tolist())
+                            if si is None or sj is None or bool(si & sj):
+                                warnings.warn(
+                                    f"Multiple non-orthogonal rigid walls (ids {rw_i.wall_id}, {rw_j.wall_id}) "
+                                    f"share slave nodes; sequential projection is Gauss-Seidel order-dependent.",
+                                    UserWarning,
+                                    stacklevel=2,
+                                )
 
     def compute_kinetic_energy(self) -> float:
         self.ke_buf.zero_()
@@ -387,6 +432,8 @@ class Solver:
             "hourglass_energy": float(eb[1]),
             "external_work": float(eb[2]),
             "initial_energy": initial_energy,
+            "rwall_normal_work": float(eb[3]),
+            "rwall_friction_work": float(eb[4]),
         }
 
     def _collect_cell_fields(self) -> Dict[str, np.ndarray]:
@@ -483,10 +530,12 @@ class Solver:
         )
 
         frame_idx = 0
+        last_vtk_cycle = -1
         next_vtk_t = float(out.dt_vtk) if out.dt_vtk and out.dt_vtk > 0.0 else None
         next_hist_t = float(out.dt_history) if out.dt_history and out.dt_history > 0.0 else None
         if vtk_writer is not None:
             self._write_vtk_snapshot(vtk_writer, frame_idx, 0.0)
+            last_vtk_cycle = 0
             frame_idx += 1
 
         t = 0.0
@@ -550,15 +599,39 @@ class Solver:
             else:
                 dt = step_dt_cap
 
+            # 4b. Synchronized intermediate outputs (at exact time t, BEFORE advancing x/v):
+            #     element stress, plastic strain, IE, HG, x, W_ext, and W_rwall all correspond to t.
+            if cycle > 0:
+                record_hist = False
+                if next_hist_t is not None and t >= next_hist_t - t_tol:
+                    record_hist = True
+                    while next_hist_t <= t + t_tol:
+                        next_hist_t += float(out.dt_history)
+                elif self.config.energy_log_every > 0 and (cycle % self.config.energy_log_every == 0):
+                    record_hist = True
+
+                if record_hist:
+                    history.append(**self._read_energies(initial_energy, cycle, t, dt_old))
+
+                if vtk_writer is not None and next_vtk_t is not None and t >= next_vtk_t - t_tol:
+                    if t < t_end - t_tol:
+                        self._write_vtk_snapshot(vtk_writer, frame_idx, t)
+                        last_vtk_cycle = cycle
+                        frame_idx += 1
+                    while next_vtk_t <= t + t_tol:
+                        next_vtk_t += float(out.dt_vtk)
+
             if not math.isfinite(dt) or dt < out.dt_min_abort or dt <= 0.0:
-                status_code = 2
+                status_code = STATUS_DT_COLLAPSE
+                self.last_status_code = STATUS_DT_COLLAPSE
                 raise RuntimeError(
                     f"Non-positive or collapsed time step dt={dt!r} at cycle={cycle}, t={t:.6e}"
                 )
             if t + dt > t_end:
                 dt = t_end - t
             if not (t + dt > t):
-                status_code = 2
+                status_code = STATUS_DT_COLLAPSE
+                self.last_status_code = STATUS_DT_COLLAPSE
                 raise RuntimeError(
                     f"Time step dt={dt!r} cannot advance time t={t:.6e} within float64 precision"
                 )
@@ -573,8 +646,20 @@ class Solver:
 
             # 6. Kinematic constraints (rigid walls; tied in M11)
             dt_half = 0.5 * (dt_old + dt)
+            if self._rwall_v_ref is not None:
+                wp.copy(self._rwall_v_ref, self.v)
             for rw in self.rwall_states:
-                rw.apply(self.x, self.v, self.a, self.mass, self.bc_mask, dt_half, dt, self.energy_buf)
+                rw.apply(
+                    self.x,
+                    self.v,
+                    self.a,
+                    self.mass,
+                    self.bc_mask,
+                    dt_half,
+                    dt,
+                    self.energy_buf,
+                    v_ref=self._rwall_v_ref,
+                )
 
             # 7. Leapfrog integration
             wp.launch(
@@ -597,29 +682,10 @@ class Solver:
             dt_old = dt
             cycle += 1
 
-            # 8. Output triggers
-            record_hist = False
-            if next_hist_t is not None and t >= next_hist_t - t_tol:
-                record_hist = True
-                while next_hist_t <= t + t_tol:
-                    next_hist_t += float(out.dt_history)
-            elif self.config.energy_log_every > 0 and (cycle % self.config.energy_log_every == 0):
-                record_hist = True
-
-            if record_hist:
-                history.append(**self._read_energies(initial_energy, cycle, t, dt))
-
-            if vtk_writer is not None and next_vtk_t is not None and t >= next_vtk_t - t_tol:
-                if t < t_end - t_tol:
-                    self._write_vtk_snapshot(vtk_writer, frame_idx, t)
-                    frame_idx += 1
-                while next_vtk_t <= t + t_tol:
-                    next_vtk_t += float(out.dt_vtk)
-
         # Final synchronization pass (M1-01 fix): evaluate element stress, state,
         # internal/hourglass energy, and inversion status for the final increment dt_old
         # at final (x, v), WITHOUT advancing coordinates or velocities again.
-        if cycle > 0 and self.block_states and status_code == 0:
+        if cycle > 0 and self.block_states and status_code == STATUS_OK:
             wp.launch(
                 z_kern,
                 dim=self.num_nodes,
@@ -642,6 +708,16 @@ class Solver:
             if st != 0:
                 status_code = st
 
+        reached_t_end = t >= t_end - t_tol
+        if status_code == STATUS_OK and terminated_by_max_cycles and not reached_t_end:
+            status_code = STATUS_MAX_CYCLES
+            termination_reason = "max_cycles"
+        elif status_code == STATUS_INVERSION:
+            termination_reason = "element_inversion"
+        else:
+            termination_reason = "completed"
+        self.last_status_code = status_code
+
         # Record final energy sample cleanly (replace if already logged at final cycle)
         final_energies = self._read_energies(initial_energy, cycle, t, dt_old)
         if history.records and history.records[-1].cycle == cycle:
@@ -651,13 +727,16 @@ class Solver:
         pvd_path: Optional[Path] = None
         csv_path: Optional[Path] = None
         if vtk_writer is not None:
-            if not vtk_writer._frames or abs(vtk_writer._frames[-1][0] - t) > t_tol:
+            if last_vtk_cycle != cycle:
                 self._write_vtk_snapshot(vtk_writer, frame_idx, t)
             pvd_path = vtk_writer.write_pvd()
             csv_path = history.write_csv(Path(out.output_dir) / "energy.csv")  # type: ignore[arg-type]
 
         cell_blocks = [(b.elem_type, b.conn) for b in self.element_blocks]
         cell_fields = self._collect_cell_fields()
+        rwall_impulses = {
+            rw.rw.wall_id: rw.get_reaction_impulses() for rw in self.rwall_states
+        }
 
         return RunResult(
             cycles=cycle,
@@ -673,6 +752,9 @@ class Solver:
             energy_csv_path=csv_path,
             status_code=status_code,
             terminated_by_max_cycles=terminated_by_max_cycles,
+            reached_t_end=reached_t_end,
+            termination_reason=termination_reason,
             cell_blocks=cell_blocks,
             cell_fields=cell_fields,
+            rwall_impulses=rwall_impulses,
         )

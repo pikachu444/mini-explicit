@@ -233,6 +233,7 @@ class Model:
 
     def __init__(self, title: str = "miniexp_model") -> None:
         self.title = title
+        self.units: Tuple[str, str, str] = ("kg", "m", "s")
         self._nodes: List[np.ndarray] = []
         self._node_ids: Optional[np.ndarray] = None
         self.materials: Dict[int, Material] = {}
@@ -424,7 +425,7 @@ class Model:
         friction: float = 0.0,
         node_indices: Optional[Sequence[int] | np.ndarray] = None,
         radius: Optional[float] = None,
-        wall_id: int = 1,
+        wall_id: Optional[int] = None,
     ) -> None:
         p0 = np.asarray(origin, dtype=np.float64)
         n_vec = np.asarray(normal, dtype=np.float64)
@@ -443,6 +444,12 @@ class Model:
             nidx: Optional[np.ndarray] = raw.astype(np.int32, copy=True)
         else:
             nidx = None
+        if wall_id is None:
+            assigned_id = (max((rw.wall_id for rw in self.rigid_walls), default=0) + 1)
+        else:
+            assigned_id = int(wall_id)
+            if any(rw.wall_id == assigned_id for rw in self.rigid_walls):
+                raise ValueError(f"Duplicate RigidWall wall_id={assigned_id}")
         self.rigid_walls.append(
             RigidWall(
                 origin=(float(p0[0]), float(p0[1]), float(p0[2])),
@@ -450,7 +457,7 @@ class Model:
                 friction=float(friction),
                 node_indices=nidx,
                 radius=radius,
-                wall_id=wall_id,
+                wall_id=assigned_id,
             )
         )
 
@@ -581,7 +588,11 @@ class Model:
             if not (math.isfinite(ld.fx) and math.isfinite(ld.fy) and math.isfinite(ld.fz)):
                 raise ValueError("ConcentratedLoad components must be finite")
 
+        seen_wids: set[int] = set()
         for rw in self.rigid_walls:
+            if rw.wall_id in seen_wids:
+                raise ValueError(f"Duplicate RigidWall wall_id={rw.wall_id}")
+            seen_wids.add(rw.wall_id)
             if rw.node_indices is not None:
                 _validate_node_indices(rw.node_indices, n_nodes, f"RigidWall({rw.wall_id})")
             if rw.radius is not None and (not math.isfinite(rw.radius) or rw.radius <= 0.0):

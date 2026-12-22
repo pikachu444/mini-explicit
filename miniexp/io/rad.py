@@ -11,27 +11,38 @@
 
 """Minimal strict Radioss `.rad` starter (`_0000.rad`) & engine (`_0001.rad`) reader.
 
+Unit policy:
+  - `/BEGIN` is required and strictly validated (case-sensitive). Only SI units
+    `(kg, m, s)` with identical input and work units are supported; non-SI unit
+    conversion is a separate future requirement and raises `ValueError`.
+
 Supported Starter keywords (strictly validated; unsupported non-default options raise):
-  - /BEGIN, /END, /TITLE
+  - /BEGIN (SI `kg m s` input and work units only), /END, /TITLE
   - /NODE
   - /BRICK/<part_id>
   - /PART/<part_id>
   - /PROP/SOLID/<prop_id>, /PROP/TYPE14/<prop_id>
-      Columns on card 3: qa (quad bulk visc), qb (lin bulk visc), h (optional HG visc).
-      Note: Isolid=24 approximates Radioss HEPH with mini-explicit's combined FB HG control.
+      Card 2 allowlist: Isolid in (0, 1, 24), Ismstr in (0, 2); all other flags
+      (Iale, Icpre, Itetra10, Inpts, Itetra4, Iframe, Dn) must be 0/blank.
+      Card 3 (optional): qa (quad bulk visc >= 0), qb (lin bulk visc >= 0),
+      h (optional HG visc >= 0); lambda_v/mu_v must be 0. Cards 4+ rejected.
+      Note: Isolid=24 approximates Radioss HEPH with mini-explicit's combined FB HG
+      control (not true HEPH). Isolid=14 (full integration HA8) is NOT supported.
   - /MAT/LAW1/<mat_id>, /MAT/ELAST/<mat_id>
   - /MAT/LAW2/<mat_id>, /MAT/PLAS_JOHNS/<mat_id>
       (Default isotropic JC plastic-rate form only; Iflag/VP/thermal options rejected.)
   - /GRNOD/NODE/<id>, /GRNOD/PART/<id>
   - /INIVEL/TRA/<id> (and /INIVEL)
-  - /BCS/<id> (global frame skew_id=0 only)
+  - /BCS/<id> (global frame skew_id=0, translational DOFs only; non-zero rot_code rejected)
   - /RWALL/PLANE/<id> (stationary plane, Slide=0 or 2, d=0, grnd_ID2=0)
 
-Supported Engine keywords:
-  - /RUN/<name>/<num> (required, finite positive Tstop)
+Supported Engine keywords (strict allowlist; unsupported keywords raise `ValueError`):
+  - /RUN/<name>[/<num>] (required, finite positive Tstop)
   - /ANIM/DT (Tstart=0, positive Tfreq)
   - /TFILE (positive Tfreq)
-  - /DT, /DT/NODA (reads scale factor; non-zero Tmin rejected or ignored with warning)
+  - /DT (exact keyword only, scale factor in (0, 1], Tmin must be 0; /DT/* subtypes rejected)
+  - /PRINT or /PRINT/<int> (diagnostic console frequency only)
+  - /END
 """
 
 from __future__ import annotations
@@ -40,7 +51,6 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
-import warnings
 
 import numpy as np
 
@@ -94,7 +104,11 @@ def _parse_row_floats(line: str, count: int, width: int = 20, *, ctx: str = "") 
         return [_parse_float(toks[0], ctx=ctx)]
 
     # If line contains packed adjacent fixed-width fields (no whitespace boundary), slice strictly.
-    if len(line) > width and len(toks) < count:
+    if len(line) > width and (len(toks) < count or any(len(t) > width for t in toks)):
+        if len(line) > count * width and line[count * width :].strip():
+            raise ValueError(
+                f"Unexpected trailing fields beyond {count}x{width} chars in {ctx}: {line!r}"
+            )
         fields = [line[i * width : (i + 1) * width] for i in range(count)]
         # Verify fixed-width fields are individually valid single tokens
         vals: List[float] = []
@@ -107,8 +121,28 @@ def _parse_row_floats(line: str, count: int, width: int = 20, *, ctx: str = "") 
             vals.append(_parse_float(fs, ctx=ctx) if fs else 0.0)
         if all_ok:
             return vals
+        raise ValueError(f"Malformed fixed-width float row in {ctx}: {line!r}")
 
     # Check if fixed-width slicing produces clean non-cut tokens matching right-aligned columns
+    # Packed adjacent fixed-width integer fields (no whitespace boundary)
+    if len(line) > width and (len(toks) < count or any(len(t) > width for t in toks)):
+        if len(line) > count * width and line[count * width :].strip():
+            raise ValueError(
+                f"Unexpected trailing fields beyond {count}x{width} chars in {ctx}: {line!r}"
+            )
+        fields = [line[i * width : (i + 1) * width] for i in range(count)]
+        vals: List[int] = []
+        all_ok = True
+        for f in fields:
+            fs = f.strip()
+            if len(fs.split()) > 1:
+                all_ok = False
+                break
+            vals.append(_parse_int(fs, ctx=ctx) if fs else 0)
+        if all_ok:
+            return vals
+        raise ValueError(f"Malformed fixed-width int row in {ctx}: {line!r}")
+
     if len(line) >= width:
         cuts_token = any(
             (i + 1) * width < len(line)
@@ -117,6 +151,10 @@ def _parse_row_floats(line: str, count: int, width: int = 20, *, ctx: str = "") 
             for i in range(count)
         )
         if not cuts_token:
+            if len(line) > count * width and line[count * width :].strip():
+                raise ValueError(
+                    f"Unexpected trailing fields beyond {count}x{width} chars in {ctx}: {line!r}"
+                )
             fields = [line[i * width : (i + 1) * width] for i in range(count)]
             if all(len(f.strip().split()) <= 1 for f in fields):
                 return [_parse_float(f, ctx=ctx) for f in fields]
@@ -136,6 +174,25 @@ def _parse_row_ints(line: str, count: int, width: int = 10, *, ctx: str = "") ->
             raise ValueError(f"Expected 1 int in {ctx}, got {len(toks)}: {line!r}")
         return [_parse_int(toks[0], ctx=ctx)]
 
+    # Packed adjacent fixed-width integer fields (no whitespace boundary)
+    if len(line) > width and (len(toks) < count or any(len(t) > width for t in toks)):
+        if len(line) > count * width and line[count * width :].strip():
+            raise ValueError(
+                f"Unexpected trailing fields beyond {count}x{width} chars in {ctx}: {line!r}"
+            )
+        fields = [line[i * width : (i + 1) * width] for i in range(count)]
+        vals: List[int] = []
+        all_ok = True
+        for f in fields:
+            fs = f.strip()
+            if len(fs.split()) > 1:
+                all_ok = False
+                break
+            vals.append(_parse_int(fs, ctx=ctx) if fs else 0)
+        if all_ok:
+            return vals
+        raise ValueError(f"Malformed fixed-width int row in {ctx}: {line!r}")
+
     if len(line) >= width:
         cuts_token = any(
             (i + 1) * width < len(line)
@@ -144,6 +201,10 @@ def _parse_row_ints(line: str, count: int, width: int = 10, *, ctx: str = "") ->
             for i in range(count)
         )
         if not cuts_token:
+            if len(line) > count * width and line[count * width :].strip():
+                raise ValueError(
+                    f"Unexpected trailing fields beyond {count}x{width} chars in {ctx}: {line!r}"
+                )
             fields = [line[i * width : (i + 1) * width] for i in range(count)]
             if all(len(f.strip().split()) <= 1 for f in fields):
                 return [_parse_int(f, ctx=ctx) for f in fields]
@@ -241,6 +302,9 @@ def _split_blocks(text: str) -> List[Tuple[str, int, List[Tuple[int, str]]]]:
 @dataclass
 class _RadState:
     source_name: str = ""
+    has_begin: bool = False
+    has_title: bool = False
+    begin_runname: str = ""
     model: Model = field(default_factory=Model)
     nodes: List[Tuple[int, float, float, float]] = field(default_factory=list)
     bricks: List[Tuple[int, int, List[int]]] = field(default_factory=list)
@@ -262,12 +326,61 @@ def _ctx(st: _RadState, hdr: List[str], lineno: int) -> str:
     return f"{st.source_name}:{lineno} /{'/'.join(hdr)}"
 
 
+def _parse_unit_triple(line: str, *, ctx: str) -> Tuple[str, str, str]:
+    """Parse 3 Radioss unit strings from a %20s%20s%20s fixed-width or whitespace line."""
+    if not line.strip():
+        raise ValueError(f"Empty unit specification line in {ctx}")
+    if len(line) >= 40:
+        cuts = any(
+            idx < len(line) and not line[idx - 1].isspace() and not line[idx].isspace()
+            for idx in (20, 40)
+        )
+        if not cuts:
+            fields = [line[0:20].strip(), line[20:40].strip(), line[40:60].strip()]
+            if all(f and len(f.split()) == 1 for f in fields) and not line[60:].strip():
+                return (fields[0], fields[1], fields[2])
+    toks = line.split()
+    if len(toks) != 3:
+        raise ValueError(
+            f"Expected exactly 3 unit tokens (mass length time) in {ctx}, got {len(toks)}: {line!r}"
+        )
+    return (toks[0], toks[1], toks[2])
+
+
 def _parse_noop(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     return
 
 
+def _parse_begin(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = _ctx(st, hdr, lineno)
+    if st.has_begin:
+        raise ValueError(f"Duplicate /BEGIN card in {ctx}")
+    if len(hdr) != 1:
+        raise ValueError(f"Expected bare /BEGIN header in {ctx}")
+    if len(lines) != 4:
+        raise ValueError(
+            f"Incomplete or unexpected /BEGIN block in {ctx}: expected 4 lines "
+            f"(runname, invers/irun, input units, work units), got {len(lines)}"
+        )
+    runname = lines[0].strip()
+    _parse_row_ints(lines[1], count=2, width=10, ctx=ctx)
+    in_units = _parse_unit_triple(lines[2], ctx=f"{ctx} (input units)")
+    work_units = _parse_unit_triple(lines[3], ctx=f"{ctx} (work units)")
+    si = ("kg", "m", "s")
+    if in_units != si or work_units != si:
+        raise ValueError(
+            f"Unsupported unit system in {ctx}: input={in_units}, work={work_units}. "
+            f"Only SI {si} with identical input and work units is currently supported "
+            f"(non-SI unit conversion is tracked as a future requirement)."
+        )
+    st.has_begin = True
+    st.begin_runname = runname
+    st.model.units = work_units
+
+
 def _parse_title(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     if lines:
+        st.has_title = True
         st.model.title = lines[0].strip()
 
 
@@ -314,17 +427,81 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     if len(lines) < 2:
         raise ValueError(f"Incomplete /PROP/SOLID card in {ctx}")
     name = lines[0].strip() or f"prop_{prop_id}"
-    row1 = _parse_row_ints(lines[1], count=8, width=10, ctx=ctx)
-    isolid = row1[0] if row1[0] != 0 else 24
+    card2 = lines[1]
+    # Standard Radioss card 2: 8 x 10-char ints (Isolid..Iframe) + optional 20-char float (Dn)
+    dn = 0.0
+    if len(card2) >= 80:
+        toks = card2.split()
+        cuts = any(
+            idx < len(card2) and not card2[idx - 1].isspace() and not card2[idx].isspace()
+            for idx in (10, 20, 30, 40, 50, 60, 70, 80)
+        )
+        packed = any(len(t) > 10 for t in toks) or len(toks) < 8
+        if not cuts or packed:
+            row1 = _parse_row_ints(card2[0:80], count=8, width=10, ctx=ctx)
+            dn_str = card2[80:100].strip()
+            if len(card2) > 100 and card2[100:].strip():
+                raise ValueError(f"Unexpected trailing fields on /PROP/SOLID card 2 in {ctx}: {card2!r}")
+            if dn_str:
+                dn = _parse_float(dn_str, ctx=ctx)
+        else:
+            if len(toks) > 9:
+                raise ValueError(f"Too many fields on /PROP/SOLID card 2 in {ctx}: {card2!r}")
+            row1 = [_parse_int(toks[i], ctx=ctx) if i < min(len(toks), 8) else 0 for i in range(8)]
+            if len(toks) == 9:
+                dn = _parse_float(toks[8], ctx=ctx)
+    else:
+        toks = card2.split()
+        if len(toks) > 9:
+            raise ValueError(f"Too many fields on /PROP/SOLID card 2 in {ctx}: {card2!r}")
+        if len(card2) >= 10 and not any(
+            (i + 1) * 10 < len(card2)
+            and not card2[(i + 1) * 10 - 1].isspace()
+            and not card2[(i + 1) * 10].isspace()
+            for i in range(8)
+        ) and all(len(card2[i * 10 : (i + 1) * 10].strip().split()) <= 1 for i in range(8)):
+            row1 = _parse_row_ints(card2, count=8, width=10, ctx=ctx)
+        else:
+            row1 = [_parse_int(toks[i], ctx=ctx) if i < min(len(toks), 8) else 0 for i in range(8)]
+            if len(toks) == 9:
+                dn = _parse_float(toks[8], ctx=ctx)
+
+    isolid = row1[0]
     if isolid not in (1, 24):
         raise ValueError(
-            f"Unsupported Isolid={isolid} in {ctx} (supported: 1=viscous 1-pt, 24=combined FB 1-pt)"
+            f"Unsupported Isolid={isolid} in {ctx} (explicitly required: 1=viscous FB 1-pt, "
+            f"24=combined FB 1-pt approximation; 0/blank and Isolid=14 HA8 are NOT supported)"
         )
-    # Standard Radioss card 3 columns: qa, qb, h (hg_visc)
+    ismstr = row1[1]
+    if ismstr not in (0, 2):
+        raise ValueError(
+            f"Unsupported Ismstr={ismstr} in {ctx} (only large-strain default 0 or 2 supported)"
+        )
+    for flag_name, flag_val in (
+        ("Iale", row1[2]),
+        ("Icpre", row1[3]),
+        ("Itetra10", row1[4]),
+        ("Inpts", row1[5]),
+        ("Itetra4", row1[6]),
+        ("Iframe", row1[7]),
+    ):
+        if flag_val != 0:
+            raise ValueError(
+                f"Unsupported /PROP/SOLID option {flag_name}={flag_val} in {ctx}"
+            )
+    if dn != 0.0:
+        raise ValueError(f"Unsupported /PROP/SOLID option Dn={dn} in {ctx}")
+
+    # Standard Radioss card 3 columns: qa, qb, h (hg_visc), Lambda, Mu
     q1, q2, hg_visc = 1.5, 0.06, 0.05
     hg_stiff = 0.0 if isolid == 1 else 0.15
     if len(lines) >= 3 and lines[2].strip():
         row2 = _parse_row_floats(lines[2], count=5, width=20, ctx=ctx)
+        if row2[0] < 0.0 or row2[1] < 0.0 or row2[2] < 0.0:
+            raise ValueError(
+                f"Negative bulk/hourglass viscosity coefficient on /PROP/SOLID card 3 in {ctx}: "
+                f"qa={row2[0]}, qb={row2[1]}, h={row2[2]}"
+            )
         if row2[0] > 0.0:
             q1 = row2[0]
         if row2[1] > 0.0:
@@ -335,6 +512,10 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
             raise ValueError(
                 f"Navier-Stokes viscosities (lambda_v, mu_v) on card 3 cols 4-5 are unsupported in {ctx}"
             )
+    if len(lines) >= 4 and any(extra.strip() for extra in lines[3:]):
+        raise ValueError(
+            f"Unsupported extra /PROP/SOLID card(s) (deltaT_min/Istrain/Ihkt/Sol2SPH) in {ctx}"
+        )
     st.model.add_property(
         SolidProperty(
             prop_id=prop_id,
@@ -455,11 +636,17 @@ def _parse_bcs(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> 
         gid = _parse_int(toks[3], ctx=ctx)
     else:
         tr_code = card[0:6].strip().zfill(3)
-        rot_code = "000"
+        rot_code = (card[6:10].strip() or "000").zfill(3)
         skew_id = _parse_int(card[10:20], ctx=ctx)
         gid = _parse_int(card[20:30], ctx=ctx)
     if len(tr_code) != 3 or any(c not in "01" for c in tr_code):
         raise ValueError(f"Invalid /BCS translational DOF code {tr_code!r} in {ctx}")
+    if len(rot_code) != 3 or any(c not in "01" for c in rot_code):
+        raise ValueError(f"Invalid /BCS rotational DOF code {rot_code!r} in {ctx}")
+    if rot_code != "000":
+        raise ValueError(
+            f"/BCS rotational DOFs ({rot_code}) are not supported for solid-only models yet in {ctx}"
+        )
     if skew_id != 0:
         raise ValueError(f"/BCS non-zero skew_id={skew_id} is not supported yet in {ctx}")
     if gid <= 0:
@@ -536,7 +723,7 @@ def _parse_rwall_plane(st: _RadState, hdr: List[str], lines: List[str], lineno: 
 
 # Extensible Starter keyword dispatch table (M3-M11 register new entries here)
 STARTER_PARSERS: Dict[str, StarterParser] = {
-    "BEGIN": _parse_noop,
+    "BEGIN": _parse_begin,
     "END": _parse_noop,
     "TITLE": _parse_title,
     "NODE": _parse_node,
@@ -573,6 +760,13 @@ def _match_starter_parser(parts: List[str]) -> Optional[StarterParser]:
 
 def _resolve_starter(st: _RadState) -> Model:
     model = st.model
+    if not st.has_begin:
+        raise ValueError(
+            f"{st.source_name}: Radioss starter file is missing required /BEGIN card "
+            f"(required to validate SI units)"
+        )
+    if not st.has_title and st.begin_runname:
+        model.title = st.begin_runname
     if not st.nodes:
         raise ValueError(f"{st.source_name}: Radioss starter file contains no /NODE records")
 
@@ -644,9 +838,12 @@ def _resolve_starter(st: _RadState) -> Model:
 
 
 def _eng_run(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    if not lines or not lines[0].strip():
-        raise ValueError(f"Engine line {lineno}: /RUN missing Tstop")
-    t_end = _parse_row_floats(lines[0], count=1, width=20, ctx=f"engine:{lineno} /RUN")[0]
+    if cfg["has_run"] != 0.0:
+        raise ValueError(f"Engine line {lineno}: duplicate /RUN card")
+    non_blank = [ln for ln in lines if ln.strip()]
+    if len(non_blank) != 1:
+        raise ValueError(f"Engine line {lineno}: /RUN expects exactly 1 data line (Tstop), got {len(non_blank)}")
+    t_end = _parse_row_floats(non_blank[0], count=1, width=20, ctx=f"engine:{lineno} /RUN")[0]
     if t_end <= 0.0:
         raise ValueError(f"Engine line {lineno}: /RUN Tstop must be > 0, got {t_end}")
     cfg["t_end"] = t_end
@@ -654,9 +851,10 @@ def _eng_run(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: in
 
 
 def _eng_anim_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    if not lines or not lines[0].strip():
-        raise ValueError(f"Engine line {lineno}: /ANIM/DT missing timing values")
-    vals = _parse_row_floats(lines[0], count=2, width=20, ctx=f"engine:{lineno} /ANIM/DT")
+    non_blank = [ln for ln in lines if ln.strip()]
+    if len(non_blank) != 1:
+        raise ValueError(f"Engine line {lineno}: /ANIM/DT expects exactly 1 data line, got {len(non_blank)}")
+    vals = _parse_row_floats(non_blank[0], count=2, width=20, ctx=f"engine:{lineno} /ANIM/DT")
     if vals[0] != 0.0:
         raise ValueError(f"Engine line {lineno}: non-zero /ANIM/DT Tstart={vals[0]} unsupported")
     if vals[1] <= 0.0:
@@ -665,30 +863,33 @@ def _eng_anim_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno
 
 
 def _eng_tfile(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    if not lines or not lines[0].strip():
-        raise ValueError(f"Engine line {lineno}: /TFILE missing Tfreq")
-    dt_h = _parse_row_floats(lines[0], count=1, width=20, ctx=f"engine:{lineno} /TFILE")[0]
+    non_blank = [ln for ln in lines if ln.strip()]
+    if len(non_blank) != 1:
+        raise ValueError(f"Engine line {lineno}: /TFILE expects exactly 1 data line, got {len(non_blank)}")
+    dt_h = _parse_row_floats(non_blank[0], count=1, width=20, ctx=f"engine:{lineno} /TFILE")[0]
     if dt_h <= 0.0:
         raise ValueError(f"Engine line {lineno}: /TFILE Tfreq must be > 0, got {dt_h}")
     cfg["dt_history"] = dt_h
 
 
 def _eng_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    if not lines or not lines[0].strip():
-        raise ValueError(f"Engine line {lineno}: /DT missing scale factor")
-    vals = _parse_row_floats(lines[0], count=2, width=20, ctx=f"engine:{lineno} /DT")
+    non_blank = [ln for ln in lines if ln.strip()]
+    if len(non_blank) != 1:
+        raise ValueError(f"Engine line {lineno}: /DT expects exactly 1 data line, got {len(non_blank)}")
+    vals = _parse_row_floats(non_blank[0], count=2, width=20, ctx=f"engine:{lineno} /DT")
     if not (0.0 < vals[0] <= 1.0):
         raise ValueError(f"Engine line {lineno}: /DT scale factor must be in (0, 1], got {vals[0]}")
-    cfg["cfl"] = vals[0]
-    if vals[1] > 0.0:
-        warnings.warn(
-            f"Engine line {lineno}: /DT Tmin={vals[1]} ignored (minimum dt / mass scaling out of scope).",
-            RuntimeWarning,
-            stacklevel=2,
+    if vals[1] != 0.0:
+        raise ValueError(
+            f"Engine line {lineno}: non-zero /DT Tmin={vals[1]} is not supported "
+            f"(minimum dt / mass scaling is out of scope)."
         )
+    cfg["cfl"] = vals[0]
 
 
 def _eng_noop(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
+    if any(ln.strip() for ln in lines):
+        raise ValueError(f"Engine line {lineno}: /{'/'.join(hdr)} does not accept data lines")
     return
 
 
@@ -697,11 +898,41 @@ ENGINE_PARSERS: Dict[str, EngineParser] = {
     "ANIM/DT": _eng_anim_dt,
     "TFILE": _eng_tfile,
     "DT": _eng_dt,
-    "DT/NODA": _eng_dt,
     "PRINT": _eng_noop,
     "END": _eng_noop,
-    "STOP": _eng_noop,
 }
+
+
+def _match_engine_parser(parts: List[str]) -> Optional[EngineParser]:
+    """Exact keyword/arity allowlist matcher for engine cards (no prefix fallback)."""
+    if not parts:
+        return None
+    up = [p.upper() for p in parts]
+    if up[0] == "RUN":
+        if len(up) == 2 and up[1]:
+            return _eng_run
+        if len(up) == 3 and up[1] and up[2].isdigit() and int(up[2]) > 0:
+            return _eng_run
+        return None
+    if up == ["ANIM", "DT"]:
+        return _eng_anim_dt
+    if up == ["TFILE"]:
+        return _eng_tfile
+    if up == ["DT"]:
+        return _eng_dt
+    if up[0] == "PRINT":
+        if len(up) == 1:
+            return _eng_noop
+        if len(up) == 2:
+            s = up[1]
+            if (s.startswith("-") or s.startswith("+")) and s[1:].isdigit():
+                return _eng_noop
+            if s.isdigit():
+                return _eng_noop
+        return None
+    if up == ["END"]:
+        return _eng_noop
+    return None
 
 
 def load_rad(
@@ -712,7 +943,12 @@ def load_rad(
     sp = Path(starter_path)
     st = _RadState(source_name=sp.name)
     for header, lineno, line_pairs in _split_blocks(sp.read_text(encoding="utf-8")):
-        parts = [p for p in header.lstrip("/").split("/") if p]
+        if not header.startswith("/"):
+            raise ValueError(f"{sp.name}:{lineno}: Malformed starter keyword '{header}'")
+        raw_parts = header[1:].split("/")
+        if not raw_parts or any(not p.strip() for p in raw_parts):
+            raise ValueError(f"{sp.name}:{lineno}: Malformed starter keyword '{header}'")
+        parts = [p.strip() for p in raw_parts]
         lines = [raw for _ln, raw in line_pairs]
         parser = _match_starter_parser(parts)
         if parser is not None:
@@ -733,18 +969,19 @@ def load_rad(
     if ep is not None:
         cfg: Dict[str, float] = {"t_end": 0.0, "cfl": 0.9, "has_run": 0.0}
         for header, lineno, line_pairs in _split_blocks(ep.read_text(encoding="utf-8")):
-            parts = [p for p in header.lstrip("/").split("/") if p]
+            if not header.startswith("/"):
+                raise ValueError(f"{ep.name}:{lineno}: Malformed engine keyword '{header}'")
+            raw_parts = header[1:].split("/")
+            if not raw_parts or any(not p.strip() for p in raw_parts):
+                raise ValueError(f"{ep.name}:{lineno}: Malformed engine keyword '{header}'")
+            parts = [p.strip() for p in raw_parts]
             lines = [raw for _ln, raw in line_pairs]
-            up = [p.upper() for p in parts]
-            k2 = f"{up[0]}/{up[1]}" if len(up) >= 2 else up[0]
-            eparser = ENGINE_PARSERS.get(k2) or ENGINE_PARSERS.get(up[0])
+            eparser = _match_engine_parser(parts)
             if eparser is not None:
                 eparser(cfg, parts, lines, lineno)
             else:
-                warnings.warn(
-                    f"{ep.name}:{lineno}: Skipping unsupported engine keyword '/{header.lstrip('/')}'",
-                    RuntimeWarning,
-                    stacklevel=2,
+                raise ValueError(
+                    f"{ep.name}:{lineno}: Unsupported engine keyword '/{header.lstrip('/')}'"
                 )
         if cfg["has_run"] == 0.0:
             raise ValueError(f"{ep.name}: Engine deck is missing required /RUN keyword")

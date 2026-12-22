@@ -53,7 +53,13 @@ def _vtk_type_name(dtype: np.dtype) -> str:
 
 @dataclass
 class EnergyRecord:
-    """Single time-history energy balance sample."""
+    """Single time-history energy balance sample.
+
+    `total_energy` and `energy_ratio` preserve pure mechanical conservation
+    (`KE + IE + HG - W_ext`) without absorbing rigid wall dissipation.
+    `energy_balance_ratio` accounts separately for normal and frictional rigid
+    wall work (`total_energy - (W_rwall_n + W_rwall_f)`).
+    """
 
     cycle: int
     time: float
@@ -64,6 +70,9 @@ class EnergyRecord:
     external_work: float
     total_energy: float
     energy_ratio: float
+    rwall_normal_work: float = 0.0
+    rwall_friction_work: float = 0.0
+    energy_balance_ratio: float = 1.0
 
 
 @dataclass
@@ -82,8 +91,11 @@ class EnergyHistory:
         hourglass_energy: float = 0.0,
         external_work: float = 0.0,
         initial_energy: Optional[float] = None,
+        rwall_normal_work: float = 0.0,
+        rwall_friction_work: float = 0.0,
     ) -> EnergyRecord:
         total = kinetic_energy + internal_energy + hourglass_energy - external_work
+        total_with_rwall = total - (rwall_normal_work + rwall_friction_work)
         ref = (
             initial_energy
             if initial_energy is not None
@@ -91,8 +103,10 @@ class EnergyHistory:
         )
         if abs(ref) > 0.0:
             ratio = total / ref
+            bal_ratio = total_with_rwall / ref
         else:
             ratio = 1.0 if abs(total) == 0.0 else float("nan")
+            bal_ratio = 1.0 if abs(total_with_rwall) == 0.0 else float("nan")
         rec = EnergyRecord(
             cycle=int(cycle),
             time=float(time),
@@ -103,6 +117,9 @@ class EnergyHistory:
             external_work=float(external_work),
             total_energy=float(total),
             energy_ratio=float(ratio),
+            rwall_normal_work=float(rwall_normal_work),
+            rwall_friction_work=float(rwall_friction_work),
+            energy_balance_ratio=float(bal_ratio),
         )
         self.records.append(rec)
         return rec
@@ -121,8 +138,11 @@ class EnergyHistory:
                     "internal_energy",
                     "hourglass_energy",
                     "external_work",
+                    "rwall_normal_work",
+                    "rwall_friction_work",
                     "total_energy",
                     "energy_ratio",
+                    "energy_balance_ratio",
                 ]
             )
             for r in self.records:
@@ -135,8 +155,11 @@ class EnergyHistory:
                         f"{r.internal_energy:.17e}",
                         f"{r.hourglass_energy:.17e}",
                         f"{r.external_work:.17e}",
+                        f"{r.rwall_normal_work:.17e}",
+                        f"{r.rwall_friction_work:.17e}",
                         f"{r.total_energy:.17e}",
                         f"{r.energy_ratio:.17e}",
+                        f"{r.energy_balance_ratio:.17e}",
                     ]
                 )
         return out

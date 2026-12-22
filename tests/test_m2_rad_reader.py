@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import csv
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +17,7 @@ import pytest
 
 from examples.taylor_bar.mesh import build_taylor_bar_model
 from examples.taylor_bar.run_taylor_bar import write_taylor_bar_rad
-from miniexp import ElasticMaterial, Solver, SolverConfig
+from miniexp import STATUS_OK, ElasticMaterial, Solver, SolverConfig
 from miniexp.io.rad import _parse_row_floats, _parse_row_ints, load_rad
 
 OC_ROOT = Path(r"C:\SourceCodes\.tools\opencourant-20261011\win64\OpenCourant")
@@ -140,6 +142,125 @@ def test_m2_rad_adversarial_parsing(tmp_path: Path) -> None:
         load_rad(bad_iv)
 
 
+def test_m2_rad_begin_units_strict(tmp_path: Path) -> None:
+    """R01 regression: /BEGIN is strictly validated and non-SI or mismatched units raise."""
+    base_body = "/NODE\n1 0 0 0\n/END\n"
+
+    # Valid SI propagates to model.units
+    ok = tmp_path / "si_0000.rad"
+    ok.write_text(
+        "/BEGIN\nsi_case\n      2026         0\n"
+        "                  kg                   m                   s\n"
+        "                  kg                   m                   s\n"
+        + base_body,
+        encoding="utf-8",
+    )
+    m_ok = load_rad(ok)
+    assert m_ok.units == ("kg", "m", "s")
+    assert m_ok.title == "si_case"
+
+    for label, begin_block in (
+        ("non_si_g_mm_ms", "/BEGIN\nb\n2026 0\ng mm ms\ng mm ms\n"),
+        ("non_si_ton_mm_s", "/BEGIN\nb\n2026 0\nton mm s\nton mm s\n"),
+        ("non_si_Mg_mm_s", "/BEGIN\nb\n2026 0\nMg mm s\nMg mm s\n"),
+        ("mismatch_in_work", "/BEGIN\nb\n2026 0\nkg m s\nkg mm s\n"),
+        ("wrong_case_KG", "/BEGIN\nb\n2026 0\nKG m s\nKG m s\n"),
+        ("missing_work_units", "/BEGIN\nb\n2026 0\nkg m s\n"),
+        ("missing_begin", ""),
+        ("double_slash_begin", "//BEGIN\nb\n2026 0\nkg m s\nkg m s\n"),
+    ):
+        p = tmp_path / f"{label}_0000.rad"
+        p.write_text(begin_block + base_body, encoding="utf-8")
+        with pytest.raises(ValueError, match="/BEGIN|unit"):
+            load_rad(p)
+
+
+def test_m2_rad_strict_prop_bcs_and_engine(tmp_path: Path) -> None:
+    """R02 regression: reject unsupported /PROP/SOLID flags, /BCS rot DOFs, and engine cards."""
+    def _write_deck(prop_lines: str, bcs_line: str = "   100 000         0         1", eng_text: str = "") -> tuple[Path, Path]:
+        sp = tmp_path / "strict_0000.rad"
+        ep = tmp_path / "strict_0001.rad"
+        sp.write_text(
+            "/BEGIN\ns\n2026 0\nkg m s\nkg m s\n"
+            "/PART/1\np\n1 1\n"
+            f"/PROP/SOLID/1\nsolid\n{prop_lines}\n"
+            "/MAT/LAW1/1\nm\n7800\n2e11 0.3\n"
+            "/NODE\n"
+            "1 0 0 0\n2 1 0 0\n3 1 1 0\n4 0 1 0\n"
+            "5 0 0 1\n6 1 0 1\n7 1 1 1\n8 0 1 1\n"
+            "/BRICK/1\n1 1 2 3 4 5 6 7 8\n"
+            "/GRNOD/NODE/1\ng\n1 2 3 4\n"
+            f"/BCS/1\nbc\n{bcs_line}\n"
+            "/END\n",
+            encoding="utf-8",
+        )
+        ep.write_text(eng_text or "/RUN/s/1\n1e-6\n/PRINT/-100\n/END\n", encoding="utf-8")
+        return sp, ep
+
+    # Valid Isolid=24, Ismstr=2, /PRINT/-100, /DT with Tmin=0
+    sp_ok, ep_ok = _write_deck(
+        "        24         2                                                           0\n                 1.5                0.06",
+        eng_text="/RUN/s/1\n1e-6\n/DT\n0.8 0.0\n/PRINT/-100\n/END\n",
+    )
+    m_ok = load_rad(sp_ok, ep_ok)
+    assert m_ok.output is not None and m_ok.output.cfl == pytest.approx(0.8)
+
+    # Unsupported /PROP/SOLID options (including H01 explicit 0/blank Isolid bypass & M01 6th card-3 col)
+    bad_props = [
+        "         0         2",  # H01: explicit Isolid=0 must be rejected
+        f"{0:010d}{1:010d}" + f"{0:10d}" * 6,  # H01/M01 round-2: packed zero-padded card 2
+        "                    \n                 1.5                0.06",  # H01: blank card 2 rejected
+        "        14         2",  # Isolid=14 (not supported)
+        "        24         1",  # Ismstr=1 (small strain)
+        "        24         2         1",  # Iale=1
+        "        24         2                   1",  # Icpre=1
+        "        24         2                             1",  # Itetra10=1
+        "        24         2                                       222",  # Inpts=222
+        "        24         2                                                 1",  # Itetra4=1
+        "        24         2                                                           1",  # Iframe=1
+        "        24         2                                                           0                 0.1",  # Dn=0.1
+        "        24         2\n                -1.5                0.06",  # negative qa
+        "        24         2\n" + "                 1.0" * 6,  # M01: 6th fixed-width card-3 field
+        "        24         2\n                 1.5                0.06\n                 0.0         1         0",  # extra card 4
+    ]
+    for pl in bad_props:
+        sp, _ = _write_deck(pl)
+        with pytest.raises(ValueError):
+            load_rad(sp)
+
+    # Unsupported /BCS rotational DOFs (whitespace & fixed-width)
+    for bl in ("   100 001         0         1", "100   001          0         1"):
+        sp, _ = _write_deck("        24         2", bcs_line=bl)
+        with pytest.raises(ValueError, match="rotational"):
+            load_rad(sp)
+
+    # Unsupported Engine keywords, /DT subtypes / trailing fields (M01), malformed headers (M02)
+    bad_engines = [
+        "/RUN/s/1\n1e-6\n/DT/NODA\n0.9 0.0\n/END\n",
+        "/RUN/s/1\n1e-6\n/DT/NODA/CST\n0.9 1e-7\n/END\n",
+        "/RUN/s/1\n1e-6\n/DT/AMS\n0.67 1e-7\n/END\n",
+        "/RUN/s/1\n1e-6\n/DT/BRICK/DEL\n0.9 1e-7\n/END\n",
+        "/RUN/s/1\n1e-6\n/DT\n0.9 1e-7\n/END\n",
+        "/RUN/s/1\n1e-6\n/DT\n0.9" + " " * 38 + "1e-9\n/END\n",  # M01 trailing field
+        f"/RUN/s/1\n1e-6\n/DT\n{0.8:20g}{1e-7:020.0e}{0:20d}\n/END\n",  # M01 round-2 packed /DT
+        "//RUN/s/1\n1e-6\n/END\n",  # M02 round-2 double slash
+        "/RUN/  /1\n1e-6\n/END\n",  # M02 round-2 whitespace-only name
+        "/RUN/s/abc\n1e-6\n/END\n",  # M02 non-numeric run number
+        "/RUN//1\n1e-6\n/END\n",  # M02 empty run name
+        "/RUN/s/1\n1e-6\n/RUN/s/2\n2e-6\n/END\n",  # M02 duplicate /RUN
+        "/RUN/s/1\n1e-6\nextra\n/END\n",  # M02 extra data line
+        "/RUN/s/1\n1e-6\n/PRINT/-100\nextra\n/END\n",  # M02 data line on /PRINT
+        "/RUN/s/1\n1e-6\n/\n/END\n",  # M02 bare '/'
+        "/RUN/s/1\n1e-6\n/STOP/LSENSOR\n/END\n",
+        "/RUN/s/1\n1e-6\n/ANIM/ELEM/EPSP\n/END\n",
+        "/RUN/s/1\n1e-6\n/PRINT/BAD\n/END\n",
+    ]
+    for et in bad_engines:
+        sp, ep = _write_deck("        24         2", eng_text=et)
+        with pytest.raises(ValueError):
+            load_rad(sp, ep)
+
+
 def test_m2_taylor_bar_rad_matches_m1(device: str, tmp_path: Path) -> None:
     """Taylor bar loaded from standard .rad (in tmp_path) matches M1 Python model identically."""
     sp, ep = write_taylor_bar_rad(tmp_path)
@@ -152,21 +273,32 @@ def test_m2_taylor_bar_rad_matches_m1(device: str, tmp_path: Path) -> None:
     r_py = Solver(m_py, SolverConfig(device=device, precision="float64")).run()
 
     pos_diff = float(np.max(np.abs(r_rad.x - r_py.x)))
+    vm_rel = float(np.max(np.abs(r_rad.cell_fields["von_mises"] - r_py.cell_fields["von_mises"]))) / 314.0e6
+    ep_rel = float(np.max(np.abs(r_rad.cell_fields["eff_plastic_strain"] - r_py.cell_fields["eff_plastic_strain"])))
     e_rad = r_rad.energy_history.records[-1]
     e_py = r_py.energy_history.records[-1]
     ie_rel = abs(e_rad.internal_energy - e_py.internal_energy) / max(abs(e_py.internal_energy), 1.0)
     ke_rel = abs(e_rad.kinetic_energy - e_py.kinetic_energy) / max(abs(e_py.kinetic_energy), 1.0)
+    hg_rel = abs(e_rad.hourglass_energy - e_py.hourglass_energy) / max(abs(e_py.hourglass_energy), 1.0)
 
     Lf = float(r_rad.x[:, 2].max() - r_rad.x[:, 2].min()) * 1000.0
     Rf = float(np.hypot(r_rad.x[:, 0], r_rad.x[:, 1]).max()) * 1000.0
     print(
         f"[M2 .rad vs M1 {device}] cyc={r_rad.cycles} elapsed={dt_rad:.3f}s "
-        f"Lf={Lf:.3f}mm Rf={Rf:.3f}mm pos_diff={pos_diff:.3e} ie_rel={ie_rel:.3e} ke_rel={ke_rel:.3e}"
+        f"Lf={Lf:.3f}mm Rf={Rf:.3f}mm pos_diff={pos_diff:.3e} ie_rel={ie_rel:.3e} "
+        f"ke_rel={ke_rel:.3e} hg_rel={hg_rel:.3e} vm_rel={vm_rel:.3e} ep_rel={ep_rel:.3e}"
     )
+    assert r_rad.status_code == STATUS_OK and r_py.status_code == STATUS_OK
+    assert r_rad.reached_t_end and r_py.reached_t_end
+    assert not r_rad.terminated_by_max_cycles
+    assert abs(r_rad.final_time - 8.0e-5) < 1e-11
     assert r_rad.cycles == r_py.cycles
     assert pos_diff < 1e-10
     assert ie_rel < 1e-10
     assert ke_rel < 1e-10
+    assert hg_rel < 1e-10
+    assert vm_rel < 1e-10
+    assert ep_rel < 1e-10
 
 
 @pytest.mark.skipif(
@@ -209,7 +341,12 @@ def test_m2_taylor_bar_opencourant_crosscheck(tmp_path: Path) -> None:
     oc_elapsed = time.perf_counter() - t0
     assert r2.returncode == 0, f"OpenCourant engine failed:\n{r2.stdout[-1000:]}"
 
-    anim = sorted(tmp_path.glob("taylor_barA*"))[-1]
+    oc_out_text = (tmp_path / "taylor_bar_0001.out").read_text(errors="replace")
+    assert "NORMAL TERMINATION" in oc_out_text, "OpenCourant did not terminate normally"
+
+    anim_files = list(tmp_path.glob("taylor_barA*"))
+    assert anim_files, "No OpenCourant ANIM files produced"
+    anim = max(anim_files, key=lambda p: int(p.name.rsplit("A", 1)[-1]))
     r3 = subprocess.run(
         [str(exec_dir / "anim_to_vtk_win64.exe"), anim.name],
         cwd=tmp_path,
@@ -219,10 +356,13 @@ def test_m2_taylor_bar_opencourant_crosscheck(tmp_path: Path) -> None:
     )
     assert r3.returncode == 0
     vlines = r3.stdout.splitlines()
+    oc_time = -1.0
     oc_Lf = oc_Rf = 0.0
     m_me = load_rad(sp, ep)
     n_rod = m_me.num_nodes
     for i, ln in enumerate(vlines):
+        if ln.startswith("TIME ") and i + 1 < len(vlines):
+            oc_time = float(vlines[i + 1].strip())
         if ln.startswith("POINTS"):
             npts = int(ln.split()[1])
             vals = []
@@ -234,19 +374,56 @@ def test_m2_taylor_bar_opencourant_crosscheck(tmp_path: Path) -> None:
             oc_Lf = float(pts[:, 2].max() - pts[:, 2].min()) * 1000.0
             oc_Rf = float(np.hypot(pts[:, 0], pts[:, 1]).max()) * 1000.0
             break
+    assert abs(oc_time - 8.0e-5) < 1.0e-6, f"Unexpected OpenCourant ANIM TIME={oc_time}"
+
+    # Extract OpenCourant T01 energy history for cross-check
+    r4 = subprocess.run(
+        [str(exec_dir / "th_to_csv_win64.exe"), "taylor_barT01"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r4.returncode == 0, f"th_to_csv failed: {r4.stdout}\n{r4.stderr}"
+    with (tmp_path / "taylor_barT01.csv").open("r", encoding="utf-8") as fp:
+        t01_rows = list(csv.DictReader(fp))
+    assert t01_rows
+    oc_t_last = float(t01_rows[-1]["time"])
+    oc_ie = float(t01_rows[-1]["INTERNAL ENERGY"])
+    oc_ke = float(t01_rows[-1]["KINETIC ENERGY"])
+    oc_hg = float(t01_rows[-1]["HOURGLASS ENERGY"])
+    # M07: require finite T01 energies and time alignment within /TFILE cadence (2e-6 s)
+    assert all(math.isfinite(v) for v in (oc_t_last, oc_ie, oc_ke, oc_hg))
+    assert abs(oc_t_last - 8.0e-5) <= 2.5e-6, f"T01 last time misaligned: {oc_t_last}"
+    assert oc_ie > 0.0 and oc_ke >= 0.0
 
     t1 = time.perf_counter()
     r_me = Solver(m_me, SolverConfig(device="auto", precision="float64")).run()
     me_elapsed = time.perf_counter() - t1
+    assert r_me.status_code == STATUS_OK
+    assert r_me.reached_t_end
+    assert not r_me.terminated_by_max_cycles
+    assert abs(r_me.final_time - 8.0e-5) < 1e-11
+    assert abs(oc_time - r_me.final_time) < 1.0e-6
+
     me_Lf = float(r_me.x[:, 2].max() - r_me.x[:, 2].min()) * 1000.0
     me_Rf = float(np.hypot(r_me.x[:, 0], r_me.x[:, 1]).max()) * 1000.0
+    me_rec = r_me.energy_history.records[-1]
     oc_dL, oc_dR = 32.4 - oc_Lf, oc_Rf - 3.2
     me_dL, me_dR = 32.4 - me_Lf, me_Rf - 3.2
     assert oc_dL > 0.0 and oc_dR > 0.0
     print(
         f"[M2 OpenCourant vs miniexp] "
-        f"OC(Isolid=24): Lf={oc_Lf:.3f}mm dL={oc_dL:.3f}mm Rf={oc_Rf:.3f}mm dR={oc_dR:.3f}mm t={oc_elapsed:.2f}s | "
-        f"miniexp({r_me.device}): Lf={me_Lf:.3f}mm dL={me_dL:.3f}mm Rf={me_Rf:.3f}mm dR={me_dR:.3f}mm t={me_elapsed:.2f}s"
+        f"OC(Isolid=24, t_anim={oc_time:.3e}s, t_th={oc_t_last:.3e}s): "
+        f"Lf={oc_Lf:.3f}mm dL={oc_dL:.3f}mm Rf={oc_Rf:.3f}mm dR={oc_dR:.3f}mm "
+        f"IE={oc_ie:.2f}J KE={oc_ke:.2f}J HG={oc_hg:.2f}J t={oc_elapsed:.2f}s | "
+        f"miniexp({r_me.device}, t={r_me.final_time:.3e}s): "
+        f"Lf={me_Lf:.3f}mm dL={me_dL:.3f}mm Rf={me_Rf:.3f}mm dR={me_dR:.3f}mm "
+        f"IE={me_rec.internal_energy:.2f}J KE={me_rec.kinetic_energy:.2f}J "
+        f"HG={me_rec.hourglass_energy:.2f}J t={me_elapsed:.2f}s"
     )
     assert abs(me_dL - oc_dL) / oc_dL < 0.02
     assert abs(me_dR - oc_dR) / oc_dR < 0.02
+    # Note: OC Isolid=24 HEPH stores 0 HG while miniexp combined FB shifts ~2.8J into HG
+    assert abs((me_rec.internal_energy + me_rec.hourglass_energy) - (oc_ie + oc_hg)) / (oc_ie + oc_hg) < 0.05
+    assert abs(me_rec.kinetic_energy - oc_ke) < 0.5

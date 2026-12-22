@@ -12,7 +12,15 @@ import numpy as np
 import pytest
 import warp as wp
 
-from miniexp import Model, OutputRequest, Solver, SolverConfig, get_precision
+from miniexp import (
+    STATUS_MAX_CYCLES,
+    STATUS_OK,
+    Model,
+    OutputRequest,
+    Solver,
+    SolverConfig,
+    get_precision,
+)
 
 
 def _make_free_flight_model(
@@ -69,6 +77,9 @@ def test_m0_free_flight_conservation(device: str, tmp_path: Path) -> None:
     assert not np.shares_memory(p0, p1)
     assert res.device == device
     assert res.cycles == 100
+    assert res.status_code == STATUS_OK
+    assert res.reached_t_end
+    assert res.termination_reason == "completed"
     assert not res.terminated_by_max_cycles
     assert abs(res.final_time - t_end) < 1e-12
 
@@ -242,8 +253,65 @@ def test_m0_validation_and_bc_projection() -> None:
     m6.output = OutputRequest(t_end=1.0, dt_init=1.0, dt_max=0.1, max_cycles=3)
     r6 = Solver(m6, SolverConfig(device="cpu")).run()
     assert r6.cycles == 3
+    assert r6.status_code == STATUS_MAX_CYCLES
     assert r6.terminated_by_max_cycles
+    assert not r6.reached_t_end
+    assert r6.termination_reason == "max_cycles"
     assert abs(r6.final_time - 0.3) < 1e-12
+
+
+def test_m0_cli_status_exit_codes(tmp_path: Path) -> None:
+    """R04 regression: CLI distinguishes COMPLETED (exit 0) vs STOPPED max_cycles (exit 2)."""
+    from examples.taylor_bar.run_taylor_bar import write_taylor_bar_rad
+
+    sp, ep = write_taylor_bar_rad(tmp_path)
+    # Override engine to very short run (5e-7 s -> ~8 cycles) for fast CLI test
+    ep.write_text("/RUN/taylor_bar/1\n  5.000000000000e-07\n/PRINT/-100\n/END\n", encoding="utf-8")
+    runner = Path(__file__).resolve().parent.parent / "examples" / "run_solver.py"
+
+    p_ok = subprocess.run(
+        [sys.executable, str(runner), str(sp), str(ep), "--device", "cpu"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_ok.returncode == 0, f"CLI normal failed: {p_ok.stdout}\n{p_ok.stderr}"
+    ok_lines = p_ok.stdout.splitlines()
+    assert any(ln.startswith("COMPLETED |") for ln in ok_lines), p_ok.stdout
+    assert "status=0 (completed)" in p_ok.stdout
+    assert "W_rwall_n=" in p_ok.stdout
+    assert "bal_ratio=" in p_ok.stdout
+
+    p_stop = subprocess.run(
+        [sys.executable, str(runner), str(sp), str(ep), "--device", "cpu", "--max-cycles", "2"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_stop.returncode == 2, f"CLI max_cycles unexpected rc={p_stop.returncode}: {p_stop.stdout}\n{p_stop.stderr}"
+    stop_lines = p_stop.stdout.splitlines()
+    assert any(ln.startswith("STOPPED |") for ln in stop_lines), p_stop.stdout
+    assert "status=3 (max_cycles)" in p_stop.stdout
+
+    # M04 regression: invalid CLI arg (--max-cycles -1) emits FAILED banner without traceback
+    p_bad = subprocess.run(
+        [sys.executable, str(runner), str(sp), str(ep), "--device", "cpu", "--max-cycles", "-1"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_bad.returncode == 1
+    assert any(ln.startswith("FAILED |") for ln in p_bad.stderr.splitlines()), p_bad.stderr
+    assert "Traceback" not in p_bad.stderr
+
+    # L02 regression: tiny positive early-stop time still writes final VTU frame
+    m_tiny = Model("tiny_stop")
+    m_tiny.add_node(0.0, 0.0, 0.0)
+    m_tiny.add_point_mass([0], [1.0])
+    m_tiny.output = OutputRequest(
+        t_end=1.0, dt_init=5e-13, dt_max=5e-13, max_cycles=1, dt_vtk=1e-13, output_dir=str(tmp_path / "tiny")
+    )
+    r_tiny = Solver(m_tiny, SolverConfig(device="cpu")).run()
+    assert r_tiny.vtk_pvd_path is not None
+    pvd_ds = ET.parse(r_tiny.vtk_pvd_path).getroot().findall("./Collection/DataSet")
+    assert len(pvd_ds) == 2
 
 
 def test_m0_precision_env_switch() -> None:

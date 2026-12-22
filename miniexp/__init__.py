@@ -24,7 +24,15 @@ from miniexp.model import (
     SolidProperty,
 )
 from miniexp.precision import Precision, get_precision, select_device
-from miniexp.solver import RunResult, Solver, SolverConfig
+from miniexp.solver import (
+    STATUS_DT_COLLAPSE,
+    STATUS_INVERSION,
+    STATUS_MAX_CYCLES,
+    STATUS_OK,
+    RunResult,
+    Solver,
+    SolverConfig,
+)
 
 __all__ = [
     "BoundaryCondition",
@@ -42,6 +50,10 @@ __all__ = [
     "Precision",
     "RigidWall",
     "RunResult",
+    "STATUS_DT_COLLAPSE",
+    "STATUS_INVERSION",
+    "STATUS_MAX_CYCLES",
+    "STATUS_OK",
     "SolidProperty",
     "Solver",
     "SolverConfig",

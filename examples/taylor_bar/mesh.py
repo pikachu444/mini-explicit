@@ -255,3 +255,218 @@ def build_taylor_bar_model(
         output_dir=output_dir,
     )
     return m
+
+
+def _generate_circular_ogrid_hex8(
+    radius: float = 0.0032,
+    length: float = 0.0324,
+    n_radial: int = 6,
+    n_arc: int = 3,
+    n_axial: int = 60,
+    f_core: float = 0.35,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a smooth elliptical-core O-grid quarter-cylinder with uniform rim thickness."""
+    c = f_core * radius
+    core_idx = np.zeros((n_arc + 1, n_arc + 1), dtype=np.int32)
+    pts_2d: list[tuple[float, float]] = []
+
+    def add_pt(x: float, y: float) -> int:
+        idx = len(pts_2d)
+        pts_2d.append((float(x), float(y)))
+        return idx
+
+    # Smooth elliptical mapping of [0, 1]^2 onto quarter disk of radius c
+    for j in range(n_arc + 1):
+        eta = j / n_arc
+        for i in range(n_arc + 1):
+            xi = i / n_arc
+            x = c * xi * float(np.sqrt(max(0.0, 1.0 - 0.5 * eta * eta)))
+            y = c * eta * float(np.sqrt(max(0.0, 1.0 - 0.5 * xi * xi)))
+            core_idx[i, j] = add_pt(x, y)
+
+    quads_2d: list[tuple[int, int, int, int]] = []
+    for j in range(n_arc):
+        for i in range(n_arc):
+            quads_2d.append(
+                (core_idx[i, j], core_idx[i + 1, j], core_idx[i + 1, j + 1], core_idx[i, j + 1])
+            )
+
+    # Outer rim: Right sector (theta from 0 to pi/4)
+    right_idx = np.zeros((n_radial + 1, n_arc + 1), dtype=np.int32)
+    right_idx[0, :] = core_idx[n_arc, :]
+    corner_arc_nodes = np.zeros(n_radial + 1, dtype=np.int32)
+    corner_arc_nodes[0] = core_idx[n_arc, n_arc]
+    for kr in range(1, n_radial + 1):
+        t = kr / n_radial
+        for j in range(n_arc + 1):
+            x0, y0 = pts_2d[core_idx[n_arc, j]]
+            theta = float(np.arctan2(y0, x0))
+            x1, y1 = radius * float(np.cos(theta)), radius * float(np.sin(theta))
+            idx = add_pt((1.0 - t) * x0 + t * x1, (1.0 - t) * y0 + t * y1)
+            right_idx[kr, j] = idx
+            if j == n_arc:
+                corner_arc_nodes[kr] = idx
+    for kr in range(n_radial):
+        for j in range(n_arc):
+            quads_2d.append(
+                (
+                    right_idx[kr, j],
+                    right_idx[kr + 1, j],
+                    right_idx[kr + 1, j + 1],
+                    right_idx[kr, j + 1],
+                )
+            )
+
+    # Outer rim: Top sector (theta from pi/2 down to pi/4)
+    top_idx = np.zeros((n_radial + 1, n_arc + 1), dtype=np.int32)
+    top_idx[0, :] = core_idx[:, n_arc]
+    for kr in range(1, n_radial + 1):
+        t = kr / n_radial
+        top_idx[kr, n_arc] = corner_arc_nodes[kr]
+        for i in range(n_arc):
+            x0, y0 = pts_2d[core_idx[i, n_arc]]
+            theta = float(np.arctan2(y0, x0))
+            x1, y1 = radius * float(np.cos(theta)), radius * float(np.sin(theta))
+            top_idx[kr, i] = add_pt((1.0 - t) * x0 + t * x1, (1.0 - t) * y0 + t * y1)
+    for kr in range(n_radial):
+        for i in range(n_arc):
+            quads_2d.append(
+                (
+                    top_idx[kr, i],
+                    top_idx[kr, i + 1],
+                    top_idx[kr + 1, i + 1],
+                    top_idx[kr + 1, i],
+                )
+            )
+
+    pts_2d_arr = np.asarray(pts_2d, dtype=np.float64)
+    n2d = pts_2d_arr.shape[0]
+    zs = np.linspace(0.0, length, n_axial + 1)
+
+    nodes_3d = np.zeros(((n_axial + 1) * n2d, 3), dtype=np.float64)
+    for k, z in enumerate(zs):
+        s = k * n2d
+        nodes_3d[s : s + n2d, 0] = pts_2d_arr[:, 0]
+        nodes_3d[s : s + n2d, 1] = pts_2d_arr[:, 1]
+        nodes_3d[s : s + n2d, 2] = z
+
+    conn = np.zeros((n_axial * len(quads_2d), 8), dtype=np.int32)
+    e = 0
+    for k in range(n_axial):
+        b0 = k * n2d
+        b1 = (k + 1) * n2d
+        for q0, q1, q2, q3 in quads_2d:
+            conn[e, 0] = b0 + q0
+            conn[e, 1] = b0 + q1
+            conn[e, 2] = b0 + q2
+            conn[e, 3] = b0 + q3
+            conn[e, 4] = b1 + q0
+            conn[e, 5] = b1 + q1
+            conn[e, 6] = b1 + q2
+            conn[e, 7] = b1 + q3
+            e += 1
+
+    # Verify all 2D quads are positively oriented (CCW)
+    for e_i in range(len(quads_2d)):
+        p = nodes_3d[conn[e_i, :4], :2]
+        cross = (p[1, 0] - p[0, 0]) * (p[3, 1] - p[0, 1]) - (p[1, 1] - p[0, 1]) * (p[3, 0] - p[0, 0])
+        if cross <= 0.0:
+            raise RuntimeError(f"Inverted 2D circular O-grid quad at index {e_i}: cross={cross}")
+
+    return nodes_3d, conn
+
+
+def build_taylor_bar_abaqus_model(
+    n_radial: int = 6,
+    n_arc: int = 3,
+    n_axial: int = 60,
+    f_core: float = 0.35,
+    hg_visc: float = 0.05,
+    hg_stiff: float = 0.15,
+    q1_quad: float = 1.5,
+    q2_lin: float = 0.06,
+    t_end: float = 8.0e-5,
+    cfl: float = 0.9,
+    output_dir: str | None = None,
+) -> tuple[Model, int, int]:
+    """Build the Abaqus 1.3.10-matched 2,700-element Taylor bar model.
+
+    Differs from `build_taylor_bar_model` (1,296-elem rigid-wall OpenCourant deck)
+    to match the official Abaqus 3D C3D8R specification:
+      - 2,700 hex8 elements on a smooth circular O-grid: (3*3 + 2*3*6) * 60 = 2,700
+      - Symmetry planes: x = 0 (fix_x), y = 0 (fix_y)
+      - Impact face: z = 0 fixed axially (fix_z=True), NO rigid wall
+      - Initial velocity vz = -227 m/s applied ONLY to z > 0 nodes
+
+    Returns (model, edge_y_node_idx, top_center_node_idx), where:
+      - edge_y_node_idx is at (0, R0, 0) (Abaqus Table 2 node 91 equivalent)
+      - top_center_node_idx is at (0, 0, L0)
+    """
+    radius = 0.0032
+    length = 0.0324
+    nodes, conn = _generate_circular_ogrid_hex8(
+        radius=radius,
+        length=length,
+        n_radial=n_radial,
+        n_arc=n_arc,
+        n_axial=n_axial,
+        f_core=f_core,
+    )
+
+    m = Model(title="taylor_bar_abaqus_2700")
+    m.add_nodes(nodes)
+    m.add_material(
+        JohnsonCookMaterial(
+            mat_id=1,
+            name="copper_epp",
+            rho=8970.0,
+            E=110.0e9,
+            nu=0.3,
+            A=314.0e6,
+            B=0.0,
+            n=1.0,
+            C=0.0,
+            eps0_dot=1.0,
+        )
+    )
+    m.add_property(
+        SolidProperty(
+            prop_id=1,
+            name="solid_hex8",
+            hg_visc=hg_visc,
+            hg_stiff=hg_stiff,
+            q1_quad=q1_quad,
+            q2_lin=q2_lin,
+        )
+    )
+    m.add_part(Part(part_id=1, name="rod", material_id=1, property_id=1))
+    m.add_elements("hex8", part_id=1, conn=conn)
+
+    sym_x = np.where(np.abs(nodes[:, 0]) < 1e-10)[0].astype(np.int32)
+    sym_y = np.where(np.abs(nodes[:, 1]) < 1e-10)[0].astype(np.int32)
+    base_z = np.where(np.abs(nodes[:, 2]) < 1e-12)[0].astype(np.int32)
+    moving = np.where(nodes[:, 2] > 1e-12)[0].astype(np.int32)
+
+    m.add_bc(sym_x, fix_x=True)
+    m.add_bc(sym_y, fix_y=True)
+    m.add_bc(base_z, fix_z=True)
+    m.add_inivel(moving, vx=0.0, vy=0.0, vz=-227.0)
+
+    edge_y_dist = np.linalg.norm(nodes - np.array([0.0, radius, 0.0]), axis=1)
+    edge_y_idx = int(np.argmin(edge_y_dist))
+    if edge_y_dist[edge_y_idx] > 1e-9:
+        raise RuntimeError(f"Could not locate (0, R0, 0) node; min dist={edge_y_dist[edge_y_idx]}")
+
+    top_c_dist = np.linalg.norm(nodes - np.array([0.0, 0.0, length]), axis=1)
+    top_c_idx = int(np.argmin(top_c_dist))
+    if top_c_dist[top_c_idx] > 1e-9:
+        raise RuntimeError(f"Could not locate (0, 0, L0) node; min dist={top_c_dist[top_c_idx]}")
+
+    m.output = OutputRequest(
+        t_end=t_end,
+        cfl=cfl,
+        dt_history=2.0e-6,
+        dt_vtk=1.0e-5 if output_dir else None,
+        output_dir=output_dir,
+    )
+    return m, edge_y_idx, top_c_idx

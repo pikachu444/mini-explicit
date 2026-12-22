@@ -12,10 +12,31 @@
 Enforces `(x_new - origin) . normal >= 0` on slave nodes during Step 6 of the
 explicit cycle (before leapfrog update), projecting onto the admissible free-DOF
 subspace defined by `bc_mask`, with optional Coulomb friction.
+
+Energy & reaction impulse accounting (float64):
+  - Work per wall uses `v_mid = 0.5 * (v_start + v_new)` where `v_start` is the
+    pre-wall BC-projected velocity (tracked sequentially across multiple walls via
+    an optional `v_wall_ref` buffer) and `v_new = v_tr + dv`.
+    - Normal impact work `dW_n = m * dot(dv_n, v_mid)` -> `energy_buf[3]`
+    - Frictional dissipation `dW_t = m * dot(dv_t, v_mid)` -> `energy_buf[4]`
+    Note: OpenCourant's unfiltered sliding branch (`rgwall.F:475-513`) computes
+    tangential work using pre-friction projected velocity rather than midpoint
+    velocity; this module uses `v_mid` (exact for single walls, unloaded
+    sequential multi-walls, and loaded orthogonal multi-walls; general loaded
+    non-orthogonal sequential projections remain Gauss-Seidel order-dependent).
+  - Cumulative physical wall reaction impulses:
+    - `J_n = sum(m * alpha * normal)` (true wall normal reaction, NOT conflated
+      with fixed-DOF support reactions)
+    - `J_t = sum(m * dv_t)` (recorded for both stick and slip, even when `dW_t = 0`)
+
+Known limitation: when multiple non-orthogonal rigid walls share slave nodes,
+applying them sequentially is a Gauss-Seidel projection whose final position
+and impulse depend on wall ordering. Simultaneous multi-wall LCP projection is
+outside the current M1 scope.
 """
 
 import functools
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import warp as wp
@@ -34,6 +55,8 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         slave_nodes: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
         v: wp.array(dtype=vec3_t),
+        v_ref: wp.array(dtype=vec3_t),
+        use_v_ref: wp.int32,
         a: wp.array(dtype=vec3_t),
         mass: wp.array(dtype=f_t),
         bc_mask: wp.array(dtype=wp.int32),
@@ -44,6 +67,9 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         use_radius: wp.int32,
         dt_half: f_t,
         dt: f_t,
+        energy_buf: wp.array(dtype=wp.float64),
+        normal_impulse: wp.array(dtype=wp.vec3d),
+        friction_impulse: wp.array(dtype=wp.vec3d),
     ):
         tid = wp.tid()
         nid = slave_nodes[tid]
@@ -57,6 +83,12 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         ai = a[nid]
 
         # Predict admissible trial velocity respecting fixed-DOF BCs
+        v_src = v_ref[nid] if use_v_ref != 0 else vi
+        v_start = vec3_t(
+            f_t(0.0) if (mask & 1) != 0 else v_src[0],
+            f_t(0.0) if (mask & 2) != 0 else v_src[1],
+            f_t(0.0) if (mask & 4) != 0 else v_src[2],
+        )
         vx_tr = f_t(0.0) if (mask & 1) != 0 else vi[0] + dt_half * ai[0]
         vy_tr = f_t(0.0) if (mask & 2) != 0 else vi[1] + dt_half * ai[1]
         vz_tr = f_t(0.0) if (mask & 4) != 0 else vi[2] + dt_half * ai[2]
@@ -89,12 +121,14 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         if alpha <= f_t(0.0):
             return
 
-        dv = alpha * n_free
+        dv_n = alpha * n_free
         # Physical normal reaction impulse multiplier is alpha (NOT alpha * |n_free|),
         # because R_wall = m * alpha * n projects onto free DOFs as m * alpha * n_free.
         dv_n_mag = alpha
 
         # Optional Coulomb friction (stick-slip) restricted to free DOFs
+        dv_t = vec3_t(f_t(0.0), f_t(0.0), f_t(0.0))
+        has_fric_imp = wp.int32(0)
         if mu > f_t(0.0):
             vn_tr = wp.dot(v_tr, normal)
             vt_raw = v_tr - vn_tr * normal
@@ -108,9 +142,51 @@ def _get_rwall_kernel(prec: Precision) -> Any:
             if v_t_mag > f_t(0.0):
                 dv_t_max = mu * dv_n_mag
                 scale = wp.min(f_t(1.0), dv_t_max / v_t_mag)
-                dv = dv - scale * v_t
+                dv_t = -scale * v_t
+                has_fric_imp = wp.int32(1)
 
+        dv = dv_n + dv_t
         a[nid] = ai + dv / dt_half
+        v_new = v_tr + dv
+        if use_v_ref != 0:
+            # Track ONLY wall impulse velocity increments (never bake dt_half*a_i into v_ref)
+            v_ref[nid] = v_start + dv
+
+        # Promote operands to float64 BEFORE dot product to avoid float32 overflow
+        m64 = wp.float64(m)
+        vm0 = wp.float64(0.5) * (wp.float64(v_start[0]) + wp.float64(v_new[0]))
+        vm1 = wp.float64(0.5) * (wp.float64(v_start[1]) + wp.float64(v_new[1]))
+        vm2 = wp.float64(0.5) * (wp.float64(v_start[2]) + wp.float64(v_new[2]))
+        dw_n = m64 * (
+            wp.float64(dv_n[0]) * vm0 + wp.float64(dv_n[1]) * vm1 + wp.float64(dv_n[2]) * vm2
+        )
+        dw_t = m64 * (
+            wp.float64(dv_t[0]) * vm0 + wp.float64(dv_t[1]) * vm1 + wp.float64(dv_t[2]) * vm2
+        )
+        wp.atomic_add(energy_buf, 3, dw_n)
+
+        # Physical wall normal reaction impulse is m * alpha * normal (not conflated with BC support)
+        ma64 = m64 * wp.float64(alpha)
+        wp.atomic_add(
+            normal_impulse,
+            0,
+            wp.vec3d(
+                ma64 * wp.float64(normal[0]),
+                ma64 * wp.float64(normal[1]),
+                ma64 * wp.float64(normal[2]),
+            ),
+        )
+        if has_fric_imp != 0:
+            wp.atomic_add(energy_buf, 4, dw_t)
+            wp.atomic_add(
+                friction_impulse,
+                0,
+                wp.vec3d(
+                    m64 * wp.float64(dv_t[0]),
+                    m64 * wp.float64(dv_t[1]),
+                    m64 * wp.float64(dv_t[2]),
+                ),
+            )
 
     return apply_rwall_plane
 
@@ -147,6 +223,15 @@ class RigidWallHandler:
             self.use_radius = 0
             self.radius_sq = prec.wp_float(0.0)
 
+        self.normal_impulse = wp.zeros(1, dtype=wp.vec3d, device=device)
+        self.friction_impulse = wp.zeros(1, dtype=wp.vec3d, device=device)
+
+    def get_reaction_impulses(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return independent float64 copies of (normal_impulse, friction_impulse)."""
+        jn = np.array(self.normal_impulse.numpy()[0], dtype=np.float64, copy=True)
+        jt = np.array(self.friction_impulse.numpy()[0], dtype=np.float64, copy=True)
+        return jn, jt
+
     def apply(
         self,
         x: Any,
@@ -157,10 +242,13 @@ class RigidWallHandler:
         dt_half: float,
         dt: float,
         energy_buf: Any,
+        v_ref: Optional[Any] = None,
     ) -> None:
         if self.n_slaves == 0:
             return
         f_t = self.prec.wp_float
+        use_ref = 1 if v_ref is not None else 0
+        v_ref_arr = v_ref if v_ref is not None else v
         wp.launch(
             self._kernel,
             dim=self.n_slaves,
@@ -168,6 +256,8 @@ class RigidWallHandler:
                 self.slave_nodes,
                 x,
                 v,
+                v_ref_arr,
+                use_ref,
                 a,
                 mass,
                 bc_mask,
@@ -178,6 +268,9 @@ class RigidWallHandler:
                 self.use_radius,
                 f_t(dt_half),
                 f_t(dt),
+                energy_buf,
+                self.normal_impulse,
+                self.friction_impulse,
             ],
             device=self.device,
         )
