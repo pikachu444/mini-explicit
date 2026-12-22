@@ -1,0 +1,22 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Simulation outputs & temporary artifacts
+*.vtu
+*.pvd
+*.rst
+*.rad.tmp
+scratch/
+out/
+results/
+examples/**/output/
+examples/**/energy.csv
+
+# Warp cache
+.warp_cache/
