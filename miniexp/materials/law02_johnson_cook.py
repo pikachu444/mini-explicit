@@ -132,7 +132,7 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
                 ep_dot = d_ep * inv_dt
                 sy = yield_stress(ep_cur, ep_dot, params)
                 f_val = s_eq - three_G * d_ep - sy
-                if wp.abs(f_val) <= tol or (d_ep_hi - d_ep_lo) <= f_t(nr_tol) * wp.max(d_ep_hi, f_t(1e-12)):
+                if wp.abs(f_val) <= tol:
                     break
                 if f_val > f_t(0.0):
                     d_ep_lo = d_ep
