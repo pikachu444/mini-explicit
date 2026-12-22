@@ -104,7 +104,7 @@ class SolidProperty:
     prop_id: int
     name: str = ""
     hg_visc: float = 0.05
-    hg_stiff: float = 0.015
+    hg_stiff: float = 0.15
     q1_quad: float = 1.5
     q2_lin: float = 0.06
     vol_min_ratio: float = 0.05

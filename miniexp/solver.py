@@ -610,8 +610,9 @@ class Solver:
                 history.append(**self._read_energies(initial_energy, cycle, t, dt))
 
             if vtk_writer is not None and next_vtk_t is not None and t >= next_vtk_t - t_tol:
-                self._write_vtk_snapshot(vtk_writer, frame_idx, t)
-                frame_idx += 1
+                if t < t_end - t_tol:
+                    self._write_vtk_snapshot(vtk_writer, frame_idx, t)
+                    frame_idx += 1
                 while next_vtk_t <= t + t_tol:
                     next_vtk_t += float(out.dt_vtk)
 
@@ -641,13 +642,11 @@ class Solver:
             if st != 0:
                 status_code = st
 
-        # Record final energy sample (refreshing if already logged at final cycle before sync)
+        # Record final energy sample cleanly (replace if already logged at final cycle)
         final_energies = self._read_energies(initial_energy, cycle, t, dt_old)
         if history.records and history.records[-1].cycle == cycle:
-            history.records[-1] = history.append(**final_energies)
-            history.records.pop()  # replace cleanly
-        else:
-            history.append(**final_energies)
+            history.records.pop()
+        history.append(**final_energies)
 
         pvd_path: Optional[Path] = None
         csv_path: Optional[Path] = None

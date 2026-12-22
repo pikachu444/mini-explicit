@@ -1,0 +1,257 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""Reusable structured quarter-cylinder hex8 mesh generator for Taylor bar benchmark."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from miniexp import (
+    JohnsonCookMaterial,
+    Model,
+    OutputRequest,
+    Part,
+    SolidProperty,
+)
+
+
+def generate_quarter_cylinder_hex8(
+    radius: float = 0.0032,
+    length: float = 0.0324,
+    n_radial: int = 3,
+    n_arc: int = 3,
+    n_axial: int = 36,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a butterfly-grid (O-grid) quarter-cylinder hex8 mesh in +x, +y, +z.
+
+    Symmetry planes: x = 0 and y = 0.
+    Impact face: z = 0. Free end: z = length.
+
+    For n_radial = n_arc = 3, n_axial = 36:
+      - Cross-section has 3*3 (core) + 2*3*3 (rim) = 27 quads? Wait:
+        Standard O-grid quarter disk has:
+        - Core square: nr x nr quads mapped smoothly to radius fraction f_core
+        - Two outer sectors wrapping +x and +y faces: nr x n_ring quads each
+      With core_n = n_radial and ring_n = n_radial:
+        27 quads * 36 axial layers = 972 elements (or 6*6 -> 1296? let's compute exact).
+      With core_n = 4, ring_n = 2, n_axial = 36:
+        (4*4 + 2*4*2) = 32 quads * 36 = 1152 elems.
+      With core_n = 3, ring_n = 3, n_axial = 48:
+        27 * 48 = 1296 elems!
+    """
+    # Build 2D O-grid quarter disk (x >= 0, y >= 0) with exact positive Jacobian quads.
+    # Topology:
+    #   Core: (n_arc + 1) x (n_arc + 1) grid in [0, c] x [0, c]
+    #   Right rim: connects core right edge (i = n_arc, j = 0..n_arc) radially to arc theta in [0, pi/4]
+    #   Top rim:   connects core top edge   (j = n_arc, i = 0..n_arc) radially to arc theta in [pi/4, pi/2]
+    f_core = 0.55
+    c = f_core * radius
+    # Mild circular bow on core corner so quads are very well shaped
+    core_nodes: list[tuple[float, float]] = []
+    core_idx = np.zeros((n_arc + 1, n_arc + 1), dtype=np.int32)
+
+    pts_2d: list[tuple[float, float]] = []
+
+    def add_pt(x: float, y: float) -> int:
+        idx = len(pts_2d)
+        pts_2d.append((float(x), float(y)))
+        return idx
+
+    # Core nodes
+    for j in range(n_arc + 1):
+        eta = j / n_arc  # [0, 1]
+        for i in range(n_arc + 1):
+            xi = i / n_arc  # [0, 1]
+            # Smoothly curve the outer boundary of core toward a circle of radius c
+            r_box = max(xi, eta)
+            if r_box == 0.0:
+                x, y = 0.0, 0.0
+            else:
+                norm_l2 = np.hypot(xi, eta)
+                # Blend square and circle near boundary (alpha=0.55 for clean angles)
+                blend = 0.45 * r_box
+                s = (1.0 - blend) + blend * (r_box / norm_l2)
+                x = c * xi * s
+                y = c * eta * s
+            core_idx[i, j] = add_pt(x, y)
+
+    quads_2d: list[tuple[int, int, int, int]] = []
+    for j in range(n_arc):
+        for i in range(n_arc):
+            quads_2d.append(
+                (core_idx[i, j], core_idx[i + 1, j], core_idx[i + 1, j + 1], core_idx[i, j + 1])
+            )
+
+    # Outer rim: Right sector (theta from 0 to pi/4), starting from core right edge
+    right_idx = np.zeros((n_radial + 1, n_arc + 1), dtype=np.int32)
+    right_idx[0, :] = core_idx[n_arc, :]
+    corner_arc_nodes = np.zeros(n_radial + 1, dtype=np.int32)
+    corner_arc_nodes[0] = core_idx[n_arc, n_arc]
+
+    for kr in range(1, n_radial + 1):
+        t = kr / n_radial
+        for j in range(n_arc + 1):
+            x0, y0 = pts_2d[core_idx[n_arc, j]]
+            theta = (np.pi / 4.0) * (j / n_arc)
+            x1 = radius * np.cos(theta)
+            y1 = radius * np.sin(theta)
+            x = (1.0 - t) * x0 + t * x1
+            y = (1.0 - t) * y0 + t * y1
+            idx = add_pt(x, y)
+            right_idx[kr, j] = idx
+            if j == n_arc:
+                corner_arc_nodes[kr] = idx
+
+    for kr in range(n_radial):
+        for j in range(n_arc):
+            quads_2d.append(
+                (
+                    right_idx[kr, j],
+                    right_idx[kr + 1, j],
+                    right_idx[kr + 1, j + 1],
+                    right_idx[kr, j + 1],
+                )
+            )
+
+    # Outer rim: Top sector (theta from pi/2 down to pi/4), starting from core top edge
+    top_idx = np.zeros((n_radial + 1, n_arc + 1), dtype=np.int32)
+    top_idx[0, :] = core_idx[:, n_arc]
+    for kr in range(1, n_radial + 1):
+        t = kr / n_radial
+        top_idx[kr, n_arc] = corner_arc_nodes[kr]
+        for i in range(n_arc):
+            x0, y0 = pts_2d[core_idx[i, n_arc]]
+            theta = (np.pi / 2.0) - (np.pi / 4.0) * (i / n_arc)
+            x1 = radius * np.cos(theta)
+            y1 = radius * np.sin(theta)
+            x = (1.0 - t) * x0 + t * x1
+            y = (1.0 - t) * y0 + t * y1
+            top_idx[kr, i] = add_pt(x, y)
+
+    for kr in range(n_radial):
+        for i in range(n_arc):
+            # Counter-clockwise orientation in (+x, +y):
+            # (i, kr) -> (i+1, kr) -> (i+1, kr+1) -> (i, kr+1)
+            quads_2d.append(
+                (
+                    top_idx[kr, i],
+                    top_idx[kr, i + 1],
+                    top_idx[kr + 1, i + 1],
+                    top_idx[kr + 1, i],
+                )
+            )
+
+    pts_2d_arr = np.asarray(pts_2d, dtype=np.float64)
+    n2d = pts_2d_arr.shape[0]
+    zs = np.linspace(0.0, length, n_axial + 1)
+
+    nodes_3d = np.zeros(((n_axial + 1) * n2d, 3), dtype=np.float64)
+    for k, z in enumerate(zs):
+        s = k * n2d
+        nodes_3d[s : s + n2d, 0] = pts_2d_arr[:, 0]
+        nodes_3d[s : s + n2d, 1] = pts_2d_arr[:, 1]
+        nodes_3d[s : s + n2d, 2] = z
+
+    conn = np.zeros((n_axial * len(quads_2d), 8), dtype=np.int32)
+    e = 0
+    for k in range(n_axial):
+        b0 = k * n2d
+        b1 = (k + 1) * n2d
+        for q0, q1, q2, q3 in quads_2d:
+            conn[e, 0] = b0 + q0
+            conn[e, 1] = b0 + q1
+            conn[e, 2] = b0 + q2
+            conn[e, 3] = b0 + q3
+            conn[e, 4] = b1 + q0
+            conn[e, 5] = b1 + q1
+            conn[e, 6] = b1 + q2
+            conn[e, 7] = b1 + q3
+            e += 1
+
+    # Verify all 2D quads are positively oriented (CCW)
+    for e_i in range(len(quads_2d)):
+        p = nodes_3d[conn[e_i, :4], :2]
+        cross = (p[1, 0] - p[0, 0]) * (p[3, 1] - p[0, 1]) - (p[1, 1] - p[0, 1]) * (p[3, 0] - p[0, 0])
+        if cross <= 0.0:
+            raise RuntimeError(f"Inverted 2D quad at index {e_i}: cross={cross}")
+
+    return nodes_3d, conn
+
+
+def build_taylor_bar_model(
+    n_radial: int = 3,
+    n_arc: int = 3,
+    n_axial: int = 48,
+    hg_visc: float = 0.05,
+    hg_stiff: float = 0.15,
+    q1_quad: float = 1.5,
+    q2_lin: float = 0.06,
+    t_end: float = 8.0e-5,
+    cfl: float = 0.9,
+    output_dir: str | None = None,
+) -> Model:
+    """Build the Abaqus/Issue #1 Taylor bar model (copper rod, quarter symmetry).
+
+    Parameters from Issue #1 §6.1:
+      L = 32.4 mm, R = 3.2 mm, v0 = -227 m/s
+      E = 110 GPa, nu = 0.3, rho = 8970 kg/m^3, sigma_y = 314 MPa (perfect plasticity)
+      t_end = 80 us
+    """
+    nodes, conn = generate_quarter_cylinder_hex8(
+        radius=0.0032,
+        length=0.0324,
+        n_radial=n_radial,
+        n_arc=n_arc,
+        n_axial=n_axial,
+    )
+
+    m = Model(title="taylor_bar_copper")
+    nidx = m.add_nodes(nodes)
+    m.add_material(
+        JohnsonCookMaterial(
+            mat_id=1,
+            name="copper_epp",
+            rho=8970.0,
+            E=110.0e9,
+            nu=0.3,
+            A=314.0e6,
+            B=0.0,
+            n=1.0,
+            C=0.0,
+            eps0_dot=1.0,
+        )
+    )
+    m.add_property(
+        SolidProperty(
+            prop_id=1,
+            name="solid_hex8",
+            hg_visc=hg_visc,
+            hg_stiff=hg_stiff,
+            q1_quad=q1_quad,
+            q2_lin=q2_lin,
+        )
+    )
+    m.add_part(Part(part_id=1, name="rod", material_id=1, property_id=1))
+    m.add_elements("hex8", part_id=1, conn=conn)
+
+    # Symmetry planes
+    sym_x = np.where(np.abs(nodes[:, 0]) < 1e-10)[0].astype(np.int32)
+    sym_y = np.where(np.abs(nodes[:, 1]) < 1e-10)[0].astype(np.int32)
+    m.add_bc(sym_x, fix_x=True)
+    m.add_bc(sym_y, fix_y=True)
+
+    # Initial velocity vz = -227 m/s
+    m.add_inivel(nidx, vx=0.0, vy=0.0, vz=-227.0)
+
+    # Rigid frictionless wall at z = 0, normal +z
+    m.add_rwall(origin=(0.0, 0.0, 0.0), normal=(0.0, 0.0, 1.0), friction=0.0)
+
+    m.output = OutputRequest(
+        t_end=t_end,
+        cfl=cfl,
+        dt_history=2.0e-6,
+        dt_vtk=1.0e-5 if output_dir else None,
+        output_dir=output_dir,
+    )
+    return m
