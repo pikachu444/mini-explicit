@@ -8,7 +8,16 @@
 """Material law specification container and helpers."""
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Optional
+
+import warp as wp
+
+
+@wp.func
+def midpoint_work(sigma: Any, sigma_new: Any, D: Any, dt: Any) -> wp.float64:
+    # The stress power can overflow float32 even when its time integral fits.
+    stress_sum = wp.mat33d(sigma) + wp.mat33d(sigma_new)
+    return wp.float64(0.5) * wp.ddot(stress_sum, wp.mat33d(D)) * wp.float64(dt)
 
 
 @dataclass(frozen=True)
@@ -19,6 +28,10 @@ class MaterialLawSpec:
     n_state: int
     param_struct: Any
     pack_params: Callable[[Any], Any]
-    update_stress: Any  # @wp.func(sigma, D, dt, params, state, ip) -> (sigma_new, d_ie_density)
+    # @wp.func(sigma, D, dt, params, state, ip, aux_f, aux_i) -> tuple[m_t, f_t, wp.int32]
+    # (sigma_new, d_ie_density, conv_ok). 1 = converged, 0 = failed with state unchanged.
+    update_stress: Any
     sound_speed: Any  # @wp.func(params) -> float
     tangent_shear: Any  # @wp.func(params, state, ip) -> float
+    # Optional block-level packer returning (mat_params_arr, aux_f, aux_i) for tabulated laws
+    pack_block_params: Optional[Callable[[Any, str, Any], tuple[Any, Any, Any]]] = None

@@ -59,6 +59,10 @@ class EnergyRecord:
     (`KE + IE + HG - W_ext`) without absorbing rigid wall dissipation.
     `energy_balance_ratio` accounts separately for normal and frictional rigid
     wall work (`total_energy - (W_rwall_n + W_rwall_f)`).
+
+    At Step 4b and final synchronization, leapfrog samples KE(t - dt/2)
+    using the last step size. W_ext uses dx = dt * v_new, so single-step
+    energy ratios under load can differ from unity by O(dt).
     """
 
     cycle: int
@@ -94,6 +98,11 @@ class EnergyHistory:
         rwall_normal_work: float = 0.0,
         rwall_friction_work: float = 0.0,
     ) -> EnergyRecord:
+        """Record staggered leapfrog KE(t - dt/2) with work through time t.
+
+        W_ext uses dx = dt * v_new. This timing difference can contribute
+        an O(dt) discrepancy to either single-step ratio under load.
+        """
         total = kinetic_energy + internal_energy + hourglass_energy - external_work
         total_with_rwall = total - (rwall_normal_work + rwall_friction_work)
         ref = (

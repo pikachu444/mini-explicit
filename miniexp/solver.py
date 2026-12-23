@@ -38,10 +38,12 @@ Status codes:
   - STATUS_INVERSION = 1 (element inversion/failure; returned if abort_on_inversion=False)
   - STATUS_DT_COLLAPSE = 2 (diagnostic code recorded on solver.last_status_code before raising RuntimeError)
   - STATUS_MAX_CYCLES = 3 (early stop due to max_cycles before reaching t_end)
+  - STATUS_MATERIAL_NONCONVERGENCE = 4 (failed constitutive return mapping)
 """
 
 from dataclasses import dataclass, field
 import functools
+from itertools import combinations
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -52,13 +54,35 @@ import warp as wp
 
 from miniexp.elements import get_element_handler
 from miniexp.io.vtk import EnergyHistory, VtkWriter
-from miniexp.model import ElementBlock, Model, OutputRequest
+from miniexp.model import ElementBlock, Model, OutputRequest, RigidWall
 from miniexp.precision import Precision, get_precision, select_device
 
 STATUS_OK = 0
 STATUS_INVERSION = 1
 STATUS_DT_COLLAPSE = 2
 STATUS_MAX_CYCLES = 3
+STATUS_MATERIAL_NONCONVERGENCE = 4
+
+
+def _walls_coupled(a: RigidWall, b: RigidWall, bc_mask: np.ndarray) -> bool:
+    """Check global and free-DOF normals only on shared slave nodes."""
+    i, j = a.node_indices, b.node_indices
+    shared = j if i is None else i if j is None else np.intersect1d(i, j)
+    masks = bc_mask if shared is None else bc_mask[shared]
+    if not masks.size:
+        return False
+    normals = np.array([a.normal, b.normal], dtype=np.float64)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    if abs(np.dot(*normals)) > 1e-6:
+        return True
+    # Removing a constrained component can destroy global orthogonality.
+    for mask in np.unique(masks):
+        if mask:
+            u, v = normals[:, (mask & np.array([1, 2, 4])) == 0]
+            nu, nv = np.linalg.norm(u), np.linalg.norm(v)
+            if nu > 1e-12 and nv > 1e-12 and abs(u @ v) / (nu * nv) > 1e-6:
+                return True
+    return False
 
 
 @functools.lru_cache(maxsize=4)
@@ -92,13 +116,17 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         load_nodes: wp.array(dtype=wp.int32),
         load_forces: wp.array(dtype=vec3_t),
         v: wp.array(dtype=vec3_t),
+        mass: wp.array(dtype=wp.float64),
         dt: f_t,
         energy_buf: wp.array(dtype=wp.float64),
     ):
         tid = wp.tid()
         nid = load_nodes[tid]
-        dw = wp.dot(load_forces[tid], v[nid]) * dt
-        wp.atomic_add(energy_buf, 2, wp.float64(dw))
+        # An orphan can retain velocity but no longer responds to the load.
+        if mass[nid] <= wp.float64(0.0):
+            return
+        dw = wp.dot(wp.vec3d(load_forces[tid]), wp.vec3d(v[nid])) * wp.float64(dt)
+        wp.atomic_add(energy_buf, 2, dw)
 
     @wp.kernel
     def project_bc_velocity(
@@ -118,16 +146,15 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
     @wp.kernel
     def compute_acceleration_and_bc(
         f: wp.array(dtype=vec3_t),
-        mass: wp.array(dtype=f_t),
+        mass: wp.array(dtype=wp.float64),
         bc_mask: wp.array(dtype=wp.int32),
         v: wp.array(dtype=vec3_t),
         a: wp.array(dtype=vec3_t),
     ):
         tid = wp.tid()
         m = mass[tid]
-        if m > f_t(0.0):
-            inv_m = f_t(1.0) / m
-            ai = f[tid] * inv_m
+        if m > wp.float64(0.0):
+            ai = vec3_t(wp.vec3d(f[tid]) / m)
         else:
             ai = vec3_t(f_t(0.0), f_t(0.0), f_t(0.0))
 
@@ -180,33 +207,38 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
     # Float64 diagnostic accumulators (even during float32 simulations) to avoid drift at 1M nodes
     @wp.kernel
     def compute_kinetic_energy_f64(
-        mass: wp.array(dtype=f_t),
+        mass: wp.array(dtype=wp.float64),
         v: wp.array(dtype=vec3_t),
         ke_out: wp.array(dtype=wp.float64),
     ):
         tid = wp.tid()
-        vi = v[tid]
-        vx = wp.float64(vi[0])
-        vy = wp.float64(vi[1])
-        vz = wp.float64(vi[2])
-        m = wp.float64(mass[tid])
-        ke_i = wp.float64(0.5) * m * (vx * vx + vy * vy + vz * vz)
+        vi = wp.vec3d(v[tid])
+        ke_i = wp.float64(0.5) * mass[tid] * wp.dot(vi, vi)
         wp.atomic_add(ke_out, 0, ke_i)
 
     @wp.kernel
     def compute_linear_momentum_f64(
-        mass: wp.array(dtype=f_t),
+        mass: wp.array(dtype=wp.float64),
         v: wp.array(dtype=vec3_t),
         mom_out: wp.array(dtype=wp.vec3d),
     ):
         tid = wp.tid()
-        vi = v[tid]
-        m = wp.float64(mass[tid])
-        wp.atomic_add(
-            mom_out,
-            0,
-            wp.vec3d(m * wp.float64(vi[0]), m * wp.float64(vi[1]), m * wp.float64(vi[2])),
-        )
+        wp.atomic_add(mom_out, 0, mass[tid] * wp.vec3d(v[tid]))
+
+    @wp.kernel
+    def clamp_orphaned_mass(
+        mass: wp.array(dtype=wp.float64),
+        base_point_mass: wp.array(dtype=wp.float64),
+        node_elem_count: wp.array(dtype=wp.int32),
+        status_buf: wp.array(dtype=wp.int32),
+    ):
+        tid = wp.tid()
+        if node_elem_count[tid] <= 0:
+            mass[tid] = base_point_mass[tid]
+        elif not (mass[tid] > wp.float64(0.0)):
+            wp.atomic_max(status_buf, 0, 1)
+        if tid == 0:
+            status_buf[2] = 0
 
     return {
         "zero_forces_and_dt": zero_forces_and_dt,
@@ -217,6 +249,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         "leapfrog_step": leapfrog_step,
         "compute_kinetic_energy_f64": compute_kinetic_energy_f64,
         "compute_linear_momentum_f64": compute_linear_momentum_f64,
+        "clamp_orphaned_mass": clamp_orphaned_mass,
     }
 
 
@@ -232,7 +265,11 @@ class SolverConfig:
 
 @dataclass
 class RunResult:
-    """Completed simulation summary and independent final host snapshots."""
+    """Simulation summary and independent final host snapshots.
+
+    With non-OK status these are diagnostics. After an aborted parallel
+    launch, healthy elements may already contain partial step updates.
+    """
 
     cycles: int
     final_time: float
@@ -287,9 +324,10 @@ class Solver:
             if bits:
                 bc_np[bc.node_indices] |= bits
 
-        mass_np = np.zeros(self.num_nodes, dtype=np_f)
+        # Removing a massive element must preserve a small neighbor's contribution.
+        mass_np = np.zeros(self.num_nodes, dtype=np.float64)
         for pm in model.point_masses:
-            np.add.at(mass_np, pm.node_indices, pm.masses.astype(np_f))
+            np.add.at(mass_np, pm.node_indices, pm.masses)
 
         # Device-resident state arrays
         self.x0 = wp.array(x0_np, dtype=vec3_t, device=self.device)
@@ -297,7 +335,9 @@ class Solver:
         self.v = wp.array(v0_np, dtype=vec3_t, device=self.device)
         self.a = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
         self.f = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
-        self.mass = wp.array(mass_np, dtype=wp_f, device=self.device)
+        self.mass = wp.array(mass_np, dtype=wp.float64, device=self.device)
+        self.base_point_mass = wp.array(mass_np.copy(), dtype=wp.float64, device=self.device)
+        self.node_elem_count = wp.zeros(self.num_nodes, dtype=wp.int32, device=self.device)
         self.bc_mask = wp.array(bc_np, dtype=wp.int32, device=self.device)
 
         # Scalar buffers on device (diagnostics always float64)
@@ -308,9 +348,9 @@ class Solver:
         self.energy_buf = wp.zeros(5, dtype=wp.float64, device=self.device)
         self.ke_buf = wp.zeros(1, dtype=wp.float64, device=self.device)
         self.mom_buf = wp.zeros(1, dtype=wp.vec3d, device=self.device)
-        # status_buf[0] = error flag (0=ok, 1=inversion), [1] = min failing global elem id
+        # Status, minimum inverted ID, deletion flag, minimum unconverged ID.
         self.status_buf = wp.array(
-            np.array([0, 2147483647], dtype=np.int32), dtype=wp.int32, device=self.device
+            np.array([0, 2147483647, 0, 2147483647], dtype=np.int32), dtype=wp.int32, device=self.device
         )
 
         # Constant external loads (optional)
@@ -340,8 +380,8 @@ class Solver:
         self.block_states: List[tuple[Any, Any]] = []
         for block in self.element_blocks:
             handler = get_element_handler(block.elem_type)
-            bstate = handler.init_block(block, x0_np, self.device, self.prec)
-            handler.assemble_mass(bstate, self.mass)
+            bstate = handler.init_block(block, self._x0_host, self.device, self.prec)
+            handler.assemble_mass(bstate, self.mass, self.node_elem_count)
             self.block_states.append((handler, bstate))
 
         # Validate positive mass on loaded / unconstrained nodes
@@ -378,27 +418,15 @@ class Solver:
                 )
             if len(self.rwall_states) > 1:
                 self._rwall_v_ref = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
-            # Warn on sequential Gauss-Seidel ordering dependence for multiple non-orthogonal walls
-            if len(model.rigid_walls) > 1:
-                for i in range(len(model.rigid_walls)):
-                    rw_i = model.rigid_walls[i]
-                    ni = np.asarray(rw_i.normal, dtype=np.float64)
-                    ni = ni / np.linalg.norm(ni)
-                    si = None if rw_i.node_indices is None else set(rw_i.node_indices.tolist())
-                    for j in range(i + 1, len(model.rigid_walls)):
-                        rw_j = model.rigid_walls[j]
-                        nj = np.asarray(rw_j.normal, dtype=np.float64)
-                        nj = nj / np.linalg.norm(nj)
-                        dot_ij = float(np.dot(ni, nj))
-                        if abs(dot_ij) > 1e-6:
-                            sj = None if rw_j.node_indices is None else set(rw_j.node_indices.tolist())
-                            if si is None or sj is None or bool(si & sj):
-                                warnings.warn(
-                                    f"Multiple non-orthogonal rigid walls (ids {rw_i.wall_id}, {rw_j.wall_id}) "
-                                    f"share slave nodes; sequential projection is Gauss-Seidel order-dependent.",
-                                    UserWarning,
-                                    stacklevel=2,
-                                )
+            for rw_i, rw_j in combinations(model.rigid_walls, 2):
+                if _walls_coupled(rw_i, rw_j, bc_np):
+                    warnings.warn(
+                        f"Rigid walls (ids {rw_i.wall_id}, {rw_j.wall_id}) share slave nodes "
+                        "with non-orthogonal global or projected normals. Sequential projection "
+                        "is Gauss-Seidel order-dependent.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
     def compute_kinetic_energy(self) -> float:
         self.ke_buf.zero_()
@@ -479,16 +507,42 @@ class Solver:
             cell_data=cell_fields if cell_fields else None,
         )
 
+    def _launch_internal_forces(self, dt_old: float, cfl: float) -> None:
+        for handler, bstate in self.block_states:
+            handler.launch_internal_forces(
+                bstate, self.x, self.v, self.f, dt_old, self.dt_min_buf,
+                self.energy_buf, self.status_buf, cfl,
+            )
+
     def _check_status_or_raise(self, cycle: int, t: float) -> int:
         st_arr = self.status_buf.numpy()
+        element_status = int(st_arr[0])
+        if int(st_arr[2]) != 0:
+            # Subtracting a deleted heavy element can erase a light neighbor.
+            wp.copy(self.mass, self.base_point_mass)
+            self.node_elem_count.zero_()
+            for handler, bstate in self.block_states:
+                handler.reassemble_active_mass(bstate, self.mass, self.node_elem_count)
+            wp.launch(
+                self._kernels["clamp_orphaned_mass"],
+                dim=self.num_nodes,
+                inputs=[self.mass, self.base_point_mass, self.node_elem_count, self.status_buf],
+                device=self.device,
+            )
+            # CUDA readback above predates the live-node mass check.
+            st_arr = self.status_buf.numpy()
         st = int(st_arr[0])
-        if st != 0:
+        if st != STATUS_OK:
+            self.last_status_code = st
             if self.config.abort_on_inversion:
-                bad_elem = int(st_arr[1])
-                raise RuntimeError(
-                    f"Element inversion/failure detected at cycle={cycle}, "
-                    f"t={t:.6e}, status={st}, elem_id={bad_elem}"
-                )
+                context = f"cycle={cycle}, t={t:.6e}, status={st}"
+                if element_status == STATUS_OK:
+                    raise RuntimeError(f"Nonpositive live-node mass after deletion at {context}")
+                cause = "Element inversion/failure"
+                if st == STATUS_MATERIAL_NONCONVERGENCE:
+                    cause = "Material nonconvergence"
+                eid = st_arr[3] if st == STATUS_MATERIAL_NONCONVERGENCE else st_arr[1]
+                raise RuntimeError(f"{cause} detected at {context}, elem_id={eid}")
         return st
 
     def run(self) -> RunResult:
@@ -576,22 +630,14 @@ class Solver:
                 )
 
             # 3. Element block internal forces & Courant stable dt
-            for handler, bstate in self.block_states:
-                handler.launch_internal_forces(
-                    bstate,
-                    self.x,
-                    self.v,
-                    self.f,
-                    dt_old,
-                    self.dt_min_buf,
-                    self.energy_buf,
-                    self.status_buf,
-                    cfl,
-                )
+            self._launch_internal_forces(dt_old, cfl)
 
             # 4. Read back ONLY scalar dt (and status flag if elements exist)
             if self.block_states:
                 dt = float(self.dt_min_buf.numpy()[0])
+                # Recover only the actual rounded cap, preserving smaller Courant steps.
+                if self.prec.name == "float32" and dt == float(np.float32(step_dt_cap)):
+                    dt = step_dt_cap
                 st = self._check_status_or_raise(cycle, t)
                 if st != 0:
                     status_code = st
@@ -627,8 +673,11 @@ class Solver:
                 raise RuntimeError(
                     f"Non-positive or collapsed time step dt={dt!r} at cycle={cycle}, t={t:.6e}"
                 )
-            if t + dt > t_end:
+            if t + dt >= t_end - t_tol:
                 dt = t_end - t
+            elif self.prec.name == "float32" and t_end - (t + dt) < 1e-4 * dt:
+                # Avoid an ill-conditioned last increment without raising the CFL step.
+                dt = 0.5 * (t_end - t)
             if not (t + dt > t):
                 status_code = STATUS_DT_COLLAPSE
                 self.last_status_code = STATUS_DT_COLLAPSE
@@ -674,7 +723,7 @@ class Solver:
                 wp.launch(
                     lw_kern,
                     dim=self._n_loads,
-                    inputs=[self._load_nodes, self._load_forces, self.v, f_t(dt), self.energy_buf],
+                    inputs=[self._load_nodes, self._load_forces, self.v, self.mass, f_t(dt), self.energy_buf],
                     device=self.device,
                 )
 
@@ -692,18 +741,7 @@ class Solver:
                 inputs=[self.f, self.dt_min_buf, f_t(dt_max)],
                 device=self.device,
             )
-            for handler, bstate in self.block_states:
-                handler.launch_internal_forces(
-                    bstate,
-                    self.x,
-                    self.v,
-                    self.f,
-                    dt_old,
-                    self.dt_min_buf,
-                    self.energy_buf,
-                    self.status_buf,
-                    cfl,
-                )
+            self._launch_internal_forces(dt_old, cfl)
             st = self._check_status_or_raise(cycle, t)
             if st != 0:
                 status_code = st
@@ -714,6 +752,8 @@ class Solver:
             termination_reason = "max_cycles"
         elif status_code == STATUS_INVERSION:
             termination_reason = "element_inversion"
+        elif status_code == STATUS_MATERIAL_NONCONVERGENCE:
+            termination_reason = "material_nonconvergence"
         else:
             termination_reason = "completed"
         self.last_status_code = status_code

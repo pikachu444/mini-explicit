@@ -108,7 +108,9 @@ fric_wall
 def test_m2_rad_adversarial_parsing(tmp_path: Path) -> None:
     """Astra M2 blocker regressions: packed fixed-width, whitespace ints, fractional IDs, unsupported opts."""
     # Packed 20-char adjacent fields with no whitespace separator
-    vals = _parse_row_floats("        1100000000000.300000000000000000", count=2, width=20)
+    vals = _parse_row_floats("        1100000000000.300000000000000000", count=2, width=20, fixed_width=True)
+    assert vals == pytest.approx([110.0e9, 0.3])
+    vals = _parse_row_floats("   1.10000000000e+110.300000000000000000", count=2, width=20)
     assert vals[0] == pytest.approx(110.0e9)
     assert vals[1] == pytest.approx(0.3)
 

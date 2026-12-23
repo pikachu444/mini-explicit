@@ -12,11 +12,17 @@ from typing import Dict
 from miniexp.materials.base import MaterialLawSpec
 from miniexp.materials.law01_elastic import make_law01_spec
 from miniexp.materials.law02_johnson_cook import make_law02_spec
+from miniexp.materials.law02_zerilli_armstrong import make_law02_za_spec
+from miniexp.materials.law36_plas_tab import make_law36_spec
+from miniexp.materials.law44_cowper_symonds import make_law44_spec
 from miniexp.precision import Precision
 
 MATERIAL_FACTORIES: Dict[str, object] = {
     "law01_elastic": make_law01_spec,
     "law02_johnson_cook": make_law02_spec,
+    "law02_zerilli_armstrong": make_law02_za_spec,
+    "law36_plas_tab": make_law36_spec,
+    "law44_cowper_symonds": make_law44_spec,
 }
 
 

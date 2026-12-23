@@ -58,7 +58,7 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         v_ref: wp.array(dtype=vec3_t),
         use_v_ref: wp.int32,
         a: wp.array(dtype=vec3_t),
-        mass: wp.array(dtype=f_t),
+        mass: wp.array(dtype=wp.float64),
         bc_mask: wp.array(dtype=wp.int32),
         p0: vec3_t,
         normal: vec3_t,
@@ -74,7 +74,7 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         tid = wp.tid()
         nid = slave_nodes[tid]
         m = mass[nid]
-        if m <= f_t(0.0) or dt <= f_t(0.0) or dt_half <= f_t(0.0):
+        if not (m > wp.float64(0.0)) or dt <= f_t(0.0) or dt_half <= f_t(0.0):
             return
 
         mask = bc_mask[nid]
@@ -153,40 +153,14 @@ def _get_rwall_kernel(prec: Precision) -> Any:
             v_ref[nid] = v_start + dv
 
         # Promote operands to float64 BEFORE dot product to avoid float32 overflow
-        m64 = wp.float64(m)
-        vm0 = wp.float64(0.5) * (wp.float64(v_start[0]) + wp.float64(v_new[0]))
-        vm1 = wp.float64(0.5) * (wp.float64(v_start[1]) + wp.float64(v_new[1]))
-        vm2 = wp.float64(0.5) * (wp.float64(v_start[2]) + wp.float64(v_new[2]))
-        dw_n = m64 * (
-            wp.float64(dv_n[0]) * vm0 + wp.float64(dv_n[1]) * vm1 + wp.float64(dv_n[2]) * vm2
-        )
-        dw_t = m64 * (
-            wp.float64(dv_t[0]) * vm0 + wp.float64(dv_t[1]) * vm1 + wp.float64(dv_t[2]) * vm2
-        )
-        wp.atomic_add(energy_buf, 3, dw_n)
+        v_mid = wp.float64(0.5) * (wp.vec3d(v_start) + wp.vec3d(v_new))
+        wp.atomic_add(energy_buf, 3, m * wp.dot(wp.vec3d(dv_n), v_mid))
 
         # Physical wall normal reaction impulse is m * alpha * normal (not conflated with BC support)
-        ma64 = m64 * wp.float64(alpha)
-        wp.atomic_add(
-            normal_impulse,
-            0,
-            wp.vec3d(
-                ma64 * wp.float64(normal[0]),
-                ma64 * wp.float64(normal[1]),
-                ma64 * wp.float64(normal[2]),
-            ),
-        )
+        wp.atomic_add(normal_impulse, 0, m * wp.float64(alpha) * wp.vec3d(normal))
         if has_fric_imp != 0:
-            wp.atomic_add(energy_buf, 4, dw_t)
-            wp.atomic_add(
-                friction_impulse,
-                0,
-                wp.vec3d(
-                    m64 * wp.float64(dv_t[0]),
-                    m64 * wp.float64(dv_t[1]),
-                    m64 * wp.float64(dv_t[2]),
-                ),
-            )
+            wp.atomic_add(energy_buf, 4, m * wp.dot(wp.vec3d(dv_t), v_mid))
+            wp.atomic_add(friction_impulse, 0, m * wp.vec3d(dv_t))
 
     return apply_rwall_plane
 

@@ -39,27 +39,50 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (Phase 1 / M0–M2)
+## 지원 범위 및 한계 (M0–M3)
 
-- **단위계 (`/BEGIN`)**: SI `(kg, m, s)`만 지원하며 입력 단위와 작업 단위가 일치해야 합니다(비-SI 단위 자동 환산은 향후 요구사항으로 분리, 현재는 `ValueError`로 명시 거부).
+- **엔지니어링 헌장 및 알려진 이슈**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md)
+- **단위계 (`/BEGIN`)**: 현재 SI `(kg, m, s)`만 지원하며 입력 단위와 작업 단위가 일치해야 합니다(비-SI 단위계 지원 및 자동 환산은 Phase C 예정).
+- **구성 방정식 (Materials)**:
+  - `LAW1` (`/MAT/LAW1`, `/MAT/ELAST`): 등방성 선형 탄성
+  - `LAW2` (`/MAT/LAW2`, `/MAT/PLAS_JOHNS`): Johnson-Cook 탄소성 (`ICC=1/2`, `sigma_max`, `rate_mode`)
+  - `PLAS_ZERIL` (`/MAT/PLAS_ZERIL`): 등온 BCC Zerilli-Armstrong (`.rad`에서는 필터링 제약으로 `C1*C4=0`만 허용, Python API에서 비필터 다중 조합 가능)
+  - `LAW36` (`/MAT/LAW36`, `/MAT/PLAS_TAB`): 구간 선형 테이블 탄소성 (`.rad`는 단일 커브, Python API는 다중 변형률 속도 커브 및 선형/로그 보간 지원)
+  - `LAW44` (`/MAT/LAW44`, `/MAT/COWPER`): Cowper-Symonds 속도 의존 탄소성
+- **조합 가능 파손 및 요소 삭제 (Composable Failure)**:
+  - `PlasticStrainFailure` (`eps_max` 및 `LAW36` 정적 커브 영점 교차 자동 유도)
+  - `/FAIL/JOHNSON` (`D1..D4`, 누적 손상 기반 삭제; `D5=0` 등온 전용)
+  - 삭제 시 `float64` 기준 활성 요소 질량 재조립(`reassemble_active_mass`) 및 고립 절점 질량 클램프(`clamp_orphaned_mass`)로 소거 오차 방지
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
   - `Isolid=24` (`miniexp`의 1점 적분 + **combined FB 점성/강성 hourglass 근사**로 매핑 — 진성 Radioss HEPH 정식화가 아니며, 진성 HEPH는 Phase 5 이후 선택 과제로 분리)
   - `Isolid=14` (HA8 8점 완전적분)는 **지원하지 않으며** 리더에서 명시적으로 거부합니다. 아래 비교표의 `Isolid=14` 수치는 외부 네이티브 OpenCourant 참고 관측치입니다.
   - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Itetra4`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
-- **엔진 키워드 (엄격 허용 목록)**: `/RUN`, `/ANIM/DT`, `/TFILE`, `/DT`(`Tmin=0`만 허용, `/DT/*` 서브타입 거부), `/PRINT`(콘솔 출력 빈도 전용), `/END`. 미지원 키워드는 `ValueError`로 거부합니다.
+- **모듈형 `.rad` 리더 (`miniexp/io/rad/`)**: `cards.py`, `starter.py`, `materials.py`, `engine.py`로 분리. 엔진 키워드는 엄격 허용 목록(`/RUN`, `/ANIM/DT`, `/TFILE`, `/DT` with `Tmin=0`, `/PRINT`, `/END`)만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
 - **강체벽 (`/RWALL/PLANE`)**: 수직 충격 소산(`rwall_normal_work`), 마찰 소산(`rwall_friction_work`), 벽별 반력 충격량(`rwall_impulses`)을 `float64` `energy_buf`에 별도 기록합니다. 다중 비직교 강체벽이 동일 슬레이브 절점을 공유할 경우 순차 Gauss-Seidel 투영으로 순서 의존성이 있습니다.
-- **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`)를 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
+- **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`), 재료 비수렴(`4`, `STATUS_MATERIAL_NONCONVERGENCE`)을 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
 
 ## 마일스톤 현황
 
 상세 개발 명세는 [PLAN.md](PLAN.md) (GitHub Issue #1)를 참조하세요.
 
 - [x] Phase 0: 환경 구축, OpenCourant 참조 클론, Warp 1.20.1+cu12 API 검증
-- [x] **M0**: 코어 뼈대 (`Model`, leapfrog 루프, 집중 질량, VTK/에너지 이력, 정밀도 전환)
+- [x] **M0**: 코어 뼈대 (`Model`, 중앙차분/스태거드 반스텝 루프, 집중 질량, VTK/에너지 이력, 정밀도 전환)
 - [x] **M1**: `hex8` (uniform-strain 1점 적분 + Hughes-Winget Jaumann + combined FB hourglass), `LAW1`, `LAW2`, 강체벽, Taylor bar 검증 (OpenCourant 동일 덱 회귀 + Abaqus 1.3.10 2,700요소 대조)
 - [x] **M2**: 엄격한 Radioss `.rad` 리더 최소판 (`Isolid=1, 24` 지원, SI 전용) 및 네이티브 OpenCourant 무수정 동일 덱 교차검증 (외부 참고: OpenCourant `Isolid=14`)
-- [ ] **M3–M13**: Phase 2~5 순차 진행
+- [x] **M3**: `LAW36`/`LAW44`/`PLAS_ZERIL`, 조합 가능 파손(`/FAIL/JOHNSON`, `eps_max`), 활성 질량 재조립 삭제, 모듈형 `miniexp/io/rad/` 패키지 (`436/436` pytest 통과, 6개 OpenCourant 교차검증; 합성 변종 잔여 항목은 [docs/known_issues.md](docs/known_issues.md)에 기록)
+- [ ] **M4–M13**: Phase 2~5 순차 진행
+
+### M3 OpenCourant 교차검증 요약 (6개 케이스, `float64`, `436/436` pytest 통과)
+
+| 케이스 | 내부에너지(IE) 차이 | 평균 공칭응력 차이 | 비고 |
+|---|---:|---:|---|
+| `LAW36` | `0.010%` | `0.158%` | 허용치 2% 이내 PASS |
+| `LAW36_softening` | `0.148%` | `0.268%` | 양쪽 요소 삭제(eroded) 일치 |
+| `LAW44` | `0.025%` | `0.333%` | 허용치 2% 이내 PASS |
+| `PLAS_ZERIL (C4=0)` | `0.024%` | `0.271%` | 허용치 2% 이내 PASS |
+| `LAW2 + JOHNSON` | `0.036%` | `0.097%` | 파손 개시 차이 `1.775%`, 양쪽 삭제 일치 |
+| `LAW2_cap (ICC=1)` | `0.010%` | `0.359%` | 허용치 2% 이내 PASS |
 
 ### Taylor bar 이중 검증 요약 (`float64`)
 

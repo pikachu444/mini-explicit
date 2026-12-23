@@ -15,6 +15,40 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+# Keep the IR independent of Warp. Element handlers recheck the actual law spec.
+LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
+    "law01_elastic": 0,
+    "law02_johnson_cook": 3,
+    "law02_zerilli_armstrong": 3,
+    "law36_plas_tab": 3,
+    "law44_cowper_symonds": 3,
+}
+
+
+def _check_int32_id(val: int, label: str, ctx: str = "") -> int:
+    if not -2147483648 <= val <= 2147483647:
+        raise ValueError(f"{label}={val} outside signed int32 range{f' in {ctx}' if ctx else ''}")
+    return val
+
+
+def _rate_mode_code(mode: str) -> int:
+    """Internal rate selectors. Native VP flags are translated by the reader."""
+    modes = ("total", "plastic", "deviatoric")
+    if mode not in modes:
+        raise ValueError(f"Unsupported rate_mode={mode!r}, expected one of {modes}")
+    return modes.index(mode)
+
+
+def _validate_failure_state_cols(law_type: str, n_state: int, fail_type: str) -> None:
+    # State columns store plastic strain, plastic rate and material rate.
+    required = {"fail_plastic_strain": 1, "fail_johnson_cook": 3}.get(fail_type, 0)
+    if n_state < required:
+        raise ValueError(
+            f"{fail_type} requires {required} plastic state column(s), "
+            f"but {law_type} provides {n_state}"
+        )
+
+
 # Topology-specific required node count per element
 ELEM_NODE_COUNTS: Dict[str, int] = {
     "hex8": 8,
@@ -46,6 +80,16 @@ def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
 # ---------------------------------------------------------------------------
 # Materials
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class Curve:
+    """Tabulated (x, y) material curve (OpenCourant /FUNCT)."""
+
+    curve_id: int
+    name: str
+    x: np.ndarray  # 1D float64
+    y: np.ndarray  # 1D float64
 
 
 @dataclass
@@ -82,9 +126,133 @@ class JohnsonCookMaterial(Material):
     eps0_dot: float = 1.0
     eps_max: float = 0.0
     sigma_max: float = 0.0
+    rate_mode: str = "plastic"
+    icc: int = 1
 
     def __post_init__(self) -> None:
         self.law_type = "law02_johnson_cook"
+
+
+@dataclass
+class TabulatedPlasticMaterial(Material):
+    """Tabulated piecewise-linear elasto-plastic material (OpenCourant LAW36).
+
+    `curves` holds `(strain_rate, eps_p_array, sigma_array)` entries sorted by
+    strictly increasing strain rate when multiple rate curves are provided.
+    """
+
+    E: float = 0.0
+    nu: float = 0.3
+    curves: List[Tuple[float, np.ndarray, np.ndarray]] = field(default_factory=list)
+    log_rate_interp: bool = False
+    eps_max: float = 0.0
+    rate_mode: str = "plastic"
+
+    def __post_init__(self) -> None:
+        self.law_type = "law36_plas_tab"
+
+
+def _law36_zero_crossing(mat: TabulatedPlasticMaterial) -> Optional[float]:
+    """Static-curve failure per starter/source/materials/mat/mat036/law36_upd.F:99-114."""
+    if not mat.curves:
+        return None
+    _, strains, strengths = mat.curves[0]
+    x = np.asarray(strains, dtype=np.float64)
+    y = np.asarray(strengths, dtype=np.float64)
+    if x.ndim != 1 or x.shape != y.shape or x.size < 2:
+        return None  # Full curve validation runs at block packing.
+    if x[-1] > 0.0 and y[-1] == 0.0:
+        return float(x[-1])
+    if y[-2] > y[-1]:
+        return float((x[-1] * y[-2] - x[-2] * y[-1]) / (y[-2] - y[-1]))
+    return None
+
+
+@dataclass
+class CowperSymondsMaterial(Material):
+    """Rate-dependent Cowper-Symonds elasto-plastic material (OpenCourant LAW44)."""
+
+    E: float = 0.0
+    nu: float = 0.3
+    A: float = 0.0
+    B: float = 0.0
+    n: float = 1.0
+    C: float = 0.0
+    P: float = 1.0
+    sigma_max: float = 0.0
+    icc: int = 1
+    eps_max: float = 0.0
+    rate_mode: str = "plastic"
+
+    def __post_init__(self) -> None:
+        self.law_type = "law44_cowper_symonds"
+
+    def check_virgin_yield(self, ctx: str = "") -> None:
+        # sigeps44.F:266-287 jumps from A to A+B immediately after yield.
+        if self.n == 0 and self.B > 0:
+            raise ValueError(f"LAW44 n=0 with B>0 has unsupported discontinuous yield {ctx}".rstrip())
+
+
+@dataclass
+class ZerilliArmstrongMaterial(Material):
+    """Isothermal BCC Zerilli-Armstrong elasto-plastic material (OpenCourant LAW2 option)."""
+
+    E: float = 0.0
+    nu: float = 0.3
+    C0: float = 0.0
+    C1: float = 0.0
+    C3: float = 0.0
+    C4: float = 0.0
+    C5: float = 0.0
+    n: float = 1.0
+    eps0_dot: float = 1.0
+    temp_ref: float = 300.0
+    sigma_max: float = 0.0
+    icc: int = 1
+    eps_max: float = 0.0
+    rate_mode: str = "plastic"
+
+    def __post_init__(self) -> None:
+        self.law_type = "law02_zerilli_armstrong"
+
+
+@dataclass
+class FailureModel:
+    """Base failure model attached to a material ID."""
+
+    fail_id: int
+    mat_id: int
+    fail_type: str = field(init=False)
+
+
+@dataclass
+class PlasticStrainFailure(FailureModel):
+    """Equivalent plastic strain deletion criterion (`eps_p >= eps_p_max`)."""
+
+    eps_p_max: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.fail_type = "fail_plastic_strain"
+
+
+@dataclass
+class JohnsonCookFailure(FailureModel):
+    """Johnson-Cook cumulative damage failure (OpenCourant /FAIL/JOHNSON).
+
+    OpenCourant uses p_mean = +tr(sigma)/3, positive in tension, so standard
+    ductile metals use D3 <= 0 for decreasing fracture strain with triaxiality.
+    """
+
+    D1: float = 0.0
+    D2: float = 0.0
+    D3: float = 0.0
+    D4: float = 0.0
+    D5: float = 0.0
+    eps0_dot: float = 1.0
+    eps_f_min: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.fail_type = "fail_johnson_cook"
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +313,7 @@ class ElementBlock:
     materials: Dict[int, Material]
     properties: Dict[int, SolidProperty]
     elem_ids: np.ndarray  # (N_block,), int64
+    failures: Dict[int, FailureModel] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +408,8 @@ class Model:
         self.materials: Dict[int, Material] = {}
         self.properties: Dict[int, SolidProperty] = {}
         self.parts: Dict[int, Part] = {}
+        self.curves: Dict[int, Curve] = {}
+        self.failures: Dict[int, FailureModel] = {}
         self.element_meshes: List[ElementMesh] = []
         self.point_masses: List[PointMass] = []
         self.bcs: List[BoundaryCondition] = []
@@ -305,6 +476,32 @@ class Model:
             raise ValueError(f"Duplicate material_id={mat.mat_id}")
         self.materials[mat.mat_id] = mat
         return mat.mat_id
+
+    def add_curve(
+        self,
+        curve_id: int,
+        x: Sequence[float] | np.ndarray,
+        y: Sequence[float] | np.ndarray,
+        name: str = "",
+    ) -> int:
+        if curve_id in self.curves:
+            raise ValueError(f"Duplicate curve_id={curve_id}")
+        xa = np.asarray(x, dtype=np.float64)
+        ya = np.asarray(y, dtype=np.float64)
+        if xa.ndim != 1 or ya.ndim != 1 or xa.shape != ya.shape or xa.size < 2:
+            raise ValueError(f"Curve {curve_id} requires matching 1D arrays with >= 2 points")
+        if not (np.all(np.isfinite(xa)) and np.all(np.isfinite(ya))):
+            raise ValueError(f"Curve {curve_id} values must be finite")
+        if not np.all(np.diff(xa) > 0.0):
+            raise ValueError(f"/FUNCT curve {curve_id} abscissae must be strictly increasing")
+        self.curves[curve_id] = Curve(curve_id=curve_id, name=name or f"curve_{curve_id}", x=xa.copy(), y=ya.copy())
+        return curve_id
+
+    def add_failure(self, fail: FailureModel) -> int:
+        if fail.mat_id in self.failures:
+            raise ValueError(f"Duplicate failure model for material_id={fail.mat_id}")
+        self.failures[fail.mat_id] = fail
+        return fail.fail_id
 
     def add_property(self, prop: SolidProperty) -> int:
         if prop.prop_id in self.properties:
@@ -472,7 +669,8 @@ class Model:
                 continue
             part = self.parts[mesh.part_id]
             mat = self.materials[part.material_id]
-            key = (mesh.elem_type, mat.law_type, None)
+            fail_obj = self._resolve_material_failure(mat)
+            key = (mesh.elem_type, mat.law_type, fail_obj.fail_type if fail_obj is not None else None)
             groups.setdefault(key, []).append(mesh)
 
         blocks: List[ElementBlock] = []
@@ -485,15 +683,17 @@ class Model:
             eids = []
             block_mats: Dict[int, Material] = {}
             block_props: Dict[int, SolidProperty] = {}
+            block_fails: Dict[int, FailureModel] = {}
             for mesh in meshes:
                 n = mesh.conn.shape[0]
                 part = self.parts[mesh.part_id]
                 mat = self.materials[part.material_id]
                 prop = self.properties[part.property_id]
+                fail_obj = self._resolve_material_failure(mat)
                 conns.append(mesh.conn)
-                pids.append(np.full(n, part.part_id, dtype=np.int32))
-                mids.append(np.full(n, mat.mat_id, dtype=np.int32))
-                prids.append(np.full(n, prop.prop_id, dtype=np.int32))
+                pids.append(np.full(n, _check_int32_id(part.part_id, "part_id"), dtype=np.int32))
+                mids.append(np.full(n, _check_int32_id(mat.mat_id, "mat_id"), dtype=np.int32))
+                prids.append(np.full(n, _check_int32_id(prop.prop_id, "prop_id"), dtype=np.int32))
                 if mesh.elem_ids is not None:
                     eids.append(mesh.elem_ids.astype(np.int64, copy=True))
                 else:
@@ -501,6 +701,8 @@ class Model:
                     next_eid += n
                 block_mats[mat.mat_id] = mat
                 block_props[prop.prop_id] = prop
+                if fail_obj is not None:
+                    block_fails[mat.mat_id] = fail_obj
             blocks.append(
                 ElementBlock(
                     elem_type=elem_type,
@@ -513,9 +715,23 @@ class Model:
                     materials=block_mats,
                     properties=block_props,
                     elem_ids=np.concatenate(eids),
+                    failures=block_fails,
                 )
             )
         return blocks
+
+    def _resolve_material_failure(self, mat: Material) -> Optional[FailureModel]:
+        explicit = self.failures.get(mat.mat_id)
+        eps_max = float(getattr(mat, "eps_max", 0.0))
+        if explicit is not None:
+            return explicit
+        if isinstance(mat, TabulatedPlasticMaterial):
+            zero = _law36_zero_crossing(mat)
+            if zero is not None and zero > 0.0:
+                eps_max = min(eps_max, zero) if eps_max > 0.0 else zero
+        if eps_max > 0.0:
+            return PlasticStrainFailure(fail_id=-mat.mat_id, mat_id=mat.mat_id, eps_p_max=eps_max)
+        return None
 
     def validate(self) -> None:
         n_nodes = self.num_nodes
@@ -587,6 +803,49 @@ class Model:
             _validate_node_indices(ld.node_indices, n_nodes, "ConcentratedLoad")
             if not (math.isfinite(ld.fx) and math.isfinite(ld.fy) and math.isfinite(ld.fz)):
                 raise ValueError("ConcentratedLoad components must be finite")
+
+        for mid, mat in self.materials.items():
+            if isinstance(mat, (JohnsonCookMaterial, TabulatedPlasticMaterial,
+                                CowperSymondsMaterial, ZerilliArmstrongMaterial)):
+                _rate_mode_code(mat.rate_mode)
+            if isinstance(mat, CowperSymondsMaterial):
+                mat.check_virgin_yield()
+            if (mid in self.failures and isinstance(mat, TabulatedPlasticMaterial)
+                    and _law36_zero_crossing(mat) is not None):
+                raise ValueError(f"LAW36 material {mid} has both a curve zero crossing and explicit failure")
+            eps_max = float(getattr(mat, "eps_max", 0.0))
+            if not math.isfinite(eps_max) or eps_max < 0.0:
+                raise ValueError(f"Material {mid} eps_max must be finite and >= 0, got {eps_max}")
+            if mid in self.failures and eps_max > 0.0:
+                raise ValueError(
+                    f"Material {mid} defines both an explicit failure model and mat.eps_max={eps_max}"
+                )
+
+        for mid, fm in self.failures.items():
+            if mid not in self.materials:
+                raise ValueError(f"FailureModel {fm.fail_id} references unknown mat_id={mid}")
+            mat = self.materials[mid]
+            n_state = LAW_PLASTIC_STATE_COLS.get(mat.law_type)
+            if n_state is not None:
+                _validate_failure_state_cols(mat.law_type, n_state, fm.fail_type)
+            if isinstance(fm, PlasticStrainFailure):
+                if not math.isfinite(fm.eps_p_max) or fm.eps_p_max <= 0.0:
+                    raise ValueError(
+                        f"PlasticStrainFailure {fm.fail_id} eps_p_max must be > 0, got {fm.eps_p_max}"
+                    )
+            elif isinstance(fm, JohnsonCookFailure):
+                for name, val in (
+                    ("D1", fm.D1), ("D2", fm.D2), ("D3", fm.D3),
+                    ("D4", fm.D4), ("D5", fm.D5), ("eps0_dot", fm.eps0_dot), ("eps_f_min", fm.eps_f_min),
+                ):
+                    if not math.isfinite(val):
+                        raise ValueError(f"JohnsonCookFailure {fm.fail_id} {name} must be finite")
+                if fm.D5 != 0.0:
+                    raise ValueError(f"JohnsonCookFailure {fm.fail_id} thermal D5 != 0 unsupported")
+                if fm.eps0_dot <= 0.0:
+                    raise ValueError(f"JohnsonCookFailure {fm.fail_id} eps0_dot must be > 0")
+                if fm.eps_f_min < 0.0:
+                    raise ValueError(f"JohnsonCookFailure {fm.fail_id} eps_f_min must be >= 0")
 
         seen_wids: set[int] = set()
         for rw in self.rigid_walls:

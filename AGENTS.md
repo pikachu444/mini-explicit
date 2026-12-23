@@ -1,0 +1,84 @@
+# AGENTS.md — mini-explicit Engineering Constitution
+
+> Authoritative coding, architecture, numerical, and verification contract for all LLMs and contributors working on `mini-explicit`. Read this file before modifying any code.
+
+## 1. Mission & Design Philosophy
+
+- **Goal**: A lightweight, readable, maintainable, **general-purpose** explicit FEM solver in Python + NVIDIA Warp (`warp-lang`) targeting personal PCs (16–32 GB RAM, 6–12 GB GPU).
+- **Clarity over micro-optimization**, while strictly preserving **two performance invariants**:
+  1. **Device-resident hot loop**: Keep nodal/element arrays on the active device; per-cycle host readback is restricted to scalar `dt` and `status` flags.
+  2. **Zero runtime branching inside element kernels**: Specialize kernels on `(elem_type, law_type, failure_type, precision)` via Warp closure capture and `functools.lru_cache`.
+- **General-purpose core**: `miniexp/` must NEVER contain benchmark-specific logic, magic tolerances, or example mesh builders. Benchmark geometry/drivers live in `examples/`; verification lives in `tests/`.
+- **Fail-fast honesty**: Reject unsupported Radioss keywords, options, flags, non-SI units, or incompatible material/failure combinations explicitly with `ValueError` (or `KeyError` for unknown registry IDs). Never silently ignore unsupported fields or tune physics/hourglass parameters to pass benchmarks.
+- **Zero-waiver correctness policy**: Never dismiss reproducible CPU/CUDA divergence, silent input corruption, or silent wrong-answer bugs as "unlikely in practice". Either fix them cleanly or record them explicitly in `docs/known_issues.md` with exact reproduction steps and user sign-off.
+
+## 2. Architecture, Layering & Anti-Bloat Rules
+
+### One-way dependency direction
+```text
+precision.py
+  -> model.py            (pure Python + NumPy IR; NEVER import warp)
+    -> materials/        (constitutive laws & composable failure specs)
+      -> elements/       (element formulations & block handlers)
+        -> contact/      (rigid walls, penalty/self/tied contact)
+          -> solver.py   (time-integration RESOL loop)
+            -> io/       (VTK/CSV writers & Radioss/LS-DYNA readers)
+```
+Lower layers must never import higher layers.
+
+### File-size budgets & package splitting
+- Individual material/failure modules & I/O submodules: **target `<= 400` lines**.
+- Element families (`hex8.py`, `tet4.py`, `shell4.py`) and `solver.py`: **target `<= 800` lines**.
+- When a file exceeds ~800 lines or accumulates multiple distinct keyword families, split cleanly into a cohesive package (e.g., `miniexp/io/rad/{__init__,cards,starter,materials,engine}.py`). Keep re-exports clean in `__init__.py`.
+
+### Extension contracts
+- **Constitutive laws**: Implement `MaterialLawSpec` (`miniexp/materials/base.py`), register in `miniexp/materials/__init__.py`. Use optional `pack_block_params` for tabulated/CSR laws.
+- **Failure models**: Implement `FailureLawSpec` (`miniexp/materials/failure.py`), register in `FAILURE_FACTORIES`. Failure criteria MUST remain composable with compatible plastic laws — never hardcode failure logic inside a constitutive law.
+- **Element types**: Implement `ElementHandler` (`miniexp/elements/__init__.py`), register via `register_element_handler`.
+- **Radioss `.rad` parsing**: Every card row MUST be parsed through the shared helpers in `miniexp/io/rad/cards.py` (`_parse_row_floats`, `_parse_row_ints`, `_parse_mixed_row`). **Never** write ad-hoc `if len(line) >= 40:` slicing inside keyword parsers.
+
+## 3. Warp Kernel & Numerical Invariants
+
+- **NEVER use `from __future__ import annotations`** in any module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` (breaks Warp closure resolution).
+- **Dual precision (`float32` / `float64`)**: Build kernels via `Precision` factory types (`prec.wp_float`, `prec.wp_vec3`, `prec.wp_mat33`). Promote operands to `wp.float64` **before** dot products and atomic adds for all global accumulators (`energy_buf`, `ke_buf`, `mom_buf`, wall reaction impulses).
+- **Units & sign conventions**:
+  - Internal units are strictly SI `(kg, m, s)`. Reject non-SI or mismatched `/BEGIN` units.
+  - Cauchy stress is positive in tension; pressure `p = -tr(sigma)/3` is positive in compression.
+  - Any OpenCourant convention difference must be documented explicitly at the call site (e.g., `/FAIL/JOHNSON` uses `p_mean = +tr(sigma)/3` positive in tension and `D3 <= 0`).
+- **Safeguarded Newton-Raphson return mapping**: Always use an unconditional upper bracket `d_ep_hi = s_eq / (3G)` so softening, saturation, or non-monotonic tables can never leave the root unbracketed.
+- **Element deletion safety**:
+  - Nodal `mass` and `base_point_mass` are always `wp.float64` (even during `float32` runs).
+  - `status_buf` has 4 `wp.int32` slots: `[status_code, min_inverted_eid, deleted_flag, min_nonconverged_eid]`, with `STATUS_MATERIAL_NONCONVERGENCE = 4`.
+  - When a failure criterion triggers on `dt_old > 0`, mark `active[e] = 0`, zero `stress[e]` and `hg_state[e, :]`, set `status_buf[2] = 1`, and return before inversion/force/dt updates.
+  - On host status check (`status_buf[2] != 0`), copy `base_point_mass` into `mass`, zero `node_elem_count`, rebuild exact active nodal mass across all blocks via `reassemble_active_mass` (preventing float subtraction cancellation when a deleted heavy element shares a node with a light neighbor), and run `clamp_orphaned_mass` (setting orphaned nodes with `node_elem_count <= 0` to `base_point_mass` and flagging non-positive live-node mass).
+- **Time-integration terminology (Central Difference Method / staggered half-step)**: Mathematically equivalent to leapfrog (OpenCourant `resol.F`). At Step 4b and final synchronization, velocity is stored at staggered time `t - dt_old/2`, while external load work uses `dx = dt * v_new`. Document this `O(dt)` difference wherever single-step energy ratios are interpreted.
+
+## 4. Provenance, Docstrings & Style
+
+- **License / Attribution**: Every new source file must start with:
+  ```python
+  # Copyright (C) 2026 mini-explicit contributors
+  # SPDX-License-Identifier: AGPL-3.0-or-later
+  ```
+  Derivative physics/parser modules must cite exact OpenCourant reference file paths (e.g., `engine/source/materials/mat/mat036/sigeps36.F`).
+- **Material docstrings**: Include governing equations, state variable indices (`n_state`), SI parameter table (name, description, unit), and OpenCourant source correspondence.
+- **Comments**: Explain invariants, sign conventions, and *why* — not obvious syntax.
+- **Type hints & dataclasses**: Pure Python modules (`model.py`, `io/`, `tests/`) should use clean dataclasses and type hints (`from __future__ import annotations` is allowed there, just never in Warp kernel files).
+
+## 5. Environment & Operational Rules
+
+- **OS / Shell**: Windows 11, PowerShell 5.1 — chain with `;` and check `$LASTEXITCODE` (never `&&`/`||`).
+- **Python / Warp**: Always run tests via `.venv\Scripts\python.exe -m pytest -v -s tests/`. **Never** replace `warp-lang 1.20.1+cu12` with default PyPI CUDA 13 wheels.
+- **OpenCourant reference checkout**: `C:\SourceCodes\OpenCourant`. Native Windows binaries: `C:\SourceCodes\.tools\opencourant-20261011\win64\OpenCourant\exec` (prepend `extlib\intelOneAPI_runtime\win64`, `extlib\hm_reader\win64`, `extlib\h3d\lib\win64` to `PATH`; set `OPENRADIOSS_PATH` and `RAD_CFG_PATH`).
+- **Git hygiene**: Never commit `.venv/`, `output/`, `scratch/`, temporary `.rad`/`.vtu`/`.csv` artifacts, or Codex audit logs.
+
+## 6. Multi-Agent Workflow
+
+- **Hybrid routing**:
+  - **Core numerical/physics kernels** (constitutive laws, failure criteria, element formulations, contact): Builder (`gpt-6.3-astra`, `high`) implements strictly within the Concrete Spec and verifies with `pytest` before returning (never commits/pushes). Independent Auditor (`gpt-6.3-astra`, `xhigh`, `-s read-only`) always runs in a **brand-new thread** with zero shared context from Builder, auditing `git diff`, `AGENTS.md` compliance, numerical invariants, and running read-only adversarial probes.
+  - **Lightweight I/O, CLI, examples, architecture refactors, and docs**: Orchestrator (Antigravity) implements directly and runs full `pytest`. Optional non-confidential advisory or drafting work may be delegated to verified external skills (`gemini-web` / `duet`) for token efficiency, always locally reviewed and verified before adoption.
+- **Orchestrator (Antigravity)**: Owns `AGENTS.md`, `Concrete Spec`, first-pass diff review, independent verification, docs (`README.md`, `walkthrough.md`), `git commit`/`push`, and user reporting.
+- **Portable Architecture Advisor (`fem-architecture-advisor`)** — 3-tier fallback across any machine or server:
+  1. **Antigravity workspace**: `.agents/agents/fem-architecture-advisor/agent.md` on `Gemini Carbon (High)` (read-only).
+  2. **Codex CLI**: `.codex/agents/fem_architecture_advisor.toml` on `gpt-6.3-astra` (`xhigh`, read-only).
+  3. **Fallback (any host/remote server)**: Read `.agents/agents/fem-architecture-advisor/agent.md` and `.agents/agents/fem-architecture-advisor/references/README.md`, then run a read-only subagent on the strongest available reasoning model.

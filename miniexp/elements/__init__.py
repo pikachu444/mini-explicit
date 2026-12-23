@@ -19,7 +19,13 @@ class ElementHandler(Protocol):
 
     def init_block(self, block: Any, nodes: Any, device: str, prec: Any) -> Any: ...
 
-    def assemble_mass(self, block_state: Any, mass_dev: Any) -> None: ...
+    def assemble_mass(
+        self, block_state: Any, mass_dev: Any, node_elem_count_dev: Any
+    ) -> None: ...
+
+    def reassemble_active_mass(
+        self, block_state: Any, mass_dev: Any, node_elem_count_dev: Any
+    ) -> None: ...
 
     def launch_internal_forces(
         self,

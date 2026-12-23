@@ -30,7 +30,7 @@ import math
 
 import warp as wp
 
-from miniexp.materials.base import MaterialLawSpec
+from miniexp.materials.base import MaterialLawSpec, midpoint_work
 from miniexp.model import ElasticMaterial
 from miniexp.precision import Precision
 
@@ -58,16 +58,18 @@ def make_law01_spec(prec: Precision) -> MaterialLawSpec:
         params: Law01Params,
         state: wp.array2d(dtype=f_t),
         ip: wp.int32,
-    ) -> tuple[m_t, f_t]:
+        aux_f: wp.array(dtype=f_t),
+        aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[m_t, f_t, wp.int32]:
         if dt <= f_t(0.0):
-            return sigma, f_t(0.0)
+            return sigma, f_t(0.0), wp.int32(1)
         d_vol = wp.trace(D) * dt
         eye = wp.identity(n=3, dtype=f_t)
         d_sig = (params.lam * d_vol) * eye + (f_t(2.0) * params.G * dt) * D
         sigma_new = sigma + d_sig
         # Midpoint internal energy density increment: 0.5 * (sigma + sigma_new) : D * dt
-        d_ie = f_t(0.5) * wp.ddot(sigma + sigma_new, D) * dt
-        return sigma_new, d_ie
+        d_ie = f_t(midpoint_work(sigma, sigma_new, D, dt))
+        return sigma_new, d_ie, wp.int32(1)
 
     @wp.func
     def sound_speed(params: Law01Params) -> f_t:

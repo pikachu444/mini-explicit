@@ -1,0 +1,311 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
+#   - hm_cfg_files/config/CFG/radioss110/MAT/matl2_plas_johns.cfg
+#   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p14_solid.cfg
+# Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
+# Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
+
+"""Shared positional and whitespace-delimited Radioss card parsing."""
+
+from __future__ import annotations
+
+from itertools import accumulate
+import math
+import re
+from typing import Container, List, Mapping, Optional, Sequence, Tuple, cast
+
+from miniexp.model import _check_int32_id
+
+
+def _parse_float(token: str, default: float = 0.0, *, ctx: str = "") -> float:
+    t = token.strip()
+    if not t:
+        return default
+    try:
+        val = float(t.replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid float token {token!r}{f' in {ctx}' if ctx else ''}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float value {token!r}{f' in {ctx}' if ctx else ''}")
+    return val
+
+
+def _parse_int(token: str, default: int = 0, *, ctx: str = "") -> int:
+    t = token.strip()
+    if not t:
+        return default
+    if any(ch in t for ch in (".", "e", "E", "d", "D")):
+        raise ValueError(f"Expected integer token, got {token!r}{f' in {ctx}' if ctx else ''}")
+    try:
+        return int(t)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer token {token!r}{f' in {ctx}' if ctx else ''}") from exc
+
+
+def _parse_id(token: str, label: str, ctx: str) -> int:
+    val = _check_int32_id(_parse_int(token, ctx=ctx), label, ctx)
+    if val <= 0:
+        raise ValueError(f"Expected positive {label} in {ctx}")
+    return val
+
+
+def _valid_number(token: str, kind: str) -> bool:
+    if not token.strip() or kind == "blank":
+        return False
+    try:
+        (_parse_int if kind == "i" else _parse_float)(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _fixed_fields(
+    raw: str, specs: Sequence[Tuple[str, int]], *, ctx: str = "",
+) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Return positional slices and any token requiring a whole-row comparison."""
+    ends = list(accumulate(width for _, width in specs))
+    starts = [end - width for (_, width), end in zip(specs, ends)]
+    fields = [raw[start:end] for start, end in zip(starts, ends)]
+    s = raw.rstrip()
+    total_width = ends[-1] if ends else 0
+    matches = list(re.finditer(r"\S+", s))
+    all_int_shifted = (len(s) > total_width and len(matches) == len(specs)
+                       and matches[-1].start() >= total_width
+                       and all(kind == "i" for kind, _ in specs))
+    packed = False
+    free = any(len(field.split()) > 1 for field in fields)
+    ambiguous = None
+    for match in matches:
+        token = match.group()
+        for k, end in enumerate(ends):
+            if not match.start() < end < match.end():
+                continue
+            left = specs[k][0]
+            if k + 1 == len(specs):
+                # A trailing digit on a complete field is extra data. An
+                # unfinished exponent or decimal can continue in free format.
+                complete = _valid_number(fields[k], left)
+                if complete and s[end].isdigit():
+                    raise ValueError(f"Unexpected trailing fields in {ctx}: {s!r}")
+                if (left == "f" and _valid_number(token, "f")
+                        and (not complete or s[end] in "eEdD.")):
+                    free = True
+                continue
+            right = specs[k + 1][0]
+            if match.end() < ends[k + 1]:
+                # Inspect only the part of this token in the next slot.
+                # A later whitespace value there cannot erase a packed flag.
+                part = s[end:match.end()]
+                # Only a lone left-aligned scientific literal whose exponent
+                # digits straddle the boundary, or trailing fractional zeros
+                # of a left-aligned decimal, may fall back to free format.
+                left_sci = (match.start() == 0 and len(matches) == 1 and left == right == "f"
+                            and re.search(r"[eEdD][+-]?\d$", fields[k]) and part.isdigit()
+                            and _valid_number(token, "f"))
+                left_zeros = (match.start() == 0 and left == right == "f"
+                              and "." in fields[k] and part.strip("0") == ""
+                              and len(fields[k + 1].split()) > 1)
+                if left_sci or left_zeros or (all_int_shifted and not packed):
+                    free = True
+                elif right == "blank" or left == "blank":
+                    packed = True
+                elif ((right == "i" or left == right == "f")
+                      and _valid_number(fields[k], left) and _valid_number(part, right)):
+                    packed = True
+                    if _valid_number(token, left):
+                        ambiguous = token
+                else:
+                    free = True
+                continue
+
+            if right == "blank" or left == "blank":
+                # Never absorb a populated reserved column into its neighbor.
+                packed = True
+                continue
+            pair_ok = _valid_number(fields[k], left) and _valid_number(fields[k + 1], right)
+            if right == "i":
+                if pair_ok:
+                    packed = True
+                else:
+                    free = True
+                continue
+            single_ok = _valid_number(token, left)
+            if not pair_ok:
+                if not single_ok:
+                    raise ValueError(f"Invalid packed numeric field in {ctx}: {token!r}")
+                free = True
+                continue
+
+            packed = True
+            if single_ok:
+                ambiguous = token
+
+    if packed and free:
+        raise ValueError(f"Malformed or mixed-width fixed-format row in {ctx}: {s!r}")
+    if free:
+        return None, None
+    if s[total_width:].strip():
+        raise ValueError(f"Unexpected trailing fields in {ctx}: {s!r}")
+    return fields, ambiguous
+
+
+def _parse_mixed_row(
+    line: str, specs: Sequence[Tuple[str, int]], *, ctx: str = "", required: int = 0,
+    defaults: Optional[Mapping[int, float | int]] = None,
+) -> List[float | int]:
+    """Compare complete interpretations with identical defaults and required fields."""
+    if any(kind not in ("i", "f", "blank") or width <= 0 for kind, width in specs):
+        raise ValueError(f"Invalid field specification in {ctx}: {specs!r}")
+    raw = line.rstrip("\r\n")
+    s = raw.rstrip()
+    kinds = [kind for kind, _ in specs if kind != "blank"]
+    fallback = defaults or {}
+
+    def parse(fields: Optional[List[str]]) -> List[float | int]:
+        if fields is None:
+            tokens = s.split()
+            if len(tokens) > len(kinds):
+                raise ValueError(f"Unexpected trailing fields in {ctx}: {line!r}")
+            tokens.extend([""] * (len(kinds) - len(tokens)))
+        else:
+            tokens = []
+            for (kind, _), field in zip(specs, fields):
+                if kind != "blank":
+                    tokens.append(field)
+                elif field.strip():
+                    raise ValueError(f"Expected blank column in {ctx}: {line!r}")
+        if any(not token.strip() for token in tokens[:required]):
+            raise ValueError(f"Incomplete numeric row in {ctx}: {line!r}")
+        return [
+            _parse_float(token, float(fallback.get(i, 0.0)), ctx=ctx) if kind == "f"
+            else _parse_int(token, int(fallback.get(i, 0)), ctx=ctx)
+            for i, (kind, token) in enumerate(zip(kinds, tokens))
+        ]
+
+    fields, ambiguous = _fixed_fields(raw, specs, ctx=ctx)
+    if ambiguous is None:
+        return parse(fields)
+    message = f"Ambiguous packed numeric field in {ctx}: {ambiguous!r}"
+    try:
+        fixed = parse(fields)
+        free = parse(None)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if fixed != free:
+        raise ValueError(message)
+    return fixed
+
+
+def _parse_row_floats(
+    line: str, count: int, width: int = 20, *, ctx: str = "",
+    defaults: Optional[Mapping[int, float | int]] = None, fixed_width: bool = False,
+) -> List[float]:
+    """Use explicit positional parsing only when the caller knows the format."""
+    if fixed_width:
+        if width <= 0 or count < 0:
+            raise ValueError(f"Invalid fixed row dimensions in {ctx}")
+        if line[count * width:].strip():
+            raise ValueError(f"Unexpected trailing fields in {ctx}: {line!r}")
+        fallback = defaults or {}
+        return [
+            _parse_float(line[i * width:(i + 1) * width], float(fallback.get(i, 0.0)), ctx=ctx)
+            for i in range(count)
+        ]
+    return cast(List[float], _parse_mixed_row(line, [("f", width)] * count, ctx=ctx, defaults=defaults))
+
+
+def _parse_row_ints(line: str, count: int, width: int = 10, *, ctx: str = "") -> List[int]:
+    return cast(List[int], _parse_mixed_row(line, [("i", width)] * count, ctx=ctx))
+
+
+def _parse_node_line(line: str, *, ctx: str = "") -> Tuple[int, float, float, float]:
+    nid, x, y, z = _parse_mixed_row(line, [("i", 10)] + [("f", 20)] * 3, ctx=ctx, required=4)
+    # External node IDs remain int64 until translated to local array indices.
+    if not 1 <= nid <= 2**63 - 1:
+        raise ValueError(f"Expected a positive int64 node ID in {ctx}, got {nid}")
+    return int(nid), x, y, z
+
+
+def _parse_id_list_lines(
+    lines: List[str], *, ctx: str = "", known: Optional[Container[int]] = None,
+) -> List[int]:
+    """Resolve full-width ID runs against the mesh when available."""
+    ids: List[int] = []
+    for line in lines:
+        s = line.rstrip()
+        for match in re.finditer(r"\S+", s):
+            token = match.group()
+            if len(token) <= 10 or match.end() % 10:
+                ids.append(_parse_int(token, ctx=ctx))
+                continue
+            # Only the first ID may be short. Slice the run itself so a
+            # neighboring whitespace ID cannot change its interpretation.
+            first = match.start()
+            packed = [_parse_int(s[max(first, end - 10):end], ctx=ctx)
+                      for end in range((first // 10 + 1) * 10, match.end() + 1, 10)]
+            if known is not None and re.fullmatch(r"\+?\d+", token) and int(token) in known:
+                if all(n > 0 and n in known for n in packed):
+                    raise ValueError(f"Ambiguous packed IDs in {ctx}: {token!r}")
+                ids.append(int(token))
+            else:
+                ids.extend(packed)
+    return ids
+
+
+def _split_blocks(text: str) -> List[Tuple[str, int, List[Tuple[int, str]]]]:
+    """Split a Radioss file into (header, line_no, [(line_no, raw_line), ...]) blocks.
+
+    Comment lines (`#...`) are stripped. Blank lines *inside* a block are preserved
+    so positional title cards cannot be silently collapsed.
+    """
+    blocks: List[Tuple[str, int, List[Tuple[int, str]]]] = []
+    cur_header: Optional[str] = None
+    cur_hdr_line = 0
+    cur_lines: List[Tuple[int, str]] = []
+
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith("/"):
+            if cur_header is not None:
+                # Trim trailing blank lines only
+                while cur_lines and not cur_lines[-1][1].strip():
+                    cur_lines.pop()
+                blocks.append((cur_header, cur_hdr_line, cur_lines))
+            cur_header = stripped
+            cur_hdr_line = lineno
+            cur_lines = []
+        elif cur_header is not None:
+            cur_lines.append((lineno, raw))
+        elif stripped:
+            raise ValueError(f"Line {lineno}: Unexpected orphan data before first keyword: {raw!r}")
+
+    if cur_header is not None:
+        while cur_lines and not cur_lines[-1][1].strip():
+            cur_lines.pop()
+        blocks.append((cur_header, cur_hdr_line, cur_lines))
+    return blocks
+
+
+def _parse_unit_triple(line: str, *, ctx: str) -> Tuple[str, str, str]:
+    """Parse 3 Radioss unit strings from a %20s%20s%20s fixed-width or whitespace line."""
+    if not line.strip():
+        raise ValueError(f"Empty unit specification line in {ctx}")
+    if len(line) >= 40:
+        cuts = any(
+            idx < len(line) and not line[idx - 1].isspace() and not line[idx].isspace()
+            for idx in (20, 40)
+        )
+        if not cuts:
+            fields = [line[0:20].strip(), line[20:40].strip(), line[40:60].strip()]
+            if all(f and len(f.split()) == 1 for f in fields) and not line[60:].strip():
+                return (fields[0], fields[1], fields[2])
+    toks = line.split()
+    if len(toks) != 3:
+        raise ValueError(
+            f"Expected exactly 3 unit tokens (mass length time) in {ctx}, got {len(toks)}: {line!r}"
+        )
+    return (toks[0], toks[1], toks[2])

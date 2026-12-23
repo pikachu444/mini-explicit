@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
+#   - starter/source/elements/solid/solid8p/basis8.F
+#   - starter/source/elements/solid/solid8p/smass3b.F
 #   - engine/source/elements/solid/solide/sforc3.F
 #   - engine/source/elements/solid/solide/sderi3.F
 #   - engine/source/elements/solid/solide/sdefo3.F
@@ -34,13 +36,14 @@ Formulation:
 from dataclasses import dataclass
 import functools
 import math
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import warp as wp
 
 from miniexp.materials import get_material_spec
-from miniexp.model import ElementBlock, SolidProperty
+from miniexp.materials.failure import get_failure_spec
+from miniexp.model import ElementBlock, SolidProperty, _validate_failure_state_cols
 from miniexp.precision import Precision
 
 
@@ -67,8 +70,10 @@ def _get_prop_struct(prec: Precision) -> Any:
     return _PROP_STRUCT_CACHE[prec.name]
 
 
-@functools.lru_cache(maxsize=16)
-def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
+@functools.lru_cache(maxsize=32)
+def _build_hex8_kernels(
+    law_type: str, failure_type: Optional[str], prec: Precision
+) -> Dict[str, Any]:
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
     mat33_t = prec.wp_mat33
@@ -78,6 +83,14 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
     mat_update = mat_spec.update_stress
     mat_cs = mat_spec.sound_speed
     mat_g = mat_spec.tangent_shear
+
+    fail_spec = get_failure_spec(failure_type, prec)
+    FailParams = fail_spec.param_struct
+    fail_check = fail_spec.check_failure
+    n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
+    State = wp.types.vector(length=max(1, n_state), dtype=f_t)
+    Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
+
     PropParams = _get_prop_struct(prec)
 
     @wp.func
@@ -211,47 +224,57 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         )
 
     @wp.kernel
-    def init_hex8_geom_and_mass(
+    def init_hex8_geom(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
-        x: wp.array(dtype=vec3_t),
-        elem_mat_idx: wp.array(dtype=wp.int32),
-        mat_params: wp.array(dtype=MatParams),
-        vol0: wp.array(dtype=f_t),
+        x: wp.array(dtype=wp.vec3d),
+        vol0: wp.array(dtype=wp.float64),
         active: wp.array(dtype=wp.int32),
-        mass: wp.array(dtype=f_t),
         status_buf: wp.array(dtype=wp.int32),
     ):
         e = wp.tid()
-        n0 = conn[e, 0]
-        n1 = conn[e, 1]
-        n2 = conn[e, 2]
-        n3 = conn[e, 3]
-        n4 = conn[e, 4]
-        n5 = conn[e, 5]
-        n6 = conn[e, 6]
-        n7 = conn[e, 7]
-
+        x0, x1, x2, x3 = x[conn[e, 0]], x[conn[e, 1]], x[conn[e, 2]], x[conn[e, 3]]
+        x4, x5, x6, x7 = x[conn[e, 4]], x[conn[e, 5]], x[conn[e, 6]], x[conn[e, 7]]
         v0, min_det, _b0, _b1, _b2, _b3, _b4, _b5, _b6, _b7 = compute_vol_and_b(
-            x[n0], x[n1], x[n2], x[n3], x[n4], x[n5], x[n6], x[n7]
+            vec3_t(x0), vec3_t(x1), vec3_t(x2), vec3_t(x3),
+            vec3_t(x4), vec3_t(x5), vec3_t(x6), vec3_t(x7),
         )
-        vol0[e] = v0
-        if not (v0 > f_t(0.0) and min_det > f_t(0.0)):
+        # Integrate the trilinear reference map in double before any
+        # simulation-precision rounding. These coefficients are scaled by 8.
+        # Only constant and pure quadratic terms of det(J) survive integration.
+        u0, u1, u2, u3 = x1 - x0, x2 - x3, x5 - x4, x6 - x7
+        w0, w1, w2, w3 = x4 - x0, x5 - x1, x6 - x2, x7 - x3
+        u = u0 + u1 + u2 + u3
+        v = (x3 - x0) + (x2 - x1) + (x7 - x4) + (x6 - x5)
+        w = w0 + w1 + w2 + w3
+        uv, uw, vw = u1 - u0 + u3 - u2, u2 - u0 + u3 - u1, w3 - w0 + w2 - w1
+        quad = wp.dot(uw, wp.cross(vw, w)) + wp.dot(uv, wp.cross(v, vw)) + wp.dot(u, wp.cross(uv, uw))
+        ref = (wp.dot(u, wp.cross(v, w)) + quad / wp.float64(3.0)) / wp.float64(64.0)
+        vol0[e] = ref
+        if not (ref > wp.float64(0.0) and v0 > f_t(0.0) and min_det > f_t(0.0)):
             active[e] = 0
             wp.atomic_max(status_buf, 0, 1)
             wp.atomic_min(status_buf, 1, elem_ids[e])
             return
         active[e] = 1
-        rho = mat_params[elem_mat_idx[e]].rho
-        m_node = f_t(0.125) * rho * v0
-        wp.atomic_add(mass, n0, m_node)
-        wp.atomic_add(mass, n1, m_node)
-        wp.atomic_add(mass, n2, m_node)
-        wp.atomic_add(mass, n3, m_node)
-        wp.atomic_add(mass, n4, m_node)
-        wp.atomic_add(mass, n5, m_node)
-        wp.atomic_add(mass, n6, m_node)
-        wp.atomic_add(mass, n7, m_node)
+
+    @wp.kernel
+    def hex8_reassemble_active_mass(
+        conn: wp.array2d(dtype=wp.int32),
+        elem_mat_idx: wp.array(dtype=wp.int32),
+        density: wp.array(dtype=wp.float64),
+        vol0: wp.array(dtype=wp.float64),
+        active: wp.array(dtype=wp.int32),
+        mass: wp.array(dtype=wp.float64),
+        node_elem_count: wp.array(dtype=wp.int32),
+    ):
+        e = wp.tid()
+        if active[e] == 0:
+            return
+        m_node = wp.float64(0.125) * density[elem_mat_idx[e]] * vol0[e]
+        for a in range(8):
+            wp.atomic_add(mass, conn[e, a], m_node)
+            wp.atomic_add(node_elem_count, conn[e, a], 1)
 
     @wp.kernel
     def hex8_internal_forces(
@@ -263,11 +286,15 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         elem_mat_idx: wp.array(dtype=wp.int32),
         elem_prop_idx: wp.array(dtype=wp.int32),
         mat_params_arr: wp.array(dtype=MatParams),
+        aux_f: wp.array(dtype=f_t),
+        aux_i: wp.array(dtype=wp.int32),
+        fail_params_arr: wp.array(dtype=FailParams),
         prop_params_arr: wp.array(dtype=PropParams),
-        vol0: wp.array(dtype=f_t),
+        vol0: wp.array(dtype=wp.float64),
         active: wp.array(dtype=wp.int32),
         stress: wp.array(dtype=mat33_t),
         state: wp.array2d(dtype=f_t),
+        fail_state: wp.array2d(dtype=f_t),
         hg_state: wp.array2d(dtype=f_t),
         dt_old: f_t,
         cfl: f_t,
@@ -308,55 +335,79 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
 
         mat_p = mat_params_arr[elem_mat_idx[e]]
         prop_p = prop_params_arr[elem_prop_idx[e]]
-        V_ref = vol0[e]
+        V_ref = f_t(vol0[e])
 
-        # 1. Current configuration volume-averaged gradients & all-Gauss inversion check
+        # 1. The initial midpoint coincides with the current configuration.
+        # Later increments need only a valid midpoint until failure is resolved.
+        half_dt = f_t(0.5) * dt_old
         V, min_det, B0, B1, B2, B3, B4, B5, B6, B7 = compute_vol_and_b(
-            x0, x1, x2, x3, x4, x5, x6, x7
+            x0 - half_dt * v0_e, x1 - half_dt * v1_e,
+            x2 - half_dt * v2_e, x3 - half_dt * v3_e,
+            x4 - half_dt * v4_e, x5 - half_dt * v5_e,
+            x6 - half_dt * v6_e, x7 - half_dt * v7_e,
         )
-        if not (min_det > f_t(0.0) and V > prop_p.vol_min_ratio * V_ref):
+        min_volume = f_t(0.0) if dt_old > f_t(0.0) else prop_p.vol_min_ratio * V_ref
+        if not (min_det > f_t(0.0) and V > min_volume):
             wp.atomic_max(status_buf, 0, 1)
             wp.atomic_min(status_buf, 1, elem_ids[e])
             return
 
-        # 2. Midpoint configuration for objective velocity gradient & Hughes-Winget rotation
+        # 2. Midpoint velocity gradient and objective Hughes-Winget rotation
+        L = wp.outer(v0_e, B0) + wp.outer(v1_e, B1)
+        L = L + wp.outer(v2_e, B2) + wp.outer(v3_e, B3)
+        L = L + wp.outer(v4_e, B4) + wp.outer(v5_e, B5)
+        L = L + wp.outer(v6_e, B6) + wp.outer(v7_e, B7)
+        D = f_t(0.5) * (L + wp.transpose(L))
+        Q = wp.identity(n=3, dtype=f_t)
+        sig_rot = stress[e]
         if dt_old > f_t(0.0):
-            half_dt = f_t(0.5) * dt_old
-            Vm, min_det_m, Bm0, Bm1, Bm2, Bm3, Bm4, Bm5, Bm6, Bm7 = compute_vol_and_b(
-                x0 - half_dt * v0_e, x1 - half_dt * v1_e,
-                x2 - half_dt * v2_e, x3 - half_dt * v3_e,
-                x4 - half_dt * v4_e, x5 - half_dt * v5_e,
-                x6 - half_dt * v6_e, x7 - half_dt * v7_e,
-            )
-            if not (min_det_m > f_t(0.0) and Vm > f_t(0.0)):
-                wp.atomic_max(status_buf, 0, 1)
-                wp.atomic_min(status_buf, 1, elem_ids[e])
-                return
-            Lm = wp.outer(v0_e, Bm0) + wp.outer(v1_e, Bm1)
-            Lm = Lm + wp.outer(v2_e, Bm2) + wp.outer(v3_e, Bm3)
-            Lm = Lm + wp.outer(v4_e, Bm4) + wp.outer(v5_e, Bm5)
-            Lm = Lm + wp.outer(v6_e, Bm6) + wp.outer(v7_e, Bm7)
-            D = f_t(0.5) * (Lm + wp.transpose(Lm))
-            W = f_t(0.5) * (Lm - wp.transpose(Lm))
+            W = f_t(0.5) * (L - wp.transpose(L))
             eye = wp.identity(n=3, dtype=f_t)
             half_Wdt = half_dt * W
             Q = wp.inverse(eye - half_Wdt) * (eye + half_Wdt)
-            sig_old = stress[e]
-            sig_rot = Q * sig_old * wp.transpose(Q)
+            sig_rot = Q * sig_rot * wp.transpose(Q)
             sig_rot = f_t(0.5) * (sig_rot + wp.transpose(sig_rot))
-        else:
-            L = wp.outer(v0_e, B0) + wp.outer(v1_e, B1)
-            L = L + wp.outer(v2_e, B2) + wp.outer(v3_e, B3)
-            L = L + wp.outer(v4_e, B4) + wp.outer(v5_e, B5)
-            L = L + wp.outer(v6_e, B6) + wp.outer(v7_e, B7)
-            D = f_t(0.5) * (L + wp.transpose(L))
-            Q = wp.identity(n=3, dtype=f_t)
-            sig_rot = stress[e]
-
         trD = wp.trace(D)
 
         # 3. Constitutive stress update (specialized, branch-free)
-        sig_new, d_ie_mat = mat_update(sig_rot, D, dt_old, mat_p, state, e)
+        midx = elem_mat_idx[e]
+        # Roll back local history if a surviving element fails the volume check.
+        old_state = State()
+        old_damage = Damage()
+        for c in range(wp.static(n_state)):
+            old_state[c] = state[e, c]
+        for c in range(wp.static(n_fail)):
+            old_damage[c] = fail_state[e, c]
+        sig_new, d_ie_mat, mat_ok = mat_update(sig_rot, D, dt_old, mat_p, state, e, aux_f, aux_i)
+        if mat_ok == 0:
+            wp.atomic_max(status_buf, 0, 4)  # STATUS_MATERIAL_NONCONVERGENCE
+            wp.atomic_min(status_buf, 3, elem_ids[e])
+            return
+
+        # 3b. Composable failure check & element deletion (specialized, branch-free)
+        if dt_old > f_t(0.0):
+            fail_p = fail_params_arr[midx]
+            if fail_check(sig_new, state, fail_state, e, dt_old, fail_p) != 0:
+                active[e] = 0
+                stress[e] = mat33_t(f_t(0.0))
+                for hc in range(12):
+                    hg_state[e, hc] = f_t(0.0)
+                wp.atomic_max(status_buf, 2, 1)
+                return
+
+            # Only surviving elements require current gradients for forces and dt.
+            V, min_det, B0, B1, B2, B3, B4, B5, B6, B7 = compute_vol_and_b(
+                x0, x1, x2, x3, x4, x5, x6, x7
+            )
+            if not (min_det > f_t(0.0) and V > prop_p.vol_min_ratio * V_ref):
+                for c in range(wp.static(n_state)):
+                    state[e, c] = old_state[c]
+                for c in range(wp.static(n_fail)):
+                    fail_state[e, c] = old_damage[c]
+                wp.atomic_max(status_buf, 0, 1)
+                wp.atomic_min(status_buf, 1, elem_ids[e])
+                return
+
         stress[e] = sig_new
 
         # 4. Bulk viscosity in compression only (trD < 0)
@@ -392,12 +443,12 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         f6 = neg_V * (sig_eff * B6)
         f7 = neg_V * (sig_eff * B7)
 
-        dE_int = V * d_ie_mat
+        dE_int = wp.float64(V) * wp.float64(d_ie_mat)
         if dt_old > f_t(0.0) and q_bv > f_t(0.0):
-            dE_int = dE_int + V * (-q_bv * trD) * dt_old
+            dE_int = dE_int - wp.float64(V) * wp.float64(q_bv) * wp.float64(trD) * wp.float64(dt_old)
 
         # 6. Flanagan-Belytschko combined viscous + corotated stiffness hourglass control
-        dE_hg = f_t(0.0)
+        dE_hg = wp.float64(0.0)
         sum_g2 = f_t(0.0)
         g_eff = mat_g(mat_p, state, e)
         c_visc = prop_p.hg_visc * rho_cur * c_sound * (h_char * h_char) * f_t(0.25)
@@ -463,8 +514,8 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
                 f7 = f7 - gam7 * q_tot
 
                 if dt_old > f_t(0.0):
-                    qs_mid = f_t(0.5) * (qs_rot + qs_new)
-                    dE_hg = dE_hg + wp.dot(qs_mid + qv, qd) * dt_old
+                    qs_mid = wp.float64(0.5) * (wp.vec3d(qs_rot) + wp.vec3d(qs_new))
+                    dE_hg = dE_hg + wp.dot(qs_mid + wp.vec3d(qv), wp.vec3d(qd)) * wp.float64(dt_old)
 
         # 7. Assemble nodal forces and energy increments
         wp.atomic_add(f, n0, f0)
@@ -477,9 +528,9 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         wp.atomic_add(f, n7, f7)
 
         if dt_old > f_t(0.0):
-            wp.atomic_add(energy_buf, 0, wp.float64(dE_int))
+            wp.atomic_add(energy_buf, 0, dE_int)
             if has_hg:
-                wp.atomic_add(energy_buf, 1, wp.float64(dE_hg))
+                wp.atomic_add(energy_buf, 1, dE_hg)
 
         # 8. Courant stable time step with bulk-viscosity & coupled damped HG bound (H1/H2 fix)
         b_eff = prop_p.q2_lin
@@ -507,16 +558,18 @@ def _build_hex8_kernels(law_type: str, prec: Precision) -> Dict[str, Any]:
         wp.atomic_min(dt_min_buf, 0, dt_e)
 
     return {
-        "init_geom_and_mass": init_hex8_geom_and_mass,
+        "init_geom": init_hex8_geom,
+        "reassemble_active_mass": hex8_reassemble_active_mass,
         "internal_forces": hex8_internal_forces,
         "mat_spec": mat_spec,
+        "fail_spec": fail_spec,
         "prop_struct": PropParams,
     }
 
 
 @dataclass
 class Hex8BlockState:
-    """Device-resident state arrays for a homogeneous (hex8, law_type) block."""
+    """Device-resident state arrays for a homogeneous (hex8, law_type, failure_type) block."""
 
     block: ElementBlock
     device: str
@@ -528,13 +581,19 @@ class Hex8BlockState:
     elem_mat_idx: Any
     elem_prop_idx: Any
     mat_params_arr: Any
+    aux_f: Any
+    aux_i: Any
+    fail_params_arr: Any
     prop_params_arr: Any
+    density: Any
     vol0: Any
     active: Any
     stress: Any
     state: Any
+    fail_state: Any
     hg_state: Any
     n_state: int
+    n_fail_state: int
 
 
 class Hex8Handler:
@@ -545,8 +604,10 @@ class Hex8Handler:
     def init_block(
         self, block: ElementBlock, nodes: np.ndarray, device: str, prec: Precision
     ) -> Hex8BlockState:
-        kernels = _build_hex8_kernels(block.law_type, prec)
+        kernels = _build_hex8_kernels(block.law_type, block.failure_type, prec)
         mat_spec = kernels["mat_spec"]
+        fail_spec = kernels["fail_spec"]
+        _validate_failure_state_cols(block.law_type, mat_spec.n_state, fail_spec.fail_type)
         PropParams = kernels["prop_struct"]
 
         n_elem = int(block.conn.shape[0])
@@ -560,8 +621,22 @@ class Hex8Handler:
 
         unique_mids = sorted(block.materials.keys())
         mid_to_idx = {mid: i for i, mid in enumerate(unique_mids)}
-        packed_mats = [mat_spec.pack_params(block.materials[mid]) for mid in unique_mids]
-        mat_params_arr = wp.array(packed_mats, dtype=mat_spec.param_struct, device=device)
+        unique_mat_objs = [block.materials[mid] for mid in unique_mids]
+        if mat_spec.pack_block_params is not None:
+            mat_params_arr, aux_f, aux_i = mat_spec.pack_block_params(
+                unique_mat_objs, device, prec
+            )
+        else:
+            packed_mats = [mat_spec.pack_params(m) for m in unique_mat_objs]
+            mat_params_arr = wp.array(packed_mats, dtype=mat_spec.param_struct, device=device)
+            aux_f = wp.zeros(1, dtype=f_t, device=device)
+            aux_i = wp.zeros(1, dtype=wp.int32, device=device)
+
+        packed_fails = [
+            fail_spec.pack_params(block.failures.get(mid)) for mid in unique_mids
+        ]
+        fail_params_arr = wp.array(packed_fails, dtype=fail_spec.param_struct, device=device)
+
         elem_mat_idx_np = np.array(
             [mid_to_idx[int(mid)] for mid in block.mat_ids], dtype=np.int32
         )
@@ -596,6 +671,8 @@ class Hex8Handler:
 
         n_state = int(mat_spec.n_state)
         state_cols = max(1, n_state)
+        n_fail_state = int(fail_spec.n_fail_state)
+        fail_cols = max(1, n_fail_state)
 
         bstate = Hex8BlockState(
             block=block,
@@ -608,39 +685,33 @@ class Hex8Handler:
             elem_mat_idx=wp.array(elem_mat_idx_np, dtype=wp.int32, device=device),
             elem_prop_idx=wp.array(elem_prop_idx_np, dtype=wp.int32, device=device),
             mat_params_arr=mat_params_arr,
+            aux_f=aux_f,
+            aux_i=aux_i,
+            fail_params_arr=fail_params_arr,
             prop_params_arr=prop_params_arr,
-            vol0=wp.zeros(n_elem, dtype=f_t, device=device),
+            density=wp.array([m.rho for m in unique_mat_objs], dtype=wp.float64, device=device),
+            vol0=wp.zeros(n_elem, dtype=wp.float64, device=device),
             active=wp.ones(n_elem, dtype=wp.int32, device=device),
             stress=wp.zeros(n_elem, dtype=m_t, device=device),
             state=wp.zeros((n_elem, state_cols), dtype=f_t, device=device),
+            fail_state=wp.zeros((n_elem, fail_cols), dtype=f_t, device=device),
             hg_state=wp.zeros((n_elem, 12), dtype=f_t, device=device),
             n_state=n_state,
+            n_fail_state=n_fail_state,
         )
-        self._nodes_cache = wp.array(
-            np.ascontiguousarray(nodes, dtype=prec.np_float),
-            dtype=prec.wp_vec3,
-            device=device,
-        )
+        self._nodes_cache = wp.array(nodes, dtype=wp.vec3d, device=device)
         return bstate
 
-    def assemble_mass(self, block_state: Hex8BlockState, mass_dev: Any) -> None:
+    def assemble_mass(
+        self, block_state: Hex8BlockState, mass_dev: Any, node_elem_count_dev: Any
+    ) -> None:
         status_tmp = wp.array(
-            np.array([0, 2147483647], dtype=np.int32), dtype=wp.int32, device=block_state.device
+            np.array([0, 2147483647, 0, 2147483647], dtype=np.int32), dtype=wp.int32, device=block_state.device
         )
         wp.launch(
-            block_state.kernels["init_geom_and_mass"],
-            dim=block_state.n_elem,
-            inputs=[
-                block_state.conn,
-                block_state.elem_ids,
-                self._nodes_cache,
-                block_state.elem_mat_idx,
-                block_state.mat_params_arr,
-                block_state.vol0,
-                block_state.active,
-                mass_dev,
-                status_tmp,
-            ],
+            block_state.kernels["init_geom"], dim=block_state.n_elem,
+            inputs=[block_state.conn, block_state.elem_ids, self._nodes_cache,
+                    block_state.vol0, block_state.active, status_tmp],
             device=block_state.device,
         )
         st = status_tmp.numpy()
@@ -649,6 +720,17 @@ class Hex8Handler:
                 f"Hex8 block contains non-positive or locally inverted initial volume "
                 f"at element ID {int(st[1])}"
             )
+
+        self.reassemble_active_mass(block_state, mass_dev, node_elem_count_dev)
+
+    def reassemble_active_mass(
+        self, block_state: Hex8BlockState, mass_dev: Any, node_elem_count_dev: Any
+    ) -> None:
+        b = block_state
+        wp.launch(
+            b.kernels["reassemble_active_mass"], dim=b.n_elem, device=b.device,
+            inputs=[b.conn, b.elem_mat_idx, b.density, b.vol0, b.active, mass_dev, node_elem_count_dev],
+        )
 
     def launch_internal_forces(
         self,
@@ -662,32 +744,16 @@ class Hex8Handler:
         status_buf: Any,
         cfl: float,
     ) -> None:
-        f_t = block_state.prec.wp_float
+        b = block_state
+        f_t = b.prec.wp_float
         wp.launch(
-            block_state.kernels["internal_forces"],
-            dim=block_state.n_elem,
+            b.kernels["internal_forces"], dim=b.n_elem, device=b.device,
             inputs=[
-                block_state.conn,
-                block_state.elem_ids,
-                x,
-                v,
-                f,
-                block_state.elem_mat_idx,
-                block_state.elem_prop_idx,
-                block_state.mat_params_arr,
-                block_state.prop_params_arr,
-                block_state.vol0,
-                block_state.active,
-                block_state.stress,
-                block_state.state,
-                block_state.hg_state,
-                f_t(dt_old),
-                f_t(cfl),
-                dt_min_buf,
-                energy_buf,
-                status_buf,
+                b.conn, b.elem_ids, x, v, f, b.elem_mat_idx, b.elem_prop_idx,
+                b.mat_params_arr, b.aux_f, b.aux_i, b.fail_params_arr, b.prop_params_arr,
+                b.vol0, b.active, b.stress, b.state, b.fail_state, b.hg_state,
+                f_t(dt_old), f_t(cfl), dt_min_buf, energy_buf, status_buf,
             ],
-            device=block_state.device,
         )
 
     def extract_cell_fields(self, block_state: Hex8BlockState) -> Dict[str, np.ndarray]:
@@ -707,4 +773,7 @@ class Hex8Handler:
         if block_state.n_state >= 1:
             st = np.asarray(block_state.state.numpy(), dtype=np.float64)
             fields["eff_plastic_strain"] = st[:, 0]
+        if block_state.n_fail_state >= 1:
+            fs = np.asarray(block_state.fail_state.numpy(), dtype=np.float64)
+            fields["damage"] = fs[:, 0]
         return fields
