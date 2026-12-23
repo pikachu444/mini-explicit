@@ -52,6 +52,8 @@ import warnings
 import numpy as np
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 from miniexp.contact.rwall import _walls_coupled
 from miniexp.elements import get_element_handler
 from miniexp.model import ElementBlock, EnergyHistory, Model, OutputRequest, RigidWall
@@ -242,7 +244,9 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         tid = wp.tid()
         if node_elem_count[tid] <= 0:
             mass[tid] = base_point_mass[tid]
-        elif not (mass[tid] > wp.float64(0.0)):
+            if not (wp.isfinite(base_point_mass[tid]) and base_point_mass[tid] >= wp.float64(0.0)):
+                wp.atomic_max(status_buf, 0, 1)
+        elif not (wp.isfinite(mass[tid]) and mass[tid] > wp.float64(0.0)):
             wp.atomic_max(status_buf, 0, 1)
         if tid == 0:
             status_buf[2] = 0
@@ -424,18 +428,17 @@ class Solver:
                 self.block_states.append((handler, bstate))
             del x0_f64_dev
 
-        # Validate positive mass on loaded / unconstrained nodes
-        if self._n_loads > 0 or not self.block_states:
-            mass_check = np.array(self.mass.numpy(), dtype=np.float64, copy=True)
-            if not np.all(np.isfinite(mass_check)) or np.any(mass_check < 0.0):
-                raise ValueError("Assembled nodal masses contain non-finite or negative values")
-            if self._n_loads > 0:
-                lnodes = np.concatenate(load_nodes_list)
-                zero_loaded = lnodes[(mass_check[lnodes] <= 0.0) & (bc_np[lnodes] != 7)]
-                if zero_loaded.size > 0:
-                    raise ValueError(
-                        f"Loaded node(s) have zero mass: {np.unique(zero_loaded).tolist()[:10]}"
-                    )
+        # Check assembled mass once, including unloaded and constrained live nodes.
+        mass_check = self.mass.numpy()
+        if not np.all(np.isfinite(mass_check)) or not np.all(mass_check >= 0.0):
+            raise ValueError("Assembled nodal masses contain non-finite or negative values")
+        if self.block_states and np.any((self.node_elem_count.numpy() > 0) & (mass_check <= 0.0)):
+            raise ValueError("Live nodes must have strictly positive assembled mass")
+        if self._n_loads > 0:
+            lnodes = np.concatenate(load_nodes_list)
+            zero_loaded = lnodes[(mass_check[lnodes] <= 0.0) & (bc_np[lnodes] != 7)]
+            if zero_loaded.size > 0:
+                raise ValueError(f"Loaded node(s) have zero mass: {np.unique(zero_loaded).tolist()[:10]}")
 
         # Project initial velocities onto admissible free DOFs before initial KE/VTK
         wp.launch(
@@ -577,7 +580,7 @@ class Solver:
             if self.config.abort_on_inversion:
                 context = f"cycle={cycle}, t={t:.6e}, status={st}"
                 if element_status == STATUS_OK:
-                    raise RuntimeError(f"Nonpositive live-node mass after deletion at {context}")
+                    raise RuntimeError(f"Invalid nodal mass after deletion at {context}")
                 cause = "Element inversion/failure"
                 if st == STATUS_MATERIAL_NONCONVERGENCE:
                     cause = "Material nonconvergence"

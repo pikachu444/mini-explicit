@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, Optional
 
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 from miniexp.model import FailureModel, JohnsonCookFailure, PlasticStrainFailure
 from miniexp.precision import Precision
 

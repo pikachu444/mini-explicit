@@ -12,6 +12,8 @@ from typing import Any, Callable, Optional
 
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 
 @wp.func
 def midpoint_work(sigma: Any, sigma_new: Any, D: Any, dt: Any) -> wp.float64:

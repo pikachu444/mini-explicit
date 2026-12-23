@@ -217,6 +217,31 @@ $$
 
 - Radioss 매핑: `Isolid=1` → 점성형(`hg_stiff=0`), `Isolid=24` → **결합 FB 점성+강성 근사**(`hg_stiff=0.15`; 진성 Radioss HEPH 정식화가 아님을 명시). `Isolid=14`(HA8 완전적분)는 현재 미지원입니다.
 
+### 3.6 4절점 선형 사면체 (`tet4`, `/TETRA4`, `Itetra4=0/1000`)
+
+참조: OpenCourant `starter/source/elements/solid/solide4/s4deri3.F`, `s4mass3.F`, `starter/source/elements/reader/hm_read_solid.F`, `engine/source/elements/solid/solide4/s4forc3.F`, `s4deri3.F`, `s4defo3.F`, `s4fint3.F`.
+
+- **절점 순서 및 와인딩 규약**: 내부 IR(`miniexp/elements/tet4.py`)은 표준 **오른손 `VTK_TETRA` (`cell_type=10`)**를 사용합니다. Radioss/HyperCrash `/TETRA4`는 왼손 방향일 수 있으므로 `.rad` 리더(`starter.py`)가 $\det([\mathbf{x}_1-\mathbf{x}_0,\;\mathbf{x}_2-\mathbf{x}_0,\;\mathbf{x}_3-\mathbf{x}_0]) < 0$일 때 $(n_1, n_2)$를 교환해 정규화하며(`hm_read_solid.F:273-292`), 영부피 퇴화 요소는 fail-fast로 거부합니다.
+- **상수 형상함수 구배 및 무-Hourglass 특성**: 상대 모서리 벡터 $\mathbf{e}_k = \mathbf{x}_k - \mathbf{x}_0$ ($k=1,2,3$)와 여인수 $\mathbf{c}_1 = \mathbf{e}_2 \times \mathbf{e}_3$, $\mathbf{c}_2 = \mathbf{e}_3 \times \mathbf{e}_1$, $\mathbf{c}_3 = \mathbf{e}_1 \times \mathbf{e}_2$로부터:
+
+$$
+6V = \mathbf{e}_1 \cdot \mathbf{c}_1, \qquad
+\mathbf{B}_k = \frac{\mathbf{c}_k}{6V}\;(k=1,2,3), \qquad
+\mathbf{B}_0 = -(\mathbf{B}_1 + \mathbf{B}_2 + \mathbf{B}_3)
+$$
+
+  12개 자유도가 6개 강체 모드와 6개 상수 변형률 모드로 정확히 대응되므로 **hourglass 모드가 0개**입니다(`hg_state` 및 `energy_buf[1]` 없음). 집중 질량은 $m_n = \frac{1}{4}\rho V_0$이며, 강체 평행이동 시 `float32` 소거 오차를 막기 위해 상대속도 구배 $\mathbf{L} = \sum_{k=1}^3 (\mathbf{v}_k - \mathbf{v}_0) \otimes \mathbf{B}_k$를 사용합니다.
+- **정밀도 결정성 (`fuse_fp: False`) 및 안전 가드**: CPU(LLVM)와 CUDA(NVRTC) 간 FMA 수축 차이로 인한 임계 삭제·행렬식 불일치를 제거하기 위해 모든 Warp 모듈에서 `fuse_fp: False`를 사용합니다. Shewchuk(1997) 1차 부호 필터(`4*eps = 8u`)와 전 성분 유한성 검사, 스케일드 노름 `inv_l` 계산을 통해 오버플로/`NaN` 유출을 차단합니다.
+- **현재 밀도 기반 Courant 한계 및 체적 잠김**:
+
+$$
+c_{\text{cur}} = \max\!\left(c_{\text{dil}},\;\sqrt{\frac{2G}{\rho_0}}\right)\sqrt{\frac{V}{V_0}}, \qquad
+L_c = h_{\text{bv}} = \frac{1}{\sqrt{\sum_{a=0}^{3}\|\mathbf{B}_a\|^2}}, \qquad
+\Delta t_c = \frac{\mathrm{CFL}}{c_{\text{eff}} / L_c}
+$$
+
+  `hex8`의 $\sqrt{2\sum\|\mathbf{B}_a\|^2}$와 달리 4절점 집중 질량 Rayleigh 상한($\omega_{\max}^2 \le 4c^2\sum\|\mathbf{B}_a\|^2$)에 따라 루트 내 인수 `2`가 없습니다. OpenCourant `s4deri3.F:248-255`의 `IFORMDT=0` 분기에 대응하며(네이티브 기본값 `IDT1SOL=0`은 $1/\max\|\mathbf{B}_a\|$, 체적점성 `mqviscb.F`는 $V^{1/3}$ 및 $q_a^2$ 사용), 비압축성 $J_2$ 소성 대변형에서는 **체적 잠김(volumetric locking)**으로 `hex8`보다 반경 팽창이 억제됩니다.
+
 ---
 
 ## 4. 안정 시간 증분 (Courant & Hourglass Stability)
@@ -324,7 +349,7 @@ $$
 
 모호한 토큰(`ton`), 오대소문자(`KG`), 비양수 배율, 미지원 단위 토큰은 모두 `ValueError`로 명시 거부합니다.
 
-### 8.2 검증 요약 (`float64`, `441/441` pytest 통과)
+### 8.2 검증 요약 (`float64`, `549` tests 통과)
 
 | 검증 트랙 | 비교 기준 | 결과 |
 |---|---|---|

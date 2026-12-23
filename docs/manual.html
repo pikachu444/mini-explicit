@@ -95,6 +95,7 @@
 <a class="toc-l3" data-doc="theory" href="#theory-3-3-중간-형상-hughes-winget-jaumann-객관적-회전" onclick="jumpTo('theory', 'theory-3-3-중간-형상-hughes-winget-jaumann-객관적-회전'); return false;">3.3 중간 형상 Hughes-Winget Jaumann 객관적 회전</a>
 <a class="toc-l3" data-doc="theory" href="#theory-3-4-체적점성-bulk-viscosity" onclick="jumpTo('theory', 'theory-3-4-체적점성-bulk-viscosity'); return false;">3.4 체적점성 (Bulk Viscosity)</a>
 <a class="toc-l3" data-doc="theory" href="#theory-3-5-flanagan-belytschko-결합-hourglass-제어" onclick="jumpTo('theory', 'theory-3-5-flanagan-belytschko-결합-hourglass-제어'); return false;">3.5 Flanagan-Belytschko 결합 Hourglass 제어</a>
+<a class="toc-l3" data-doc="theory" href="#theory-3-6-4절점-선형-사면체-tet4-tetra4-itetra4-0-1000" onclick="jumpTo('theory', 'theory-3-6-4절점-선형-사면체-tet4-tetra4-itetra4-0-1000'); return false;">3.6 4절점 선형 사면체 (tet4, /TETRA4, Itetra4=0/1000)</a>
 <a class="toc-l2" data-doc="theory" href="#theory-4-안정-시간-증분-courant-hourglass-stability" onclick="jumpTo('theory', 'theory-4-안정-시간-증분-courant-hourglass-stability'); return false;">4. 안정 시간 증분 (Courant &amp; Hourglass Stability)</a>
 <a class="toc-l3" data-doc="theory" href="#theory-4-1-체적점성-반영-courant-한계" onclick="jumpTo('theory', 'theory-4-1-체적점성-반영-courant-한계'); return false;">4.1 체적점성 반영 Courant 한계</a>
 <a class="toc-l3" data-doc="theory" href="#theory-4-2-gram-trace-기반-결합-감쇠-hourglass-한계" onclick="jumpTo('theory', 'theory-4-2-gram-trace-기반-결합-감쇠-hourglass-한계'); return false;">4.2 Gram-Trace 기반 결합 감쇠 Hourglass 한계</a>
@@ -103,7 +104,7 @@
 <a class="toc-l2" data-doc="theory" href="#theory-7-평면-강체벽-rwall-plane" onclick="jumpTo('theory', 'theory-7-평면-강체벽-rwall-plane'); return false;">7. 평면 강체벽 (/RWALL/PLANE)</a>
 <a class="toc-l2" data-doc="theory" href="#theory-8-상용-단위계-정밀도-정책-및-기준-검증" onclick="jumpTo('theory', 'theory-8-상용-단위계-정밀도-정책-및-기준-검증'); return false;">8. 상용 단위계, 정밀도 정책 및 기준 검증</a>
 <a class="toc-l3" data-doc="theory" href="#theory-8-1-openradioss-ls-dyna-단위-환산표-miniexp-io-units-py" onclick="jumpTo('theory', 'theory-8-1-openradioss-ls-dyna-단위-환산표-miniexp-io-units-py'); return false;">8.1 OpenRadioss / LS-DYNA 단위 환산표 (miniexp/io/units.py)</a>
-<a class="toc-l3" data-doc="theory" href="#theory-8-2-검증-요약-float64-441-441-pytest-통과" onclick="jumpTo('theory', 'theory-8-2-검증-요약-float64-441-441-pytest-통과'); return false;">8.2 검증 요약 (float64, 441/441 pytest 통과)</a>
+<a class="toc-l3" data-doc="theory" href="#theory-8-2-검증-요약-float64-549-tests-통과" onclick="jumpTo('theory', 'theory-8-2-검증-요약-float64-549-tests-통과'); return false;">8.2 검증 요약 (float64, 549 tests 통과)</a>
 <a class="toc-l3" data-doc="theory" href="#theory-8-3-rtx-3060-laptop-스케일링-실측-examples-benchscaling-py-cycles-40" onclick="jumpTo('theory', 'theory-8-3-rtx-3060-laptop-스케일링-실측-examples-benchscaling-py-cycles-40'); return false;">8.3 RTX 3060 Laptop 스케일링 실측 (examples/bench_scaling.py, cycles=40)</a>
   <h2>Architecture Manual</h2>
   <a class="toc-l1" data-doc="arch" href="#arch-mini-explicit-아키텍처-가이드-architecture-manual" onclick="jumpTo('arch', 'arch-mini-explicit-아키텍처-가이드-architecture-manual'); return false;">mini-explicit 아키텍처 가이드 (Architecture Manual)</a>
@@ -505,6 +506,28 @@ $$</div>
 <ul>
 <li>Radioss 매핑: <code>Isolid=1</code> → 점성형(<code>hg_stiff=0</code>), <code>Isolid=24</code> → <strong>결합 FB 점성+강성 근사</strong>(<code>hg_stiff=0.15</code>; 진성 Radioss HEPH 정식화가 아님을 명시). <code>Isolid=14</code>(HA8 완전적분)는 현재 미지원입니다.</li>
 </ul>
+<h3 id="theory-3-6-4절점-선형-사면체-tet4-tetra4-itetra4-0-1000">3.6 4절점 선형 사면체 (<code>tet4</code>, <code>/TETRA4</code>, <code>Itetra4=0/1000</code>)</h3>
+<p>참조: OpenCourant <code>starter/source/elements/solid/solide4/s4deri3.F</code>, <code>s4mass3.F</code>, <code>starter/source/elements/reader/hm_read_solid.F</code>, <code>engine/source/elements/solid/solide4/s4forc3.F</code>, <code>s4deri3.F</code>, <code>s4defo3.F</code>, <code>s4fint3.F</code>.</p>
+<ul>
+<li><strong>절점 순서 및 와인딩 규약</strong>: 내부 IR(<code>miniexp/elements/tet4.py</code>)은 표준 <strong>오른손 <code>VTK_TETRA</code> (<code>cell_type=10</code>)</strong>를 사용합니다. Radioss/HyperCrash <code>/TETRA4</code>는 왼손 방향일 수 있으므로 <code>.rad</code> 리더(<code>starter.py</code>)가 $\det([\mathbf{x}_1-\mathbf{x}_0,\;\mathbf{x}_2-\mathbf{x}_0,\;\mathbf{x}_3-\mathbf{x}_0]) &lt; 0$일 때 $(n_1, n_2)$를 교환해 정규화하며(<code>hm_read_solid.F:273-292</code>), 영부피 퇴화 요소는 fail-fast로 거부합니다.</li>
+<li><strong>상수 형상함수 구배 및 무-Hourglass 특성</strong>: 상대 모서리 벡터 $\mathbf{e}_k = \mathbf{x}_k - \mathbf{x}_0$ ($k=1,2,3$)와 여인수 $\mathbf{c}_1 = \mathbf{e}_2 \times \mathbf{e}_3$, $\mathbf{c}_2 = \mathbf{e}_3 \times \mathbf{e}_1$, $\mathbf{c}_3 = \mathbf{e}_1 \times \mathbf{e}_2$로부터:</li>
+</ul>
+<div class="math-block">$$
+6V = \mathbf{e}_1 \cdot \mathbf{c}_1, \qquad
+\mathbf{B}_k = \frac{\mathbf{c}_k}{6V}\;(k=1,2,3), \qquad
+\mathbf{B}_0 = -(\mathbf{B}_1 + \mathbf{B}_2 + \mathbf{B}_3)
+$$</div>
+<p>12개 자유도가 6개 강체 모드와 6개 상수 변형률 모드로 정확히 대응되므로 <strong>hourglass 모드가 0개</strong>입니다(<code>hg_state</code> 및 <code>energy_buf[1]</code> 없음). 집중 질량은 $m_n = \frac{1}{4}\rho V_0$이며, 강체 평행이동 시 <code>float32</code> 소거 오차를 막기 위해 상대속도 구배 $\mathbf{L} = \sum_{k=1}^3 (\mathbf{v}_k - \mathbf{v}_0) \otimes \mathbf{B}_k$를 사용합니다.</p>
+<ul>
+<li><strong>정밀도 결정성 (<code>fuse_fp: False</code>) 및 안전 가드</strong>: CPU(LLVM)와 CUDA(NVRTC) 간 FMA 수축 차이로 인한 임계 삭제·행렬식 불일치를 제거하기 위해 모든 Warp 모듈에서 <code>fuse_fp: False</code>를 사용합니다. Shewchuk(1997) 1차 부호 필터(<code>4*eps = 8u</code>)와 전 성분 유한성 검사, 스케일드 노름 <code>inv_l</code> 계산을 통해 오버플로/<code>NaN</code> 유출을 차단합니다.</li>
+<li><strong>현재 밀도 기반 Courant 한계 및 체적 잠김</strong>:</li>
+</ul>
+<div class="math-block">$$
+c_{\text{cur}} = \max\!\left(c_{\text{dil}},\;\sqrt{\frac{2G}{\rho_0}}\right)\sqrt{\frac{V}{V_0}}, \qquad
+L_c = h_{\text{bv}} = \frac{1}{\sqrt{\sum_{a=0}^{3}\|\mathbf{B}_a\|^2}}, \qquad
+\Delta t_c = \frac{\mathrm{CFL}}{c_{\text{eff}} / L_c}
+$$</div>
+<p><code>hex8</code>의 $\sqrt{2\sum\|\mathbf{B}_a\|^2}$와 달리 4절점 집중 질량 Rayleigh 상한($\omega_{\max}^2 \le 4c^2\sum\|\mathbf{B}_a\|^2$)에 따라 루트 내 인수 <code>2</code>가 없습니다. OpenCourant <code>s4deri3.F:248-255</code>의 <code>IFORMDT=0</code> 분기에 대응하며(네이티브 기본값 <code>IDT1SOL=0</code>은 $1/\max\|\mathbf{B}_a\|$, 체적점성 <code>mqviscb.F</code>는 $V^{1/3}$ 및 $q_a^2$ 사용), 비압축성 $J_2$ 소성 대변형에서는 <strong>체적 잠김(volumetric locking)</strong>으로 <code>hex8</code>보다 반경 팽창이 억제됩니다.</p>
 <hr>
 <h2 id="theory-4-안정-시간-증분-courant-hourglass-stability">4. 안정 시간 증분 (Courant &amp; Hourglass Stability)</h2>
 <p>요소별 최종 안정 시간 증분은 음향파(체적점성 보정) 한계와 감쇠 hourglass 한계의 최솟값 $\Delta t_e = \min(\Delta t_c, \Delta t_{\text{hg}})$로 결정됩니다(<code>hex8.py:536-556</code>).</p>
@@ -738,7 +761,7 @@ $$</div>
 <tr><td>변형률 속도</td><td>$1 / f_T$</td><td><code>eps0_dot</code>, <code>LAW44</code> <code>C</code>, <code>LAW36</code> <code>curve.rate</code></td></tr>
 </tbody></table></div>
 <p>모호한 토큰(<code>ton</code>), 오대소문자(<code>KG</code>), 비양수 배율, 미지원 단위 토큰은 모두 <code>ValueError</code>로 명시 거부합니다.</p>
-<h3 id="theory-8-2-검증-요약-float64-441-441-pytest-통과">8.2 검증 요약 (<code>float64</code>, <code>441/441</code> pytest 통과)</h3>
+<h3 id="theory-8-2-검증-요약-float64-549-tests-통과">8.2 검증 요약 (<code>float64</code>, <code>549</code> tests 통과)</h3>
 <div class="table-wrap"><table><thead><tr>
 <th>검증 트랙</th>
 <th>비교 기준</th>

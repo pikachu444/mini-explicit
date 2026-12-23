@@ -41,6 +41,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 from miniexp.materials import get_material_spec
 from miniexp.materials.failure import get_failure_spec
 from miniexp.model import ElementBlock, SolidProperty, _validate_failure_state_cols
@@ -681,6 +683,8 @@ class Hex8Handler:
         packed_props: List[Any] = []
         for pid in unique_pids:
             pr: SolidProperty = block.properties[pid]
+            if not isinstance(pr, SolidProperty) or pr.isolid not in (1, 24):
+                raise ValueError("hex8 requires SolidProperty with Isolid=1 or 24")
             for pname, pval in (
                 ("hg_visc", pr.hg_visc),
                 ("hg_stiff", pr.hg_stiff),

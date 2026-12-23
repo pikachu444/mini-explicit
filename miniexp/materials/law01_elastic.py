@@ -30,6 +30,8 @@ import math
 
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 from miniexp.materials.base import MaterialLawSpec, midpoint_work
 from miniexp.model import ElasticMaterial
 from miniexp.precision import Precision

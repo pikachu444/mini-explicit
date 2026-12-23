@@ -45,6 +45,8 @@ import math
 
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 from miniexp.materials.base import MaterialLawSpec
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, JohnsonCookMaterial

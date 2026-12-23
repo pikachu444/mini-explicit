@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M3)
+## 지원 범위 및 한계 (M0–M4)
 
 - **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -54,11 +54,16 @@ $env:MINIEXP_PRECISION="float32"
   - `PlasticStrainFailure` (`eps_max` 및 `LAW36` 정적 커브 영점 교차 자동 유도)
   - `/FAIL/JOHNSON` (`D1..D4`, 누적 손상 기반 삭제; `D5=0` 등온 전용)
   - 삭제 시 `float64` 기준 활성 요소 질량 재조립(`reassemble_active_mass`) 및 고립 절점 질량 클램프(`clamp_orphaned_mass`)로 소거 오차 방지
+- **요소 정식화 (`miniexp/elements/`)**:
+  - `hex8` (`/BRICK`): 1점 감차적분 + Hughes-Winget Jaumann + combined FB hourglass (`Isolid=1, 24`)
+  - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
+- **결정적 부동소수점 (`fuse_fp: False`)**: 전체 13개 Warp 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 임계 삭제·행렬식 불일치를 제거했습니다.
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
   - `Isolid=24` (`miniexp`의 1점 적분 + **combined FB 점성/강성 hourglass 근사**로 매핑 — 진성 Radioss HEPH 정식화가 아니며, 진성 HEPH는 Phase 5 이후 선택 과제로 분리)
+  - `Isolid=0`은 순수 `/TETRA4` 파트에서만 허용(`/BRICK` 파트는 `Isolid=1, 24` 필수)하며 `Itetra4`는 `0`/`1000`만 허용합니다.
   - `Isolid=14` (HA8 8점 완전적분)는 **지원하지 않으며** 리더에서 명시적으로 거부합니다. 아래 비교표의 `Isolid=14` 수치는 외부 네이티브 OpenCourant 참고 관측치입니다.
-  - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Itetra4`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
+  - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
 - **모듈형 `.rad` 리더 (`miniexp/io/rad/`)**: `cards.py`, `starter.py`, `materials.py`, `engine.py`로 분리. 엔진 키워드는 엄격 허용 목록(`/RUN`, `/ANIM/DT`, `/TFILE`, `/DT` with `Tmin=0`, `/PRINT`, `/END`)만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
 - **강체벽 (`/RWALL/PLANE`)**: 수직 충격 소산(`rwall_normal_work`), 마찰 소산(`rwall_friction_work`), 벽별 반력 충격량(`rwall_impulses`)을 `float64` `energy_buf`에 별도 기록합니다. 다중 비직교 강체벽이 동일 슬레이브 절점을 공유할 경우 순차 Gauss-Seidel 투영으로 순서 의존성이 있습니다.
 - **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`), 재료 비수렴(`4`, `STATUS_MATERIAL_NONCONVERGENCE`)을 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
@@ -72,7 +77,20 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M1**: `hex8` (uniform-strain 1점 적분 + Hughes-Winget Jaumann + combined FB hourglass), `LAW1`, `LAW2`, 강체벽, Taylor bar 검증 (OpenCourant 동일 덱 회귀 + Abaqus 1.3.10 2,700요소 대조)
 - [x] **M2**: 엄격한 Radioss `.rad` 리더 최소판 (`Isolid=1, 24` 지원, SI 전용) 및 네이티브 OpenCourant 무수정 동일 덱 교차검증 (외부 참고: OpenCourant `Isolid=14`)
 - [x] **M3**: `LAW36`/`LAW44`/`PLAS_ZERIL`, 조합 가능 파손(`/FAIL/JOHNSON`, `eps_max`), 활성 질량 재조립 삭제, 모듈형 `miniexp/io/rad/` 패키지 (`436/436` pytest 통과, 6개 OpenCourant 교차검증; 합성 변종 잔여 항목은 [docs/known_issues.md](docs/known_issues.md)에 기록)
-- [ ] **M4–M13**: Phase 2~5 순차 진행
+- [x] **M4**: `tet4` (`/TETRA4`, `Itetra4=0/1000`, 오른손 `VTK_TETRA` 정규화, 무-hourglass, `fuse_fp: False` CPU/CUDA 결정성), 정합 Taylor bar `tet4` vs `hex8` 잠김 비교, 네이티브 OpenCourant `/TETRA4` 인장(`0.183%`)·압축(`0.212%`) 대조 (`513 + 36 = 549` pytest 통과)
+- [ ] **M5–M13**: Phase 3~5 순차 진행
+
+### M4 `tet4` 검증 요약 (`float64` / `float32`, CPU + CUDA, `549` tests)
+
+| 검증 항목 | 결과 | 비고 |
+|---|---|---|
+| 왜곡 48-tet 패치 테스트 | `max_err=7.25e-6`, `spread=6.66e-16` (`f64` CPU) / `1.22e-15` (CUDA) | 내부 절점 잔류력 `~1.6e-16`, `HG=0` |
+| 강체 평행이동 / 회전 객관성 | 평행이동 응력 `0.0` (`f32`), 회전 오차 `2.13e-16` (CPU) / `2.47e-14` (CUDA) | 상대속도 구배 `v_a - v0` 적용 |
+| 1D 탄성파 속도 | `5016.62 m/s` vs 이론 `5063.70 m/s` (`0.93%`) | CPU·CUDA 일치 (기준 ±2%) |
+| 정합 Taylor bar `1/1/12` (216 tet4) | `tet4`: `dL=13.703 mm`, `dR=2.177 mm` vs `hex8`: `dL=14.497 mm`, `dR=2.271 mm` | 비정합면 `0`, `HG=0.0 J` |
+| 정합 Taylor bar `3/3/48` (7,776 tet4) | `tet4`: `dL=13.560 mm`, `dR=4.681 mm` vs `hex8`: `dL=13.272 mm`, `dR=5.516 mm` | 반경 팽창 `-15.1%` 억제 (축방향 순서는 격자 의존) |
+| 네이티브 OpenCourant `/TETRA4` (`Itetra4=1000`) | 인장 `IE` 차 `0.183%` (`192` 사이클) / 압축 `0.212%` (`181` 사이클) | 허용치 1% 이내 PASS |
+| CPU/CUDA 삭제 임계값 스윕 (`7,161`건 `f32`) | 불일치 **`0`건** (소성변형률 최대 차 `0`) | `fuse_fp: False` 적용 |
 
 ### M3 OpenCourant 교차검증 요약 (6개 케이스, `float64`, `436/436` pytest 통과)
 

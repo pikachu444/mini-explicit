@@ -1,7 +1,7 @@
 # Copyright (C) 2026 mini-explicit contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Reusable structured quarter-cylinder hex8 mesh generator for Taylor bar benchmark."""
+"""Reusable structured quarter-cylinder hex8 and tet4 mesh generators for Taylor bar benchmark."""
 
 from __future__ import annotations
 
@@ -179,6 +179,55 @@ def generate_quarter_cylinder_hex8(
     return nodes_3d, conn
 
 
+def hex_layer_prism_to_tet4(nodes: np.ndarray, hexes: np.ndarray) -> np.ndarray:
+    """Split an extruded quad grid into conformal tetrahedra without new nodes.
+
+    Dompierre's ordered prism split connects the lower copy of the smaller
+    vertex ID to the upper copy of the larger ID on every vertical face.
+    The layer offset preserves the global 2D ordering, even at sector seams.
+    """
+    triangles = np.array([[0, 1, 2], [0, 2, 3]])
+    bottom = hexes[:, triangles].reshape(-1, 3)
+    top = hexes[:, triangles + 4].reshape(-1, 3)
+    order = np.argsort(bottom, axis=1)
+    a, b, c = np.take_along_axis(bottom, order, axis=1).T
+    u, v, w = np.take_along_axis(top, order, axis=1).T
+    tets = np.stack([(a, b, c, w), (a, b, w, v), (a, u, v, w)], axis=2)
+    conn = np.ascontiguousarray(tets.transpose(1, 2, 0).reshape(-1, 4), dtype=np.int32)
+
+    def six_volumes() -> np.ndarray:
+        p, q, r, s = (nodes[col] for col in conn.T)
+        return np.einsum("ij,ij->i", q - p, np.cross(r - p, s - p))
+
+    # Correct winding only after choosing diagonals, preserving all face sets.
+    flip = six_volumes() < 0
+    conn[flip, 1:3] = conn[flip, 2:0:-1]
+    volumes = six_volumes()
+    if not np.all(np.isfinite(volumes) & (volumes > 0)):
+        raise ValueError("Prism split produced a non-positive or non-finite tetrahedron")
+    return conn
+
+
+def generate_quarter_cylinder_tet4(
+    radius: float = 0.0032, length: float = 0.0324,
+    n_radial: int = 3, n_arc: int = 3, n_axial: int = 36,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate six conformal tetrahedra per O-grid hexahedron."""
+    nodes, hexes = generate_quarter_cylinder_hex8(radius, length, n_radial, n_arc, n_axial)
+    return nodes, hex_layer_prism_to_tet4(nodes, hexes)
+
+
+def build_taylor_bar_tet4_model(
+    n_radial: int = 3, n_arc: int = 3, n_axial: int = 48,
+    q1_quad: float = 1.5, q2_lin: float = 0.06,
+    t_end: float = 8.0e-5, cfl: float = 0.9, output_dir: str | None = None,
+) -> Model:
+    """Copper impact on the same nodes, with constant-strain tetrahedra."""
+    nodes, conn = generate_quarter_cylinder_tet4(n_radial=n_radial, n_arc=n_arc, n_axial=n_axial)
+    prop = SolidProperty(1, name="solid_tet4", itetra4=1000, q1_quad=q1_quad, q2_lin=q2_lin)
+    return _build_impact_model(nodes, conn, "tet4", prop, t_end, cfl, output_dir)
+
+
 def build_taylor_bar_model(
     n_radial: int = 3,
     n_arc: int = 3,
@@ -206,6 +255,16 @@ def build_taylor_bar_model(
         n_axial=n_axial,
     )
 
+    prop = SolidProperty(
+        1, name="solid_hex8", hg_visc=hg_visc, hg_stiff=hg_stiff, q1_quad=q1_quad, q2_lin=q2_lin,
+    )
+    return _build_impact_model(nodes, conn, "hex8", prop, t_end, cfl, output_dir)
+
+
+def _build_impact_model(
+    nodes: np.ndarray, conn: np.ndarray, family: str, prop: SolidProperty,
+    t_end: float, cfl: float, output_dir: str | None,
+) -> Model:
     m = Model(title="taylor_bar_copper")
     nidx = m.add_nodes(nodes)
     m.add_material(
@@ -222,18 +281,9 @@ def build_taylor_bar_model(
             eps0_dot=1.0,
         )
     )
-    m.add_property(
-        SolidProperty(
-            prop_id=1,
-            name="solid_hex8",
-            hg_visc=hg_visc,
-            hg_stiff=hg_stiff,
-            q1_quad=q1_quad,
-            q2_lin=q2_lin,
-        )
-    )
+    m.add_property(prop)
     m.add_part(Part(part_id=1, name="rod", material_id=1, property_id=1))
-    m.add_elements("hex8", part_id=1, conn=conn)
+    m.add_elements(family, part_id=1, conn=conn)
 
     # Symmetry planes
     sym_x = np.where(np.abs(nodes[:, 0]) < 1e-10)[0].astype(np.int32)

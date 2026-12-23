@@ -5,6 +5,8 @@
 #   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p14_solid.cfg
 #   - hm_cfg_files/config/CFG/radioss2026/RWALL/plane.cfg
 #   - starter/source/properties/solid/hm_read_prop14.F
+#   - starter/source/elements/reader/hm_read_solid.F
+#   - starter/source/elements/solid/solide/checksvolume.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -42,6 +44,7 @@ class _RadState:
     model: Model = field(default_factory=Model)
     nodes: List[Tuple[int, float, float, float]] = field(default_factory=list)
     bricks: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    tetras: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     groups: Dict[int, Tuple[str, List[str], str]] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, int, int]] = field(default_factory=list)  # (dof_code, skew_id, gid)
     inivel_raw: List[Tuple[float, float, float, int]] = field(default_factory=list)
@@ -110,6 +113,21 @@ def _parse_brick(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -
         st.bricks.append((part_id, vals[0], vals[1:9]))
 
 
+def _parse_tetra4(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 2:
+        raise ValueError(f"Expected /TETRA4/<part_id> in {ctx}")
+    part_id = _parse_id(hdr[1], "part_id", ctx)
+    for ln in lines:
+        if not ln.strip():
+            continue
+        vals = _parse_row_ints(ln, count=5, width=10, ctx=ctx)
+        if vals[0] <= 0 or any(nid <= 0 for nid in vals[1:]):
+            raise ValueError(f"Incomplete/non-positive /TETRA4 record in {ctx}: {ln!r}")
+        _check_int32_id(vals[0], "elem_id", ctx)
+        st.tetras.append((part_id, vals[0], vals[1:]))
+
+
 def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(hdr) != 2:
@@ -137,11 +155,15 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     isolid, ismstr, *flags, dn = _parse_mixed_row(
         lines[1], [("i", 10)] * 8 + [("f", 20)], ctx=ctx,
     )
-    if isolid not in (1, 24):
-        raise ValueError(f"Unsupported Isolid={isolid} in {ctx} (explicit 1 or 24 required)")
+    if isolid not in (0, 1, 24):
+        raise ValueError(f"Unsupported Isolid={isolid} in {ctx}")
     if ismstr not in (0, 2):
         raise ValueError(f"Unsupported Ismstr={ismstr} in {ctx}")
-    for key, value in zip(("Iale", "Icpre", "Itetra10", "Inpts", "Itetra4", "Iframe"), flags):
+    iale, icpre, itetra10, inpts, itetra4, iframe = flags
+    if itetra4 not in (0, 1000):
+        raise ValueError(f"Unsupported Itetra4={itetra4} in {ctx}")
+    for key, value in (("Iale", iale), ("Icpre", icpre), ("Itetra10", itetra10),
+                       ("Inpts", inpts), ("Iframe", iframe)):
         if value:
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
     if dn:
@@ -151,7 +173,7 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         raise ValueError(f"Unsupported viscosity or extra card in {ctx}")
     st.model.add_property(SolidProperty(
         prop_id=prop_id, name=name, hg_visc=h or 0.05, hg_stiff=0.0 if isolid == 1 else 0.15,
-        q1_quad=qa or 1.5, q2_lin=qb or 0.06, isolid=int(isolid),
+        q1_quad=qa or 1.5, q2_lin=qb or 0.06, isolid=int(isolid), itetra4=int(itetra4),
     ))
 
 
@@ -244,6 +266,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "TITLE": _parse_title,
     "NODE": _parse_node,
     "BRICK": _parse_brick,
+    "TETRA4": _parse_tetra4,
     "PART": _parse_part,
     "PROP/SOLID": _parse_prop_solid,
     "PROP/TYPE14": _parse_prop_solid,
@@ -347,25 +370,51 @@ def _resolve_starter(st: _RadState) -> Model:
     model.add_nodes(coords, node_ids=n_ids)
     nid_to_idx = {int(nid): i for i, nid in enumerate(n_ids)}
 
-    by_part: Dict[int, Tuple[List[int], List[List[int]]]] = {}
-    for pid, eid, nlist in st.bricks:
+    brick_parts = {pid for pid, _, _ in st.bricks}
+    tetra_parts = {pid for pid, _, _ in st.tetras}
+    used_props = set()
+    for pid in sorted(brick_parts | tetra_parts):
+        keyword = "BRICK" if pid in brick_parts else "TETRA4"
         if pid not in model.parts:
-            raise ValueError(f"{st.source_name}: /BRICK/{pid} references undefined part_id={pid}")
-        conn_row: List[int] = []
-        for n in nlist:
-            if n not in nid_to_idx:
-                raise ValueError(f"{st.source_name}: /BRICK/{pid} elem {eid} references undefined node {n}")
-            conn_row.append(nid_to_idx[n])
-        if pid not in by_part:
-            by_part[pid] = ([], [])
-        by_part[pid][0].append(eid)
-        by_part[pid][1].append(conn_row)
+            raise ValueError(f"{st.source_name}: /{keyword}/{pid} references undefined part_id={pid}")
+        prop_id = model.parts[pid].property_id
+        prop = model.properties.get(prop_id)
+        if not isinstance(prop, SolidProperty):
+            raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
+        if pid in brick_parts and prop.isolid not in (1, 24):
+            raise ValueError(f"Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
+        if pid in tetra_parts and prop.itetra4 not in (0, 1000):
+            raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
+        used_props.add(prop_id)
+    for prop_id, prop in model.properties.items():
+        if prop_id not in used_props and isinstance(prop, SolidProperty):
+            if prop.isolid == 0 and prop.itetra4 != 1000:
+                raise ValueError(f"Unsupported Isolid=0 for unreferenced /PROP/SOLID/{prop_id}")
 
     part_to_nodes: Dict[int, np.ndarray] = {}
-    for pid, (eids, rows) in by_part.items():
-        conn = np.asarray(rows, dtype=np.int32)
-        model.add_elements("hex8", part_id=pid, conn=conn, elem_ids=eids)
-        part_to_nodes[pid] = np.unique(conn)
+    for keyword, family, records in (("BRICK", "hex8", st.bricks), ("TETRA4", "tet4", st.tetras)):
+        by_part: Dict[int, Tuple[List[int], List[List[int]]]] = {}
+        for pid, eid, nlist in records:
+            try:
+                row = [nid_to_idx[n] for n in nlist]
+            except KeyError as exc:
+                raise ValueError(
+                    f"{st.source_name}: /{keyword}/{pid} elem {eid} references undefined node {exc.args[0]}"
+                ) from exc
+            eids, rows = by_part.setdefault(pid, ([], []))
+            eids.append(eid)
+            rows.append(row)
+        for pid, (eids, rows) in by_part.items():
+            conn = np.asarray(rows, dtype=np.int32)
+            if family == "tet4":
+                # hm_read_solid.F:273-292 and checksvolume.F:241-270.
+                # Normalize winding for VTK, leaving degeneracy to the volume check.
+                a, b, c, d = (coords[col] for col in conn.T)
+                left = np.einsum("ij,ij->i", b - a, np.cross(c - a, d - a)) < 0.0
+                conn[left, 1:3] = conn[left, 2:0:-1]
+            model.add_elements(family, part_id=pid, conn=conn, elem_ids=eids)
+            nodes = np.unique(conn)
+            part_to_nodes[pid] = np.union1d(part_to_nodes[pid], nodes) if pid in part_to_nodes else nodes
 
     grnod_nodes: Dict[int, List[int]] = {}
     grnod_parts: Dict[int, List[int]] = {}

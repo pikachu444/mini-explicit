@@ -23,12 +23,16 @@ def _parse_float(token: str, default: float = 0.0, *, ctx: str = "") -> float:
     t = token.strip()
     if not t:
         return default
+    if not t.isascii():
+        raise ValueError(f"Invalid float token {token!r}{f' in {ctx}' if ctx else ''}")
     try:
         val = float(t.replace("D", "E").replace("d", "e"))
     except ValueError as exc:
         raise ValueError(f"Invalid float token {token!r}{f' in {ctx}' if ctx else ''}") from exc
     if not math.isfinite(val):
         raise ValueError(f"Non-finite float value {token!r}{f' in {ctx}' if ctx else ''}")
+    if val == 0.0 and re.search(r"[1-9]", re.split(r"[eEdD]", t, maxsplit=1)[0]):
+        raise ValueError(f"Float literal underflowed to zero: {token!r}{f' in {ctx}' if ctx else ''}")
     return val
 
 
@@ -36,7 +40,7 @@ def _parse_int(token: str, default: int = 0, *, ctx: str = "") -> int:
     t = token.strip()
     if not t:
         return default
-    if any(ch in t for ch in (".", "e", "E", "d", "D")):
+    if not re.fullmatch(r"[+-]?[0-9]+", t):
         raise ValueError(f"Expected integer token, got {token!r}{f' in {ctx}' if ctx else ''}")
     try:
         return int(t)
@@ -71,11 +75,20 @@ def _fixed_fields(
     s = raw.rstrip()
     total_width = ends[-1] if ends else 0
     matches = list(re.finditer(r"\S+", s))
-    all_int_shifted = (len(s) > total_width and len(matches) == len(specs)
-                       and matches[-1].start() >= total_width
-                       and all(kind == "i" for kind, _ in specs))
     packed = False
-    free = any(len(field.split()) > 1 for field in fields)
+    crowded = next((i for i, field in enumerate(fields) if len(field.split()) > 1), None)
+    free = crowded is not None
+    # A crowded suffix cannot turn a positional row with omitted columns
+    # into a free row. Doing so would shift the preceding flags to the left.
+    if crowded is not None and any(not field.strip() for field in fields[:crowded]):
+        raise ValueError(f"Malformed or mixed-width fixed-format row in {ctx}: {s!r}")
+    all_int_shifted = (not free and len(s) > total_width and len(matches) == len(specs)
+                       and sum(1 for m in matches if m.start() >= total_width) == 1
+                       and all(kind == "i" for kind, _ in specs)
+                       # Shifted tokens drift past their own ends. A full
+                       # extra column is trailing data, even for a packed row.
+                       and all(end < m.end() < end + width
+                               for m, end, (_, width) in zip(matches, ends, specs)))
     ambiguous = None
     for match in matches:
         token = match.group()
@@ -87,7 +100,7 @@ def _fixed_fields(
                 # A trailing digit on a complete field is extra data. An
                 # unfinished exponent or decimal can continue in free format.
                 complete = _valid_number(fields[k], left)
-                if complete and s[end].isdigit():
+                if complete and "0" <= s[end] <= "9":
                     raise ValueError(f"Unexpected trailing fields in {ctx}: {s!r}")
                 if (left == "f" and _valid_number(token, "f")
                         and (not complete or s[end] in "eEdD.")):
@@ -102,17 +115,21 @@ def _fixed_fields(
                 # digits straddle the boundary, or trailing fractional zeros
                 # of a left-aligned decimal, may fall back to free format.
                 left_sci = (match.start() == 0 and len(matches) == 1 and left == right == "f"
-                            and re.search(r"[eEdD][+-]?\d$", fields[k]) and part.isdigit()
+                            and re.search(r"[eEdD][+-]?[0-9]$", fields[k]) and re.fullmatch(r"[0-9]+", part)
                             and _valid_number(token, "f"))
                 left_zeros = (match.start() == 0 and left == right == "f"
                               and "." in fields[k] and part.strip("0") == ""
                               and len(fields[k + 1].split()) > 1)
-                if left_sci or left_zeros or (all_int_shifted and not packed):
+                # A free row can start with a full int64 ID wider than I10.
+                # Require all the other tokens separately, including the real
+                # that would otherwise be consumed by the boundary split.
+                wide_id = (k == 0 and left == "i" and right == "f" and free
+                           and len(matches) == len(specs) and _valid_number(token, "i"))
+                if left_sci or left_zeros or wide_id or (all_int_shifted and not packed):
                     free = True
                 elif right == "blank" or left == "blank":
                     packed = True
-                elif ((right == "i" or left == right == "f")
-                      and _valid_number(fields[k], left) and _valid_number(part, right)):
+                elif _valid_number(fields[k], left) and _valid_number(part, right):
                     packed = True
                     if _valid_number(token, left):
                         ambiguous = token

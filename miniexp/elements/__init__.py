@@ -77,3 +77,7 @@ def _load_default_handlers() -> None:
             raise
     else:
         register_element_handler(Hex8Handler())
+
+    from miniexp.elements.tet4 import Tet4Handler
+
+    register_element_handler(Tet4Handler())

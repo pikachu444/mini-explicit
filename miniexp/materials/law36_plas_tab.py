@@ -44,6 +44,8 @@ from typing import Any, List
 import numpy as np
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 from miniexp.materials.base import MaterialLawSpec
 from miniexp.materials.law36_bracket import log_ratio_64, make_first_interval, two_prod_64, two_sum_64
 from miniexp.materials.return_mapping import make_j2_update
