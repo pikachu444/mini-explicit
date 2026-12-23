@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="820" height="330" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">중앙차분법 (Staggered Half-Step / OpenCourant RESOL) 사이클 및 동기화 시점</text>
+
+  <!-- Step boxes Row 1 -->
+  <rect x="24" y="54" width="145" height="58" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="96" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">1. 초기화</text>
+  <text x="96" y="96" text-anchor="middle" font-size="10.5" fill="#334155">f ← 0, dt_min ← dt_max</text>
+
+  <line x1="169" y1="83" x2="195" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="197" y="54" width="145" height="58" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="269" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">2. 외력 조립</text>
+  <text x="269" y="96" text-anchor="middle" font-size="10.5" fill="#334155">집중 하중 (+ M9 접촉력)</text>
+
+  <line x1="342" y1="83" x2="368" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="370" y="54" width="190" height="58" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
+  <text x="465" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">3. 요소 내력 · 구성방정식</text>
+  <text x="465" y="96" text-anchor="middle" font-size="10.5" fill="#334155">f_int, HG, q_bv, dt_min, IE/HG</text>
+
+  <line x1="560" y1="83" x2="586" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="588" y="54" width="206" height="58" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.8"/>
+  <text x="691" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">4. 스칼라 Readback</text>
+  <text x="691" y="96" text-anchor="middle" font-size="10.5" fill="#78350f">dt_min + status_buf[4] 만 Host 복사</text>
+
+  <!-- Step 4b down arrow -->
+  <line x1="691" y1="112" x2="691" y2="144" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr-gray)"/>
+  <rect x="588" y="146" width="206" height="56" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="691" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">4b. 동기 출력 (시각 t)</text>
+  <text x="691" y="187" text-anchor="middle" font-size="10.5" fill="#065f46">VTK / CSV (v는 t−dt_old/2)</text>
+
+  <!-- Return row: Step 5, 6, 7 -->
+  <line x1="588" y1="174" x2="562" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <rect x="370" y="146" width="190" height="56" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="465" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">5. 가속도 · 구속조건</text>
+  <text x="465" y="187" text-anchor="middle" font-size="10.5" fill="#334155">a = f / m (f64), SPC 투영</text>
+
+  <line x1="370" y1="174" x2="344" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <rect x="197" y="146" width="145" height="56" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="269" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">6. 강체벽 투영</text>
+  <text x="269" y="187" text-anchor="middle" font-size="10.5" fill="#334155">/RWALL/PLANE · 마찰</text>
+
+  <line x1="197" y1="174" x2="171" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <rect x="24" y="146" width="145" height="56" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
+  <text x="96" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">7. 반스텝 적분</text>
+  <text x="96" y="187" text-anchor="middle" font-size="10.5" fill="#334155">vⁿ⁺¹/², xⁿ⁺¹, W_ext</text>
+
+  <!-- Loop back -->
+  <path d="M 96 146 L 96 114" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text x="104" y="134" font-size="10" fill="#475569">t += dt</text>
+
+  <!-- Staggered timeline -->
+  <line x1="80" y1="262" x2="740" y2="262" stroke="#334155" stroke-width="2" marker-end="url(#arr-gray)"/>
+  <text x="752" y="266" font-size="11" font-weight="700" fill="#334155">t</text>
+
+  <!-- x, a ticks -->
+  <circle cx="200" cy="262" r="5" fill="#1d4ed8"/>
+  <text x="200" y="248" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">xⁿ⁻¹, aⁿ⁻¹</text>
+  <circle cx="410" cy="262" r="5" fill="#1d4ed8"/>
+  <text x="410" y="248" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">xⁿ, aⁿ, σⁿ</text>
+  <circle cx="620" cy="262" r="5" fill="#1d4ed8"/>
+  <text x="620" y="248" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">xⁿ⁺¹, aⁿ⁺¹</text>
+
+  <!-- v half-step ticks -->
+  <rect x="300" y="257" width="10" height="10" fill="#059669" transform="rotate(45 305 262)"/>
+  <text x="305" y="286" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">vⁿ⁻¹/² (t−dt_old/2)</text>
+  <rect x="510" y="257" width="10" height="10" fill="#059669" transform="rotate(45 515 262)"/>
+  <text x="515" y="286" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">vⁿ⁺¹/² (t+dt/2)</text>
+
+  <!-- dt brackets -->
+  <text x="305" y="310" text-anchor="middle" font-size="10" fill="#64748b">← Δt_old →</text>
+  <text x="515" y="310" text-anchor="middle" font-size="10" fill="#64748b">← Δt →</text>
+</svg>

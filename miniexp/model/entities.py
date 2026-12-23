@@ -1,0 +1,199 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Derivative work referencing OpenCourant (https://github.com/OpenCourant/OpenCourant).
+# Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
+# Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
+
+"""Pure-Python property, mesh block, boundary condition, and output IR (Warp-free)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple
+
+import numpy as np
+
+from miniexp.model.materials import FailureModel, Material
+
+
+def _check_int32_id(val: int, label: str, ctx: str = "") -> int:
+    if not -2147483648 <= val <= 2147483647:
+        raise ValueError(f"{label}={val} outside signed int32 range{f' in {ctx}' if ctx else ''}")
+    return val
+
+
+# Topology-specific required node count per element
+ELEM_NODE_COUNTS: Dict[str, int] = {
+    "hex8": 8,
+    "tet4": 4,
+    "shell4": 4,
+    "quad4": 4,
+    "tri3": 3,
+    "line2": 2,
+    "truss": 2,
+    "beam": 2,
+    "spring": 2,
+}
+
+
+def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
+    if arr.ndim != 1:
+        raise ValueError(f"{label} node_indices must be 1D, got shape {arr.shape}")
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"{label} node_indices must have integer dtype, got {arr.dtype}")
+    if arr.size > 0:
+        mn = int(arr.min())
+        mx = int(arr.max())
+        if mn < 0 or mx >= n_nodes:
+            raise ValueError(
+                f"{label} node index out of bounds [0, {n_nodes - 1}] (min={mn}, max={mx})"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Properties & Parts
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Property:
+    """Base element property definition (extended by SolidProperty, future ShellProperty)."""
+
+    prop_id: int
+    name: str = ""
+    prop_type: str = field(init=False, default="generic")
+
+
+@dataclass
+class SolidProperty(Property):
+    """Solid element property card (OpenCourant /PROP/SOLID).
+
+    Implemented hex8 formulation is 1-point reduced integration with combined
+    Flanagan-Belytschko viscous + stiffness hourglass control (matching Radioss
+    Isolid=1 / Isolid=24 family; NOT full-integration Isolid=14).
+    """
+
+    hg_visc: float = 0.05
+    hg_stiff: float = 0.15
+    q1_quad: float = 1.5
+    q2_lin: float = 0.06
+    vol_min_ratio: float = 0.05
+    isolid: int = 24
+    itetra4: int = 0
+
+    def __post_init__(self) -> None:
+        self.prop_type = "solid"
+
+
+@dataclass
+class Part:
+    """Links a group of elements to a property and material."""
+
+    part_id: int
+    name: str
+    material_id: int
+    property_id: int
+
+
+@dataclass
+class ElementMesh:
+    """Elements of one topological type belonging to one part."""
+
+    elem_type: str
+    part_id: int
+    conn: np.ndarray  # shape (n_elem, nodes_per_elem), int32, 0-based node indices
+    elem_ids: Optional[np.ndarray] = None  # optional 1-based original deck IDs
+
+
+@dataclass
+class ElementBlock:
+    """Elements grouped by (elem_type, material_law_type, failure_type) for zero-branch kernels."""
+
+    elem_type: str
+    law_type: str
+    failure_type: Optional[str]
+    conn: np.ndarray  # (N_block, npe), int32
+    part_ids: np.ndarray  # (N_block,), int32
+    mat_ids: np.ndarray  # (N_block,), int32
+    prop_ids: np.ndarray  # (N_block,), int32
+    materials: Dict[int, Material]
+    properties: Dict[int, Property]
+    elem_ids: np.ndarray  # (N_block,), int64
+    failures: Dict[int, FailureModel] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Conditions & Output
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PointMass:
+    """Concentrated nodal translational masses."""
+
+    node_indices: np.ndarray  # int32
+    masses: np.ndarray  # float64
+
+
+@dataclass
+class BoundaryCondition:
+    """Translational/rotational SPC constraints on a node set."""
+
+    node_indices: np.ndarray  # int32
+    fix_x: bool = False
+    fix_y: bool = False
+    fix_z: bool = False
+    fix_rx: bool = False
+    fix_ry: bool = False
+    fix_rz: bool = False
+
+
+@dataclass
+class InitialVelocity:
+    """Initial translational velocity on a node set."""
+
+    node_indices: np.ndarray  # int32
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+
+
+@dataclass
+class ConcentratedLoad:
+    """Constant external nodal force on a node set."""
+
+    node_indices: np.ndarray  # int32
+    fx: float = 0.0
+    fy: float = 0.0
+    fz: float = 0.0
+
+
+@dataclass
+class RigidWall:
+    """Infinite or circular planar rigid wall (OpenCourant /RWALL/PLANE).
+
+    Feasible region is `(x - origin) . normal >= 0`, with unit `normal`.
+    """
+
+    origin: Tuple[float, float, float]
+    normal: Tuple[float, float, float]
+    friction: float = 0.0
+    node_indices: Optional[np.ndarray] = None  # None -> applies to all nodes
+    radius: Optional[float] = None
+    wall_id: int = 1
+
+
+@dataclass
+class OutputRequest:
+    """Simulation runtime control and output trigger settings."""
+
+    t_end: float
+    cfl: float = 0.9
+    dt_init: Optional[float] = None
+    dt_max: Optional[float] = None
+    dt_min_abort: float = 1e-18
+    dt_vtk: Optional[float] = None
+    dt_history: Optional[float] = None
+    output_dir: Optional[str] = None
+    max_cycles: Optional[int] = None

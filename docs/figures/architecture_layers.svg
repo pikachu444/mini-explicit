@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 340" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="al-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+  <rect width="820" height="340" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">단방향 계층 아키텍처 및 무분기 Warp 커널 특화 (Phase C 기준)</text>
+
+  <!-- Left stack: One-way layers -->
+  <g transform="translate(36, 52)">
+    <rect x="0" y="0" width="400" height="28" rx="6" fill="#0f172a"/>
+    <text x="200" y="18" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f8fafc">io/ — vtk.py (OutputSink), units.py, rad/ (.rad 리더)</text>
+
+    <line x1="200" y1="42" x2="200" y2="30" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="42" width="400" height="28" rx="6" fill="#1d4ed8"/>
+    <text x="200" y="60" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">solver.py — RESOL 루프 · OutputSink 프로토콜 (io 임포트 0)</text>
+
+    <line x1="200" y1="84" x2="200" y2="72" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="84" width="400" height="28" rx="6" fill="#0284c7"/>
+    <text x="200" y="102" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">resources.py — Warp-free 바이트 추정 + VRAM/RAM 사전 점검</text>
+
+    <line x1="200" y1="126" x2="200" y2="114" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="126" width="400" height="28" rx="6" fill="#0d9488"/>
+    <text x="200" y="144" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">contact/ — rwall.py (+ M9 penalty / self / tied)</text>
+
+    <line x1="200" y1="168" x2="200" y2="156" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="168" width="400" height="28" rx="6" fill="#059669"/>
+    <text x="200" y="186" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">elements/ — ElementHandler, hex8.py (+ M4 tet4, M6 shell4)</text>
+
+    <line x1="200" y1="210" x2="200" y2="198" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="210" width="400" height="28" rx="6" fill="#65a30d"/>
+    <text x="200" y="228" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">materials/ — LAW1/2/36/44/ZERIL, failure.py, return_mapping.py</text>
+
+    <line x1="200" y1="252" x2="200" y2="240" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="252" width="194" height="28" rx="6" fill="#d97706"/>
+    <text x="97" y="270" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">model/ (순수 IR · No Warp)</text>
+    <rect x="206" y="252" width="194" height="28" rx="6" fill="#7c3aed"/>
+    <text x="303" y="270" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">precision.py (f32 / f64)</text>
+  </g>
+
+  <!-- Right box: Warp Kernel Specialization -->
+  <g transform="translate(472, 60)">
+    <rect x="0" y="0" width="314" height="254" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
+    <text x="157" y="26" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Warp 커널 무분기 특화</text>
+
+    <rect x="18" y="42" width="278" height="44" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="157" y="61" text-anchor="middle" font-size="11" font-weight="700" fill="#1e40af">블록 그룹핑 키 (lru_cache)</text>
+    <text x="157" y="77" text-anchor="middle" font-size="10.5" fill="#334155">(elem_type, law_type, failure_type, prec)</text>
+
+    <line x1="157" y1="86" x2="157" y2="108" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+
+    <rect x="18" y="108" width="278" height="58" rx="6" fill="#ecfdf5" stroke="#6ee7b7"/>
+    <text x="157" y="128" text-anchor="middle" font-size="11" font-weight="700" fill="#065f46">클로저 캡처 @wp.kernel</text>
+    <text x="157" y="144" text-anchor="middle" font-size="10" fill="#334155">mat_update / mat_cs / fail_check 인라인</text>
+    <text x="157" y="158" text-anchor="middle" font-size="10" fill="#065f46">요소 루프 내부 조건 분기 0개</text>
+
+    <line x1="157" y1="166" x2="157" y2="188" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+
+    <rect x="18" y="188" width="278" height="50" rx="6" fill="#fef3c7" stroke="#fcd34d"/>
+    <text x="157" y="208" text-anchor="middle" font-size="11" font-weight="700" fill="#92400e">디바이스 상주 불변식</text>
+    <text x="157" y="226" text-anchor="middle" font-size="10" fill="#78350f">매 스텝 Host 전송: dt(1) + status(4)만</text>
+  </g>
+</svg>

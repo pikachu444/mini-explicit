@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini-explicit — Theory &amp; Architecture Manual</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
+  onload="renderMathInElement(document.body, {delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}]});"></script>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #0f172a; --muted: #475569; --card: #f8fafc;
+    --border: #cbd5e1; --accent: #1d4ed8; --code-bg: #f1f5f9;
+  }
+  [data-theme="dark"] {
+    --bg: #0f172a; --fg: #e2e8f0; --muted: #94a3b8; --card: #1e293b;
+    --border: #334155; --accent: #60a5fa; --code-bg: #1e293b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+    background: var(--bg); color: var(--fg); line-height: 1.68; display: flex;
+  }
+  aside {
+    width: 280px; min-width: 280px; height: 100vh; position: sticky; top: 0;
+    overflow-y: auto; border-right: 1px solid var(--border); background: var(--card); padding: 18px 14px;
+  }
+  aside h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 6px; }
+  aside a { display: block; color: var(--fg); text-decoration: none; font-size: 13px; padding: 3px 6px; border-radius: 5px; }
+  aside a:hover { background: rgba(37,99,235,0.12); color: var(--accent); }
+  aside a.toc-l2 { padding-left: 14px; }
+  aside a.toc-l3 { padding-left: 26px; font-size: 12px; color: var(--muted); }
+  .brand { font-weight: 800; font-size: 17px; color: var(--accent); margin-bottom: 10px; }
+  .nav-tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+  }
+  button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  main { flex: 1; max-width: 960px; padding: 32px 44px 80px; margin: 0 auto; }
+  section.doc { display: none; }
+  section.doc.active { display: block; }
+  h1 { font-size: 28px; border-bottom: 2px solid var(--border); padding-bottom: 8px; }
+  h2 { font-size: 21px; margin-top: 36px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  h3 { font-size: 17px; margin-top: 24px; color: var(--accent); }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
+  pre { background: var(--code-bg); padding: 14px; border-radius: 8px; overflow-x: auto; border: 1px solid var(--border); }
+  blockquote { border-left: 4px solid var(--accent); background: var(--card); margin: 16px 0; padding: 8px 16px; border-radius: 0 8px 8px 0; }
+  .table-wrap { overflow-x: auto; margin: 16px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+  th { background: var(--card); }
+  .math-block { overflow-x: auto; padding: 10px 0; text-align: center; }
+  .svg-figure { margin: 20px 0; text-align: center; }
+  .svg-figure svg { max-width: 100%; height: auto; border-radius: 10px; }
+  .svg-figure figcaption { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+  @media print {
+    aside { display: none; }
+    section.doc { display: block !important; page-break-after: always; }
+    main { max-width: none; padding: 0; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">mini-explicit</div>
+  <div class="nav-tabs">
+    <button id="btn-theory" class="active" onclick="showDoc('theory')">이론 매뉴얼</button>
+    <button id="btn-arch" onclick="showDoc('arch')">아키텍처</button>
+    <button onclick="toggleTheme()" title="테마 전환">◐</button>
+  </div>
+  <h2>Theory Manual</h2>
+  <a class="toc-l1" href="#theory-mini-explicit-이론-매뉴얼-theory-manual">mini-explicit 이론 매뉴얼 (Theory Manual)</a>
+<a class="toc-l2" href="#theory-규약-및-단위계">규약 및 단위계</a>
+<a class="toc-l2" href="#theory-1-명시적-시간적분-중앙차분법-central-difference-method">1. 명시적 시간적분 — 중앙차분법 (Central Difference Method)</a>
+<a class="toc-l3" href="#theory-1-1-반이산-운동방정식과-집중-질량">1.1 반이산 운동방정식과 집중 질량</a>
+<a class="toc-l3" href="#theory-1-2-resol-사이클-및-동기-출력-시점">1.2 RESOL 사이클 및 동기 출력 시점</a>
+<a class="toc-l3" href="#theory-1-3-에너지-보존-지표-및-종료-상태-코드">1.3 에너지 보존 지표 및 종료 상태 코드</a>
+<a class="toc-l2" href="#theory-2-8절점-육면체-요소-hex8-정식화">2. 8절점 육면체 요소 (hex8) 정식화</a>
+<a class="toc-l3" href="#theory-2-1-요소-중심-상대좌표와-평균-변형률-구배-ba">2.1 요소 중심 상대좌표와 평균 변형률 구배 $B_a$</a>
+<a class="toc-l3" href="#theory-2-2-변형률-속도-및-hughes-winget-jaumann-객관적-회전">2.2 변형률 속도 및 Hughes-Winget Jaumann 객관적 회전</a>
+<a class="toc-l3" href="#theory-2-3-체적점성-bulk-viscosity-및-flanagan-belytschko-hourglass">2.3 체적점성(Bulk Viscosity) 및 Flanagan-Belytschko Hourglass</a>
+<a class="toc-l2" href="#theory-3-안정-시간-증분-courant-stability-condition">3. 안정 시간 증분 (Courant Stability Condition)</a>
+<a class="toc-l3" href="#theory-3-1-팽창-음속-기반-courant-한계">3.1 팽창 음속 기반 Courant 한계</a>
+<a class="toc-l3" href="#theory-3-2-감쇠-hourglass-결합-안정-한계">3.2 감쇠 Hourglass 결합 안정 한계</a>
+<a class="toc-l2" href="#theory-4-구성-방정식-및-안전-유계-j2-반경-복귀-사상">4. 구성 방정식 및 안전 유계 J2 반경 복귀 사상</a>
+<a class="toc-l2" href="#theory-5-조합-가능-파손-기준-및-요소-삭제-failure-py">5. 조합 가능 파손 기준 및 요소 삭제 (failure.py)</a>
+<a class="toc-l2" href="#theory-6-평면-강체벽-rwall-plane">6. 평면 강체벽 (/RWALL/PLANE)</a>
+<a class="toc-l2" href="#theory-7-기준-검증-요약-m0-m3-float64">7. 기준 검증 요약 (M0–M3, float64)</a>
+  <h2>Architecture Manual</h2>
+  <a class="toc-l1" href="#arch-mini-explicit-아키텍처-가이드-architecture-manual">mini-explicit 아키텍처 가이드 (Architecture Manual)</a>
+<a class="toc-l2" href="#arch-1-단방향-계층-구조와-두-가지-성능-불변식">1. 단방향 계층 구조와 두 가지 성능 불변식</a>
+<a class="toc-l3" href="#arch-반드시-유지해야-하는-성능-불변식">반드시 유지해야 하는 성능 불변식</a>
+<a class="toc-l2" href="#arch-2-모듈-맵-및-메모리-설계">2. 모듈 맵 및 메모리 설계</a>
+<a class="toc-l2" href="#arch-3-30줄-확장-레시피-extension-recipes">3. 30줄 확장 레시피 (Extension Recipes)</a>
+<a class="toc-l3" href="#arch-3-1-새-구성-방정식-추가">3.1 새 구성 방정식 추가</a>
+<a class="toc-l3" href="#arch-3-2-새-파손-기준-추가">3.2 새 파손 기준 추가</a>
+<a class="toc-l3" href="#arch-3-3-새-요소-패밀리-추가-예-m4-tet4-m6-shell4">3.3 새 요소 패밀리 추가 (예: M4 tet4, M6 shell4)</a>
+<a class="toc-l3" href="#arch-3-4-새-radioss-rad-키워드-추가">3.4 새 Radioss .rad 키워드 추가</a>
+<a class="toc-l2" href="#arch-4-품질-검증-및-멀티에이전트-워크플로">4. 품질 검증 및 멀티에이전트 워크플로</a>
+</aside>
+<main>
+  <section id="doc-theory" class="doc active"><h1 id="theory-mini-explicit-이론-매뉴얼-theory-manual"><code>mini-explicit</code> 이론 매뉴얼 (Theory Manual)</h1>
+<blockquote><p>본 문서는 <strong>OpenCourant / OpenRadioss</strong> 기반의 경량 범용 명시적 유한요소 솔버 <strong><code>mini-explicit</code></strong>의 지배방정식, 수치 정식화, 부호 규약, 가정·한계 및 검증 기준을 상용 CAE 레퍼런스 수준으로 정리한 이론서입니다.</p></blockquote>
+<h2 id="theory-규약-및-단위계">규약 및 단위계</h2>
+<ul>
+<li><strong>내부 부호 규약</strong>:</li>
+<li>코시 응력(Cauchy stress) $\sigma$는 <strong>인장 양(+) / 압축 음(−)</strong> 입니다.</li>
+<li>정수압(hydrostatic pressure)은 $p = -\frac{1}{3}\mathrm{tr}(\sigma)$로 <strong>압축 양(+)</strong> 입니다.</li>
+<li><strong>OpenCourant 예외 명시</strong>: <code>/FAIL/JOHNSON</code> 손상 모델은 OpenCourant 원문 규약(<code>fail_johnson.F</code>)에 따라 $p_{\text{mean}} = +\frac{1}{3}\mathrm{tr}(\sigma)$ (<strong>인장 양(+)</strong>)을 사용합니다. 따라서 표준 연성 금속에서는 $D_3 \le 0$을 사용합니다.</li>
+<li><strong>단위계 (상용 OpenRadioss / LS-DYNA 방식)</strong>:</li>
+<li>일관된 $(M, L, T)$ 단위계(<code>kg-m-s</code>, <code>Mg-mm-s</code>, <code>t-mm-s</code>, <code>g-mm-ms</code>, <code>kg-mm-ms</code> 등)에서 <code>in_units == work_units</code>이면 변환 없이 그대로 계산합니다(부동소수점 환산 오차 0).</li>
+<li><code>in_units != work_units</code>이면 파싱 단계(<code>miniexp/io/units.py</code>)에서 Starter 카드를 $f_M = M_{\text{in}}/M_{\text{work}}$, $f_L = L_{\text{in}}/L_{\text{work}}$, $f_T = T_{\text{in}}/T_{\text{work}}$ 비율로 자동 환산하며, Engine 카드(<code>/RUN</code>, <code>/ANIM/DT</code>, <code>/TFILE</code>, <code>/DT</code>)는 OpenRadioss 표준대로 <code>work_units</code> 기준으로 유지합니다.</li>
+<li><strong>정밀도 정책</strong>:</li>
+<li><code>float64</code>(기본) 및 <code>float32</code> 이중 정밀도를 지원하며, <strong>전역 누적기</strong>(<code>energy_buf</code>, <code>ke_buf</code>, <code>mom_buf</code>, 강체벽 반력 충격량)와 <strong>절점 질량</strong>(<code>mass</code>, <code>base_point_mass</code>)은 <code>float32</code> 실행에서도 항상 <code>float64</code>를 사용합니다.</li>
+</ul>
+<hr>
+<h2 id="theory-1-명시적-시간적분-중앙차분법-central-difference-method">1. 명시적 시간적분 — 중앙차분법 (Central Difference Method)</h2>
+<p><code>mini-explicit</code>는 상용 명시적 동해석 솔버의 표준인 <strong>중앙차분법(Central Difference Method, staggered half-step)</strong>을 사용합니다. 이는 OpenCourant <code>engine/source/engine/resol.F</code>의 <strong>leapfrog 정식화와 수학적으로 완전히 동치</strong>입니다.</p>
+<h3 id="theory-1-1-반이산-운동방정식과-집중-질량">1.1 반이산 운동방정식과 집중 질량</h3>
+<div class="math-block">$$
+\mathbf{M}\ddot{\mathbf{u}} = \mathbf{F}_{\text{ext}} - \mathbf{F}_{\text{int}}
+$$</div>
+<p>집중 질량 행렬 $\mathbf{M}$은 대각 행렬이므로 연립방정식 풀이 없이 절점별 나눗셈으로 가속도를 계산합니다. 요소 삭제 시 부동소수점 차감 소거 오차(무거운 요소 삭제 후 인접 가벼운 요소 질량이 0에 가까워지는 현상)를 원천 차단하기 위해, <code>status_buf[2] != 0</code>이 감지되면 <code>base_point_mass</code>에서 활성 요소 질량 전체를 재조립(<code>reassemble_active_mass</code>)한 뒤 고립 절점(<code>node_elem_count &lt;= 0</code>)을 <code>base_point_mass</code>로 복원합니다(<code>clamp_orphaned_mass</code>).</p>
+<h3 id="theory-1-2-resol-사이클-및-동기-출력-시점">1.2 RESOL 사이클 및 동기 출력 시점</h3>
+<figure class="svg-figure"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="820" height="330" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">중앙차분법 (Staggered Half-Step / OpenCourant RESOL) 사이클 및 동기화 시점</text>
+
+  <!-- Step boxes Row 1 -->
+  <rect x="24" y="54" width="145" height="58" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="96" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">1. 초기화</text>
+  <text x="96" y="96" text-anchor="middle" font-size="10.5" fill="#334155">f ← 0, dt_min ← dt_max</text>
+
+  <line x1="169" y1="83" x2="195" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="197" y="54" width="145" height="58" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="269" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">2. 외력 조립</text>
+  <text x="269" y="96" text-anchor="middle" font-size="10.5" fill="#334155">집중 하중 (+ M9 접촉력)</text>
+
+  <line x1="342" y1="83" x2="368" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="370" y="54" width="190" height="58" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
+  <text x="465" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">3. 요소 내력 · 구성방정식</text>
+  <text x="465" y="96" text-anchor="middle" font-size="10.5" fill="#334155">f_int, HG, q_bv, dt_min, IE/HG</text>
+
+  <line x1="560" y1="83" x2="586" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="588" y="54" width="206" height="58" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.8"/>
+  <text x="691" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">4. 스칼라 Readback</text>
+  <text x="691" y="96" text-anchor="middle" font-size="10.5" fill="#78350f">dt_min + status_buf[4] 만 Host 복사</text>
+
+  <!-- Step 4b down arrow -->
+  <line x1="691" y1="112" x2="691" y2="144" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr-gray)"/>
+  <rect x="588" y="146" width="206" height="56" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="691" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">4b. 동기 출력 (시각 t)</text>
+  <text x="691" y="187" text-anchor="middle" font-size="10.5" fill="#065f46">VTK / CSV (v는 t−dt_old/2)</text>
+
+  <!-- Return row: Step 5, 6, 7 -->
+  <line x1="588" y1="174" x2="562" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <rect x="370" y="146" width="190" height="56" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="465" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">5. 가속도 · 구속조건</text>
+  <text x="465" y="187" text-anchor="middle" font-size="10.5" fill="#334155">a = f / m (f64), SPC 투영</text>
+
+  <line x1="370" y1="174" x2="344" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <rect x="197" y="146" width="145" height="56" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="269" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">6. 강체벽 투영</text>
+  <text x="269" y="187" text-anchor="middle" font-size="10.5" fill="#334155">/RWALL/PLANE · 마찰</text>
+
+  <line x1="197" y1="174" x2="171" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <rect x="24" y="146" width="145" height="56" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
+  <text x="96" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">7. 반스텝 적분</text>
+  <text x="96" y="187" text-anchor="middle" font-size="10.5" fill="#334155">vⁿ⁺¹/², xⁿ⁺¹, W_ext</text>
+
+  <!-- Loop back -->
+  <path d="M 96 146 L 96 114" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text x="104" y="134" font-size="10" fill="#475569">t += dt</text>
+
+  <!-- Staggered timeline -->
+  <line x1="80" y1="262" x2="740" y2="262" stroke="#334155" stroke-width="2" marker-end="url(#arr-gray)"/>
+  <text x="752" y="266" font-size="11" font-weight="700" fill="#334155">t</text>
+
+  <!-- x, a ticks -->
+  <circle cx="200" cy="262" r="5" fill="#1d4ed8"/>
+  <text x="200" y="248" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">xⁿ⁻¹, aⁿ⁻¹</text>
+  <circle cx="410" cy="262" r="5" fill="#1d4ed8"/>
+  <text x="410" y="248" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">xⁿ, aⁿ, σⁿ</text>
+  <circle cx="620" cy="262" r="5" fill="#1d4ed8"/>
+  <text x="620" y="248" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">xⁿ⁺¹, aⁿ⁺¹</text>
+
+  <!-- v half-step ticks -->
+  <rect x="300" y="257" width="10" height="10" fill="#059669" transform="rotate(45 305 262)"/>
+  <text x="305" y="286" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">vⁿ⁻¹/² (t−dt_old/2)</text>
+  <rect x="510" y="257" width="10" height="10" fill="#059669" transform="rotate(45 515 262)"/>
+  <text x="515" y="286" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">vⁿ⁺¹/² (t+dt/2)</text>
+
+  <!-- dt brackets -->
+  <text x="305" y="310" text-anchor="middle" font-size="10" fill="#64748b">← Δt_old →</text>
+  <text x="515" y="310" text-anchor="middle" font-size="10" fill="#64748b">← Δt →</text>
+</svg>
+<figcaption>중앙차분법 RESOL 사이클</figcaption></figure>
+<div class="table-wrap"><table><thead><tr>
+<th>단계</th>
+<th>연산 내용</th>
+<th>디바이스 / 호스트 전송</th>
+</tr></thead><tbody>
+<tr><td>1</td><td>절점 힘 $\mathbf{f} \leftarrow \mathbf{0}$, <code>dt_min_buf</code> 초기화</td><td>Device 전용</td></tr>
+<tr><td>2</td><td>집중 외력(및 M9+ 접촉력) 조립</td><td>Device 전용</td></tr>
+<tr><td>3</td><td>요소 블록별 내력, HG, 체적점성, 안정 $\Delta t$, IE/HG 누적</td><td>Device 전용</td></tr>
+<tr><td>4</td><td>스칼라 <code>dt_min_buf[0]</code> 및 4슬롯 <code>status_buf</code> 판독</td><td><strong>Scalar readback만 수행</strong></td></tr>
+<tr><td>4b</td><td>시각 $t$에서의 에너지 이력·VTK 스냅샷 출력</td><td>출력 트리거 시만</td></tr>
+<tr><td>5</td><td>$\mathbf{a} = \mathbf{f} / m$ (<code>float64</code> 나눗셈) 및 고정 자유도 BC 투영</td><td>Device 전용</td></tr>
+<tr><td>6</td><td>평면 강체벽(<code>/RWALL/PLANE</code>) 자유 부분공간 운동학적 투영</td><td>Device 전용</td></tr>
+<tr><td>7</td><td>반스텝 적분 및 외력 일($W_{\text{ext}}$) 누적</td><td>Device 전용</td></tr>
+</tbody></table></div>
+<p>가변 시간 간격 $\Delta t_{\text{old}} = t^n - t^{n-1}$, $\Delta t = t^{n+1} - t^n$에 대한 갱신식은 다음과 같습니다.</p>
+<div class="math-block">$$
+\mathbf{v}^{n+1/2} = \mathbf{v}^{n-1/2} + \frac{\Delta t_{\text{old}} + \Delta t}{2}\,\mathbf{a}^n, \qquad
+\mathbf{x}^{n+1} = \mathbf{x}^n + \Delta t\,\mathbf{v}^{n+1/2}
+$$</div>
+<p>루프가 $t_{\text{end}}$에 도달(또는 <code>max_cycles</code> 종료)하면 좌표·속도를 다시 전진시키지 않은 채 최종 내력 동기화 패스를 1회 수행해 응력·소성변형률·IE/HG가 정확히 <code>final_time</code>과 일치하도록 보장합니다.</p>
+<blockquote><p><strong>에너지 비율 해석 주의 ($O(\Delta t)$ 시점 차이)</strong>: Step 4b 및 최종 동기화 시점에 저장된 속도는 스태거드 반스텝 시각 $t - \Delta t_{\text{old}}/2$에 위치하며, 외력 일은 $\Delta W_{\text{ext}} = \mathbf{f}_{\text{ext}} \cdot (\Delta t\,\mathbf{v}^{n+1/2})$로 적분됩니다. 따라서 지속 외력이 작용하는 단일 스텝 에너지 비율에는 $O(\Delta t)$ 수준의 정상적인 시점 차이가 나타날 수 있습니다.</p></blockquote>
+<h3 id="theory-1-3-에너지-보존-지표-및-종료-상태-코드">1.3 에너지 보존 지표 및 종료 상태 코드</h3>
+<ul>
+<li><strong>순수 역학적 에너지 보존비</strong>: <code>energy_ratio = (KE + IE + HG - W_ext) / E_0</code></li>
+<li><strong>강체벽 일 반영 균형비</strong>: <code>energy_balance_ratio = (KE + IE + HG - W_ext - W_rwall_n - W_rwall_f) / E_0</code></li>
+<li><strong>종료 상태 코드 (<code>status_buf[0]</code>)</strong>: <code>0</code> 정상 완료, <code>1</code> 요소 반전/파손, <code>2</code> 시간 간격 붕괴(<code>dt &lt;= 0</code> 또는 <code>dt_min_abort</code> 미만), <code>3</code> <code>max_cycles</code> 도달, <code>4</code> 구성방정식 비수렴(<code>STATUS_MATERIAL_NONCONVERGENCE</code>).</li>
+</ul>
+<hr>
+<h2 id="theory-2-8절점-육면체-요소-hex8-정식화">2. 8절점 육면체 요소 (<code>hex8</code>) 정식화</h2>
+<p>참조: OpenCourant <code>basis8.F</code>, <code>sforc3.F</code>, <code>sderi3.F</code>, <code>sdefo3.F</code>, <code>srota3.F</code>, <code>shvis3.F</code>, <code>s_hg5.F</code>, <code>sdlen3.F</code>, <code>schkjab3.F</code>.</p>
+<figure class="svg-figure"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <rect width="760" height="320" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="380" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">hex8 절점 번호 (Radioss /BRICK 및 VTK_HEXAHEDRON 표준)</text>
+
+  <!-- Back hidden edges -->
+  <line x1="250" y1="90" x2="250" y2="220" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+  <line x1="250" y1="220" x2="170" y2="265" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+  <line x1="250" y1="220" x2="430" y2="220" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+
+  <!-- Front & top & side visible edges -->
+  <polygon points="170,135 350,135 350,265 170,265" fill="#eff6ff" fill-opacity="0.45" stroke="#1d4ed8" stroke-width="2"/>
+  <polygon points="170,135 250,90 430,90 350,135" fill="#dbeafe" fill-opacity="0.55" stroke="#1d4ed8" stroke-width="2"/>
+  <polygon points="350,135 430,90 430,220 350,265" fill="#bfdbfe" fill-opacity="0.45" stroke="#1d4ed8" stroke-width="2"/>
+
+  <!-- Center 1-pt integration marker -->
+  <circle cx="300" cy="177" r="6" fill="#dc2626"/>
+  <text x="312" y="182" font-size="10.5" font-weight="700" fill="#b91c1c">1점 평균 (ξ,η,ζ)=(0,0,0)</text>
+
+  <!-- Nodes (bottom 0..3: ζ=-1, top 4..7: ζ=+1) -->
+  <!-- 0: (-1,-1,-1) front-left-bottom -->
+  <circle cx="170" cy="265" r="7" fill="#0f172a"/>
+  <text x="148" y="276" text-anchor="end" font-size="12" font-weight="700" fill="#0f172a">0 (-1,-1,-1)</text>
+  <!-- 1: (+1,-1,-1) front-right-bottom -->
+  <circle cx="350" cy="265" r="7" fill="#0f172a"/>
+  <text x="364" y="276" font-size="12" font-weight="700" fill="#0f172a">1 (+1,-1,-1)</text>
+  <!-- 2: (+1,+1,-1) back-right-bottom -->
+  <circle cx="430" cy="220" r="7" fill="#0f172a"/>
+  <text x="444" y="224" font-size="12" font-weight="700" fill="#0f172a">2 (+1,+1,-1)</text>
+  <!-- 3: (-1,+1,-1) back-left-bottom -->
+  <circle cx="250" cy="220" r="7" fill="#475569"/>
+  <text x="242" y="210" text-anchor="end" font-size="11.5" font-weight="700" fill="#475569">3 (-1,+1,-1)</text>
+
+  <!-- 4: (-1,-1,+1) front-left-top -->
+  <circle cx="170" cy="135" r="7" fill="#2563eb"/>
+  <text x="154" y="138" text-anchor="end" font-size="12" font-weight="700" fill="#1d4ed8">4 (-1,-1,+1)</text>
+  <!-- 5: (+1,-1,+1) front-right-top -->
+  <circle cx="350" cy="135" r="7" fill="#2563eb"/>
+  <text x="362" y="146" font-size="12" font-weight="700" fill="#1d4ed8">5 (+1,-1,+1)</text>
+  <!-- 6: (+1,+1,+1) back-right-top -->
+  <circle cx="430" cy="90" r="7" fill="#2563eb"/>
+  <text x="444" y="94" font-size="12" font-weight="700" fill="#1d4ed8">6 (+1,+1,+1)</text>
+  <!-- 7: (-1,+1,+1) back-left-top -->
+  <circle cx="250" cy="90" r="7" fill="#2563eb"/>
+  <text x="240" y="80" text-anchor="end" font-size="12" font-weight="700" fill="#1d4ed8">7 (-1,+1,+1)</text>
+
+  <!-- Natural axes legend -->
+  <g transform="translate(565, 110)">
+    <rect x="0" y="0" width="168" height="165" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="84" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">자연좌표계 및 체크</text>
+    <line x1="36" y1="88" x2="108" y2="88" stroke="#dc2626" stroke-width="2.2"/>
+    <text x="116" y="92" font-size="12" font-weight="700" fill="#dc2626">ξ</text>
+    <line x1="36" y1="88" x2="36" y2="42" stroke="#2563eb" stroke-width="2.2"/>
+    <text x="32" y="38" font-size="12" font-weight="700" fill="#2563eb">ζ</text>
+    <line x1="36" y1="88" x2="72" y2="62" stroke="#059669" stroke-width="2.2"/>
+    <text x="76" y="61" font-size="12" font-weight="700" fill="#059669">η</text>
+    <text x="14" y="118" font-size="10.5" fill="#334155">• 2×2×2 Gauss 평균 Bₐ</text>
+    <text x="14" y="136" font-size="10.5" fill="#334155">• 8개 Gauss점 det(J) &gt; 0</text>
+    <text x="14" y="154" font-size="10.5" fill="#334155">• 상대좌표 yₐ = xₐ − x̄</text>
+  </g>
+</svg>
+<figcaption>hex8 절점 번호</figcaption></figure>
+<h3 id="theory-2-1-요소-중심-상대좌표와-평균-변형률-구배-ba">2.1 요소 중심 상대좌표와 평균 변형률 구배 $B_a$</h3>
+<p><code>float32</code>에서 원점으로부터 멀리 떨어진 모델의 자릿수 소실을 막기 위해 요소 중심 $\bar{\mathbf{x}} = \frac{1}{8}\sum_{a=0}^7 \mathbf{x}_a$을 뺀 상대좌표 $\mathbf{y}_a = \mathbf{x}_a - \bar{\mathbf{x}}$를 사용합니다.</p>
+<p>체적 평균 변형률 구배는 $2\times 2\times 2$ Gauss 적분점에서 야코비안 열벡터 외적으로 구한 여인수 행렬 $\mathrm{cof}(\mathbf{J}) = [\mathbf{c}_1\times\mathbf{c}_2,\;\mathbf{c}_2\times\mathbf{c}_0,\;\mathbf{c}_0\times\mathbf{c}_1]$을 통해 역행렬 계산 없이 정확하게 계산합니다.</p>
+<div class="math-block">$$
+\mathbf{B}_a = \frac{1}{V}\int_{\Omega_e} \nabla N_a\, dV, \qquad V = \sum_{g=1}^{8} \det(\mathbf{J}_g)
+$$</div>
+<p>이 방식은 임의의 왜곡된 육면체 요소에서도 상수 변형률 패치 테스트(Patch Test)를 기계 정밀도 수준으로 만족시키며, 동시에 8개 모든 Gauss점에서 $\det(\mathbf{J}_g) &gt; 0$ 유한성 검사를 수행해 국부 반전을 포착합니다.</p>
+<h3 id="theory-2-2-변형률-속도-및-hughes-winget-jaumann-객관적-회전">2.2 변형률 속도 및 Hughes-Winget Jaumann 객관적 회전</h3>
+<p>속도 구배 텐서 $\mathbf{L} = \sum_a \mathbf{v}_a \otimes \mathbf{B}_a$를 대칭 변형률 속도 $\mathbf{D} = \frac{1}{2}(\mathbf{L} + \mathbf{L}^T)$와 스핀 텐서 $\mathbf{W} = \frac{1}{2}(\mathbf{L} - \mathbf{L}^T)$로 분해합니다.</p>
+<p>강체 회전 객관성(objectivity)을 보장하기 위해 중간 형상 $\mathbf{x}_{\text{mid}} = \mathbf{x} - \frac{1}{2}\Delta t_{\text{old}}\mathbf{v}$에서 스핀을 계산하고, <strong>Hughes-Winget 증분 회전 행렬</strong>을 적용합니다.</p>
+<div class="math-block">$$
+\mathbf{Q} = \left(\mathbf{I} - \frac{\Delta t_{\text{old}}}{2}\mathbf{W}\right)^{-1}\left(\mathbf{I} + \frac{\Delta t_{\text{old}}}{2}\mathbf{W}\right), \qquad
+\boldsymbol{\sigma}^{\text{rot}} = \mathbf{Q}\boldsymbol{\sigma}\mathbf{Q}^T
+$$</div>
+<h3 id="theory-2-3-체적점성-bulk-viscosity-및-flanagan-belytschko-hourglass">2.3 체적점성(Bulk Viscosity) 및 Flanagan-Belytschko Hourglass</h3>
+<p>충격파 진동 억제를 위한 선형+이차 체적점성은 압축 구간($\mathrm{tr}(\mathbf{D}) &lt; 0$)에서만 활성화됩니다.</p>
+<div class="math-block">$$
+q = \rho\,h_{\text{bv}}\left(q_2\,c_{\text{dil}}\,|\mathrm{tr}(\mathbf{D})| + q_1\,h_{\text{bv}}\,(\mathrm{tr}(\mathbf{D}))^2\right), \qquad
+h_{\text{bv}} = \frac{1}{\sqrt{2\sum_{a=0}^{7} \|\mathbf{B}_a\|^2}}
+$$</div>
+<p>1점 감차적분 고유의 무에너지 변형 모드는 <strong>Flanagan-Belytschko 결합(점성 + 공회전 강성) hourglass 제어</strong>로 억제합니다.</p>
+<ul>
+<li>Radioss <code>Isolid=1</code> → 점성형 FB hourglass (<code>hg_stiff = 0</code>)</li>
+<li>Radioss <code>Isolid=24</code> → <strong>결합 FB 점성+강성 근사</strong> (<code>hg_stiff = 0.15</code>, 진성 Radioss HEPH 정식화가 아님을 명시)</li>
+<li><code>Isolid=14</code>(HA8 8점 완전적분)는 현재 미지원이며 리더에서 <code>ValueError</code>로 명시 거부합니다.</li>
+</ul>
+<hr>
+<h2 id="theory-3-안정-시간-증분-courant-stability-condition">3. 안정 시간 증분 (Courant Stability Condition)</h2>
+<h3 id="theory-3-1-팽창-음속-기반-courant-한계">3.1 팽창 음속 기반 Courant 한계</h3>
+<div class="math-block">$$
+c_{\text{dil}} = \sqrt{\frac{K + \frac{4}{3}G}{\rho}}, \qquad
+\Delta t_c = \mathrm{CFL} \cdot \frac{L_c}{c_{\text{dil}}}
+$$</div>
+<h3 id="theory-3-2-감쇠-hourglass-결합-안정-한계">3.2 감쇠 Hourglass 결합 안정 한계</h3>
+<p>점성 감쇠와 강성이 결합된 중앙차분법 안정 조건을 반영해 요소별 최종 안정 시간 간격은 $\Delta t_e = \min(\Delta t_c, \Delta t_{\text{hg}})$로 결정합니다.</p>
+<div class="math-block">$$
+\Delta t_{\text{hg}} = \mathrm{CFL} \cdot \frac{2}{\sqrt{\omega_{\text{hg}}^2 + \left(\frac{c_{\text{hg}}}{2m}\right)^2} + \frac{c_{\text{hg}}}{2m}}
+$$</div>
+<ul>
+<li>현재 질량 스케일링(<code>/DT</code>의 <code>Tmin != 0</code>)은 범위 밖으로 명시 거부합니다.</li>
+</ul>
+<hr>
+<h2 id="theory-4-구성-방정식-및-안전-유계-j2-반경-복귀-사상">4. 구성 방정식 및 안전 유계 J2 반경 복귀 사상</h2>
+<figure class="svg-figure"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="rm-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#dc2626"/>
+    </marker>
+    <marker id="rm-ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect width="800" height="300" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="400" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">J2 반경 복귀 사상 (Radial Return) 및 무조건 유계 브래킷 [0, σ_eq/(3G)]</text>
+
+  <!-- Left panel: Deviatoric π-plane -->
+  <g transform="translate(200, 168)">
+    <text x="0" y="-112" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b">편차응력 평면 (π-plane)</text>
+    <!-- Yield surface n+1 -->
+    <circle cx="0" cy="0" r="68" fill="#dbeafe" fill-opacity="0.4" stroke="#2563eb" stroke-width="2.2"/>
+    <!-- Yield surface n (inner dashed) -->
+    <circle cx="0" cy="0" r="46" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4,3"/>
+    <!-- Origin -->
+    <circle cx="0" cy="0" r="3" fill="#0f172a"/>
+    <text x="-12" y="14" font-size="10.5" fill="#475569">0</text>
+    <!-- Trial stress -->
+    <line x1="0" y1="0" x2="105" y2="-56" stroke="#64748b" stroke-width="1.4" stroke-dasharray="3,3"/>
+    <circle cx="105" cy="-56" r="5" fill="#dc2626"/>
+    <text x="114" y="-58" font-size="11" font-weight="700" fill="#b91c1c">s_trial</text>
+    <!-- Radial return arrow -->
+    <line x1="100" y1="-53" x2="64" y2="-34" stroke="#dc2626" stroke-width="2.3" marker-end="url(#rm-arr)"/>
+    <circle cx="60" cy="-32" r="5" fill="#1d4ed8"/>
+    <text x="72" y="-16" font-size="11" font-weight="700" fill="#1d4ed8">sⁿ⁺¹</text>
+    <text x="0" y="92" text-anchor="middle" font-size="10.5" fill="#334155">반경 감소: 3G·Δε_p = σ_eq − σ_y(ε_p+Δε_p, ε̇)</text>
+  </g>
+
+  <!-- Right panel: Safeguarded Newton-Raphson residual -->
+  <g transform="translate(450, 225)">
+    <text x="155" y="-169" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b">잔차 함수 f(Δε_p) 와 안전 브래킷</text>
+    <!-- Axes -->
+    <line x1="0" y1="-60" x2="310" y2="-60" stroke="#475569" stroke-width="1.5" marker-end="url(#rm-ax)"/>
+    <line x1="20" y1="15" x2="20" y2="-150" stroke="#475569" stroke-width="1.5" marker-end="url(#rm-ax)"/>
+    <text x="315" y="-56" font-size="11" fill="#334155">Δε_p</text>
+    <text x="8" y="-150" font-size="11" fill="#334155">f</text>
+
+    <!-- Curve f(d_ep) -->
+    <path d="M 20 -132 Q 115 -112 162 -60 Q 210 -12 270 10" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+    <!-- Left bracket -->
+    <circle cx="20" cy="-132" r="5" fill="#059669"/>
+    <text x="28" y="-134" font-size="10.5" font-weight="600" fill="#065f46">f(0) &gt; 0</text>
+    <!-- Right bracket -->
+    <circle cx="270" cy="10" r="5" fill="#dc2626"/>
+    <text x="218" y="28" font-size="10.5" font-weight="600" fill="#991b1b">f(d_hi) ≤ 0 (d_hi = σ_eq/3G)</text>
+    <!-- Root -->
+    <circle cx="162" cy="-60" r="6" fill="#d97706" stroke="#ffffff" stroke-width="1.5"/>
+    <text x="162" y="-76" text-anchor="middle" font-size="11" font-weight="700" fill="#92400e">Δε_p* (첫 근)</text>
+    <!-- Bracket span -->
+    <line x1="20" y1="36" x2="270" y2="36" stroke="#059669" stroke-width="1.6"/>
+    <line x1="20" y1="31" x2="20" y2="41" stroke="#059669" stroke-width="1.6"/>
+    <line x1="270" y1="31" x2="270" y2="41" stroke="#059669" stroke-width="1.6"/>
+    <text x="145" y="51" text-anchor="middle" font-size="10" fill="#065f46">연화·포화·비단조 테이블에서도 항상 근 포함 보장</text>
+  </g>
+</svg>
+<figcaption>J2 반경 복귀 사상</figcaption></figure>
+<p>공유 반경 복귀 엔진(<code>miniexp/materials/return_mapping.py</code>)은 탄성 시험 응력 $\boldsymbol{\sigma}^{\text{tr}} = \boldsymbol{\sigma}^{\text{rot}} + \lambda\,\mathrm{tr}(\mathbf{D})\Delta t\,\mathbf{I} + 2G\,\mathbf{D}\Delta t$로부터 등가 응력 $\sigma_{\text{eq}} = \sqrt{\frac{3}{2}\mathbf{s}^{\text{tr}}:\mathbf{s}^{\text{tr}}}$를 구한 뒤 다음 스칼라 방정식을 풀이합니다.</p>
+<div class="math-block">$$
+f(\Delta\varepsilon_p) = \sigma_{\text{eq}} - 3G\,\Delta\varepsilon_p - \sigma_y(\varepsilon_p + \Delta\varepsilon_p,\,\dot{\varepsilon}) = 0
+$$</div>
+<p>연화(softening)·포화·비단조 테이블에서도 근이 브래킷 밖으로 벗어나지 않도록 <strong>무조건 상한</strong> $\Delta\varepsilon_{p,\text{hi}} = \frac{\sigma_{\text{eq}}}{3G}$를 사용하는 <strong>안전 유계 Newton-Raphson + 이분법</strong>을 적용합니다.</p>
+<div class="table-wrap"><table><thead><tr>
+<th>모델</th>
+<th>Radioss 키워드</th>
+<th>항복 응력 $\sigma_y(\varepsilon_p, \dot{\varepsilon})$</th>
+<th>OpenCourant 참조</th>
+</tr></thead><tbody>
+<tr><td><strong>LAW1</strong></td><td><code>/MAT/LAW1</code></td><td>등방성 선형 탄성 ($K, G$)</td><td><code>mat001/m1law.F</code></td></tr>
+<tr><td><strong>LAW2</strong></td><td><code>/MAT/LAW2</code>, <code>PLAS_JOHNS</code></td><td>$(A + B\varepsilon_p^n)\bigl(1 + C\ln\max(1, \dot{\varepsilon}/\dot{\varepsilon}_0)\bigr)$, <code>ICC=1/2</code> 상한</td><td><code>mat002/m2law.F</code></td></tr>
+<tr><td><strong>PLAS_ZERIL</strong></td><td><code>/MAT/PLAS_ZERIL</code></td><td>$C_0 + C_1\exp\bigl[(-C_3 + C_4\ln\frac{\max(\dot{\varepsilon},10^{-15})}{\dot{\varepsilon}_0})T_r\bigr] + C_5\varepsilon_p^n$</td><td><code>mat002/m2law.F</code></td></tr>
+<tr><td><strong>LAW36</strong></td><td><code>/MAT/LAW36</code>, <code>PLAS_TAB</code></td><td>변형률-속도 테이블 구간선형 보간 (<code>.rad</code> 단일 커브, API 다중 커브 선형/로그 보간)</td><td><code>mat036/sigeps36.F</code></td></tr>
+<tr><td><strong>LAW44</strong></td><td><code>/MAT/LAW44</code>, <code>COWPER</code></td><td>$(A + B\varepsilon_p^n)\bigl(1 + (\dot{\varepsilon}/C)^{1/P}\bigr)$, <code>ICC=1/2</code> 상한</td><td><code>mat044/sigeps44.F</code></td></tr>
+</tbody></table></div>
+<blockquote><p><strong>상태 변수(<code>n_state = 3</code>)</strong>: <code>state[:, 0] = eps_p</code>, <code>state[:, 1] = eps_p_dot</code>, <code>state[:, 2] = mat_rate</code> (<code>total</code>, <code>plastic</code>, <code>deviatoric</code>).</p></blockquote>
+<hr>
+<h2 id="theory-5-조합-가능-파손-기준-및-요소-삭제-failure-py">5. 조합 가능 파손 기준 및 요소 삭제 (<code>failure.py</code>)</h2>
+<p>파손 기준은 구성 방정식과 분리된 <code>FailureLawSpec</code>으로 조합되며, 커널 컴파일 시 클로저로 특화됩니다.</p>
+<ul>
+<li><strong><code>PlasticStrainFailure</code></strong>: $\varepsilon_p \ge \varepsilon_{p,\max}$ (및 <code>LAW36</code> 정적 커브 영점 교차 자동 유도).</li>
+<li><strong><code>/FAIL/JOHNSON</code> (<code>D1..D4</code>, 등온 <code>D5=0</code>)</strong>:</li>
+</ul>
+<div class="math-block">$$
+\varepsilon_f = \max\!\left(\varepsilon_{f,\min},\;\Bigl[D_1 + D_2\exp\!\Bigl(D_3\frac{p_{\text{mean}}}{\sigma_{\text{vm}}}\Bigr)\Bigr]\Bigl[1 + D_4\ln\max\!\Bigl(1, \frac{\dot{\varepsilon}}{\dot{\varepsilon}_0}\Bigr)\Bigr]\right), \qquad D \leftarrow D + \frac{\Delta\varepsilon_p}{\varepsilon_f}
+$$</div>
+<p>여기서 $p_{\text{mean}} = +\frac{1}{3}\mathrm{tr}(\sigma)$(<strong>인장 양(+)</strong>, OpenCourant <code>fail_johnson.F</code> 규약)입니다.</p>
+<ul>
+<li><strong>삭제 안전성</strong>: $\Delta t_{\text{old}} &gt; 0$에서 파손 조건이 충족되면 <code>active[e] = 0</code>, <code>stress[e] = 0</code>, <code>hg_state[e, :] = 0</code>, <code>status_buf[2] = 1</code>을 설정하고 반전/내력/dt 갱신 전에 반환합니다. 호스트 검사 시 <code>reassemble_active_mass</code> + <code>clamp_orphaned_mass</code>로 정확한 <code>float64</code> 활성 절점 질량을 복원합니다.</li>
+</ul>
+<hr>
+<h2 id="theory-6-평면-강체벽-rwall-plane">6. 평면 강체벽 (<code>/RWALL/PLANE</code>)</h2>
+<p>참조: OpenCourant <code>rgwall.F</code>, <code>rgwalc.F</code>. 가능 영역 $(\mathbf{x}_{\text{new}} - \mathbf{p}_0)\cdot\mathbf{n} \ge 0$을 자유 자유도 부분공간($\mathbf{n}_{\text{free}}$) 위로 투영하여 고정 BC와 충돌하지 않도록 처리합니다.</p>
+<ul>
+<li>법선 속도 보정량: $\Delta\mathbf{v}_n = \alpha\,\mathbf{n}_{\text{free}}$, $\alpha = \frac{-d}{\Delta t\,\|\mathbf{n}_{\text{free}}\|^2}$</li>
+<li>쿨롱 마찰(stick-slip): $\|\Delta\mathbf{v}_t\| \le \mu\,\alpha$</li>
+<li>일·충격량 분리(<code>float64</code>): 중간 속도 $\mathbf{v}_{\text{mid}} = \frac{1}{2}(\mathbf{v}_{\text{start}} + \mathbf{v}_{\text{new}})$를 이용해 <code>energy_buf[3]</code>(수직 일), <code>energy_buf[4]</code>(마찰 소산) 및 물리 반력 충격량 $\mathbf{J}_n = \sum m\alpha\mathbf{n}$, $\mathbf{J}_t = \sum m\Delta\mathbf{v}_t$를 각각 기록합니다.</li>
+<li><strong>알려진 한계</strong>: 비직교 다중 강체벽이 동일 슬레이브 절점을 공유하면 순차 Gauss-Seidel 투영 순서에 의존하며, <code>Solver.__init__</code>에서 <code>UserWarning</code>을 발생시킵니다.</li>
+</ul>
+<hr>
+<h2 id="theory-7-기준-검증-요약-m0-m3-float64">7. 기준 검증 요약 (M0–M3, <code>float64</code>)</h2>
+<div class="table-wrap"><table><thead><tr>
+<th>검증 케이스</th>
+<th>비교 기준</th>
+<th>결과</th>
+</tr></thead><tbody>
+<tr><td>Taylor bar (1,296 O-grid, <code>.rad</code> 무수정)</td><td>네이티브 OpenCourant <code>Isolid=24</code></td><td><code>dL 0.99%</code>, <code>dR 0.60%</code>, <code>bal_ratio=1.00009</code></td></tr>
+<tr><td><code>LAW36</code> / <code>LAW36_softening</code></td><td>네이티브 OpenCourant</td><td>IE <code>0.010%</code> / <code>0.148%</code>, 응력 <code>0.158%</code> / <code>0.268%</code> (양쪽 삭제 일치)</td></tr>
+<tr><td><code>LAW44</code> / <code>PLAS_ZERIL (C4=0)</code></td><td>네이티브 OpenCourant</td><td>IE <code>0.025%</code> / <code>0.024%</code>, 응력 <code>0.333%</code> / <code>0.271%</code></td></tr>
+<tr><td><code>LAW2 + JOHNSON</code> / <code>LAW2_cap</code></td><td>네이티브 OpenCourant</td><td>IE <code>0.036%</code> / <code>0.010%</code>, 응력 <code>0.097%</code> / <code>0.359%</code> (파손 개시 <code>1.775%</code>)</td></tr>
+<tr><td>상용 단위계 물리 불변성 (5조합)</td><td><code>kg-m-s</code> / <code>Mg-mm-s</code> / <code>g-mm-ms</code> / 교차 환산</td><td>변위·응력·손상·에너지 상대오차 <code>&lt; 1e-11</code></td></tr>
+</tbody></table></div></section>
+  <section id="doc-arch" class="doc"><h1 id="arch-mini-explicit-아키텍처-가이드-architecture-manual"><code>mini-explicit</code> 아키텍처 가이드 (Architecture Manual)</h1>
+<blockquote><p>본 문서는 새로운 구성 방정식·파손 기준·요소 정식화·입력 키워드를 안전하게 확장하려는 개발자 및 LLM 기여자를 위한 설계 지침입니다. 규범적 계약의 원본은 저장소 루트의 <a href="../AGENTS.md">AGENTS.md</a>입니다.</p></blockquote>
+<h2 id="arch-1-단방향-계층-구조와-두-가지-성능-불변식">1. 단방향 계층 구조와 두 가지 성능 불변식</h2>
+<figure class="svg-figure"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 340" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="al-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+  <rect width="820" height="340" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">단방향 계층 아키텍처 및 무분기 Warp 커널 특화 (Phase C 기준)</text>
+
+  <!-- Left stack: One-way layers -->
+  <g transform="translate(36, 52)">
+    <rect x="0" y="0" width="400" height="28" rx="6" fill="#0f172a"/>
+    <text x="200" y="18" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f8fafc">io/ — vtk.py (OutputSink), units.py, rad/ (.rad 리더)</text>
+
+    <line x1="200" y1="42" x2="200" y2="30" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="42" width="400" height="28" rx="6" fill="#1d4ed8"/>
+    <text x="200" y="60" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">solver.py — RESOL 루프 · OutputSink 프로토콜 (io 임포트 0)</text>
+
+    <line x1="200" y1="84" x2="200" y2="72" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="84" width="400" height="28" rx="6" fill="#0284c7"/>
+    <text x="200" y="102" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">resources.py — Warp-free 바이트 추정 + VRAM/RAM 사전 점검</text>
+
+    <line x1="200" y1="126" x2="200" y2="114" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="126" width="400" height="28" rx="6" fill="#0d9488"/>
+    <text x="200" y="144" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">contact/ — rwall.py (+ M9 penalty / self / tied)</text>
+
+    <line x1="200" y1="168" x2="200" y2="156" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="168" width="400" height="28" rx="6" fill="#059669"/>
+    <text x="200" y="186" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">elements/ — ElementHandler, hex8.py (+ M4 tet4, M6 shell4)</text>
+
+    <line x1="200" y1="210" x2="200" y2="198" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="210" width="400" height="28" rx="6" fill="#65a30d"/>
+    <text x="200" y="228" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">materials/ — LAW1/2/36/44/ZERIL, failure.py, return_mapping.py</text>
+
+    <line x1="200" y1="252" x2="200" y2="240" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+    <rect x="0" y="252" width="194" height="28" rx="6" fill="#d97706"/>
+    <text x="97" y="270" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">model/ (순수 IR · No Warp)</text>
+    <rect x="206" y="252" width="194" height="28" rx="6" fill="#7c3aed"/>
+    <text x="303" y="270" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">precision.py (f32 / f64)</text>
+  </g>
+
+  <!-- Right box: Warp Kernel Specialization -->
+  <g transform="translate(472, 60)">
+    <rect x="0" y="0" width="314" height="254" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
+    <text x="157" y="26" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Warp 커널 무분기 특화</text>
+
+    <rect x="18" y="42" width="278" height="44" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="157" y="61" text-anchor="middle" font-size="11" font-weight="700" fill="#1e40af">블록 그룹핑 키 (lru_cache)</text>
+    <text x="157" y="77" text-anchor="middle" font-size="10.5" fill="#334155">(elem_type, law_type, failure_type, prec)</text>
+
+    <line x1="157" y1="86" x2="157" y2="108" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+
+    <rect x="18" y="108" width="278" height="58" rx="6" fill="#ecfdf5" stroke="#6ee7b7"/>
+    <text x="157" y="128" text-anchor="middle" font-size="11" font-weight="700" fill="#065f46">클로저 캡처 @wp.kernel</text>
+    <text x="157" y="144" text-anchor="middle" font-size="10" fill="#334155">mat_update / mat_cs / fail_check 인라인</text>
+    <text x="157" y="158" text-anchor="middle" font-size="10" fill="#065f46">요소 루프 내부 조건 분기 0개</text>
+
+    <line x1="157" y1="166" x2="157" y2="188" stroke="#2563eb" stroke-width="1.8" marker-end="url(#al-arr)"/>
+
+    <rect x="18" y="188" width="278" height="50" rx="6" fill="#fef3c7" stroke="#fcd34d"/>
+    <text x="157" y="208" text-anchor="middle" font-size="11" font-weight="700" fill="#92400e">디바이스 상주 불변식</text>
+    <text x="157" y="226" text-anchor="middle" font-size="10" fill="#78350f">매 스텝 Host 전송: dt(1) + status(4)만</text>
+  </g>
+</svg>
+<figcaption>단방향 계층 아키텍처</figcaption></figure>
+<p><code>miniexp/</code>는 아래 의존 방향을 <strong>AST 테스트(<code>tests/test_phase_c_infra.py</code>)로 강제</strong>합니다.</p>
+<pre><code class="lang-text">precision.py
+  -&gt; model/              (순수 Python + NumPy IR &amp; EnergyHistory; Warp 임포트 금지)
+    -&gt; materials/        (구성 방정식 &amp; 조합 가능 파손 스펙)
+      -&gt; elements/       (요소 정식화 &amp; 무상태 블록 핸들러)
+        -&gt; contact/      (강체벽, 향후 penalty/self/tied 접촉)
+          -&gt; resources.py (Warp-free 바이트 추정 + 실시간 VRAM/RAM 실행 계획)
+            -&gt; solver.py (RESOL 시간적분 &amp; OutputSink 프로토콜; io 임포트 0건)
+              -&gt; io/     (VtkWriter, units.py, Radioss/LS-DYNA 리더)</code></pre>
+<h3 id="arch-반드시-유지해야-하는-성능-불변식">반드시 유지해야 하는 성능 불변식</h3>
+<ol>
+<li><strong>디바이스 상주 핫 루프</strong>: 매 사이클 Host↔Device 전송은 스칼라 <code>dt_min_buf[0]</code> 및 <code>status_buf[4]</code>로 제한합니다.</li>
+<li><strong>요소 커널 내 무분기 실행</strong>: <code>(elem_type, law_type, failure_type, precision)</code> 단위로 <code>ElementBlock</code>을 묶고, Warp 클로저 캡처 + <code>functools.lru_cache</code>로 특화합니다.</li>
+<li><strong>Warp 모듈 제약</strong>: <code>@wp.kernel</code>, <code>@wp.func</code>, <code>@wp.struct</code>가 있는 파일에는 절대 <code>from __future__ import annotations</code>를 쓰지 않습니다.</li>
+</ol>
+<hr>
+<h2 id="arch-2-모듈-맵-및-메모리-설계">2. 모듈 맵 및 메모리 설계</h2>
+<ul>
+<li><strong><code>miniexp/model/</code></strong>: <code>core.py</code>(<code>Model</code>), <code>materials.py</code>(재료·커브·파손 IR), <code>entities.py</code>(<code>Property</code>/<code>SolidProperty</code>, <code>ElementBlock</code>, BC/하중/강체벽), <code>history.py</code>(<code>EnergyRecord</code>/<code>EnergyHistory</code>). Warp 없이 임포트 가능.</li>
+<li><strong><code>miniexp/solver.py</code></strong>: <code>OutputSink</code> 프로토콜(<code>write_frame</code>, <code>finalize</code>)만 알고 있으며, <code>miniexp/__init__.py</code>가 <code>VtkWriter</code> 기본 팩토리를 등록해 <code>solver -&gt; io</code> 역방향 의존을 완전히 제거했습니다.</li>
+<li><strong><code>miniexp/resources.py</code></strong>: 모델 바이트 추정(<code>estimate_model_memory</code>)과 OS 가용 RAM 조회(<code>query_host_memory</code>)는 Warp 없이 동작합니다. <code>Solver.__init__</code>은 <code>model.build_element_blocks()</code>를 먼저 호출한 뒤 <code>plan_execution()</code>을 실행해 GPU 여유 VRAM(기본 버퍼 <code>15%</code>)을 점검합니다.</li>
+<li><strong>정밀도 비타협 원칙</strong>: <code>device="auto"</code>에서 VRAM이 부족하면 <code>float64</code>를 유지한 채 CPU RAM으로 폴백하며(<code>ResourceWarning</code>), 명시적 <code>device="cuda:0"</code> 지정 시에는 즉시 <code>MemoryError</code>를 발생시킵니다.</li>
+<li><strong><code>miniexp/elements/hex8.py</code></strong>: 전역 싱글턴 <code>Hex8Handler</code>는 상태를 보유하지 않습니다(임시 초기화 좌표 <code>x0_f64_dev</code>는 <code>Solver.__init__</code>에서 1회만 생성해 공유하고 <code>assemble_mass</code> 직후 해제).</li>
+<li><strong><code>miniexp/io/units.py</code></strong>: 상용 OpenRadioss/LS-DYNA 단위계 환산표(<code>unit_code.F</code> 접두사 + <code>t</code>/<code>tonne</code>/<code>in</code>/<code>ft</code>). 모호한 토큰(<code>ton</code>, <code>KG</code>)은 <code>ValueError</code>로 명시 거부합니다.</li>
+</ul>
+<hr>
+<h2 id="arch-3-30줄-확장-레시피-extension-recipes">3. 30줄 확장 레시피 (Extension Recipes)</h2>
+<h3 id="arch-3-1-새-구성-방정식-추가">3.1 새 구성 방정식 추가</h3>
+<ol>
+<li><code>miniexp/model/materials.py</code>에 <code>@dataclass class MyMaterial(Material)</code> 추가 (<code>law_type = "lawXX_name"</code>), <code>LAW_PLASTIC_STATE_COLS</code>에 <code>n_state</code> 등록.</li>
+<li><code>miniexp/materials/lawXX_name.py</code>에 <code>make_lawXX_spec(prec: Precision) -&gt; MaterialLawSpec</code> 구현 (<code>@functools.lru_cache(maxsize=4)</code>). J2 탄소성이라면 <code>make_j2_update(prec, Params, eval_yield)</code>를 재사용합니다.</li>
+<li><code>miniexp/materials/__init__.py</code>의 레지스트리에 등록하면 모든 기존 요소 핸들러·파손 기준과 자동 조합됩니다.</li>
+</ol>
+<h3 id="arch-3-2-새-파손-기준-추가">3.2 새 파손 기준 추가</h3>
+<ol>
+<li><code>miniexp/model/materials.py</code>에 <code>FailureModel</code> 하위 데이터클래스 추가, <code>_validate_failure_state_cols</code>에 필요 상태 열 수 등록.</li>
+<li><code>miniexp/materials/failure.py</code>에 <code>FailureLawSpec</code> 팩토리 작성 후 <code>FAILURE_FACTORIES</code>에 등록.</li>
+</ol>
+<h3 id="arch-3-3-새-요소-패밀리-추가-예-m4-tet4-m6-shell4">3.3 새 요소 패밀리 추가 (예: M4 <code>tet4</code>, M6 <code>shell4</code>)</h3>
+<ol>
+<li><code>miniexp/elements/&lt;elem&gt;.py</code>에 <code>ElementHandler</code> 프로토콜 구현:</li>
+</ol>
+<ul>
+<li>클래스 속성: <code>elem_type</code>, <code>nodes_per_elem</code>, <code>has_rotational_dofs</code></li>
+<li>메서드: <code>estimate_block_bytes</code>, <code>init_block</code>(무상태 유지!), <code>assemble_mass</code>, <code>reassemble_active_mass</code>, <code>launch_internal_forces</code>, <code>extract_cell_fields</code></li>
+</ul>
+<ol>
+<li><code>miniexp/elements/__init__.py</code>의 <code>_load_default_handlers()</code>에 등록.</li>
+<li><code>miniexp/io/vtk.py</code>의 <code>VTK_CELL_TYPES</code>에 VTK 셀 타입 코드 확인(이미 <code>tet4: 10</code>, <code>shell4: 9</code>, <code>hex8: 12</code> 준비됨).</li>
+</ol>
+<h3 id="arch-3-4-새-radioss-rad-키워드-추가">3.4 새 Radioss <code>.rad</code> 키워드 추가</h3>
+<ol>
+<li>모든 행 파싱은 반드시 <code>miniexp/io/rad/cards.py</code>의 <code>_parse_row_floats</code>, <code>_parse_row_ints</code>, <code>_parse_mixed_row</code>만 사용합니다.</li>
+<li>미지원 옵션·플래그는 침묵 무시하지 말고 즉시 <code>ValueError</code>로 거부합니다.</li>
+<li>단위 환산이 필요한 물성/하중은 <code>miniexp/io/rad/starter.py</code>의 <code>_apply_unit_scale()</code>에 추가합니다.</li>
+</ol>
+<hr>
+<h2 id="arch-4-품질-검증-및-멀티에이전트-워크플로">4. 품질 검증 및 멀티에이전트 워크플로</h2>
+<ul>
+<li>전체 테스트: <code>.venv\Scripts\python.exe -m pytest -v -s tests/</code></li>
+<li>스케일링 벤치마크: <code>.venv\Scripts\python.exe examples\bench_scaling.py --sizes 200,1000 --cycles 40</code></li>
+<li>매뉴얼 빌드: <code>.venv\Scripts\python.exe docs\build_manual.py</code></li>
+<li>이식형 아키텍처 자문관: <code>.agents/agents/fem-architecture-advisor/</code> (Antigravity <code>Gemini Carbon High</code>) 및 <code>.codex/agents/fem_architecture_advisor.toml</code> (Codex <code>gpt-6.3-astra xhigh</code>).</li>
+</ul></section>
+</main>
+<script>
+  function showDoc(id) {
+    document.querySelectorAll('section.doc').forEach(s => s.classList.remove('active'));
+    document.querySelectorAll('.nav-tabs button').forEach(b => b.classList.remove('active'));
+    document.getElementById('doc-' + id).classList.add('active');
+    document.getElementById('btn-' + id).classList.add('active');
+    window.scrollTo(0, 0);
+  }
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme');
+    document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+  }
+</script>
+</body>
+</html>

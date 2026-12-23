@@ -16,6 +16,10 @@ class ElementHandler(Protocol):
     """Unified interface required for every element family (hex8, tet4, shell4, bar1d)."""
 
     elem_type: str
+    nodes_per_elem: int
+    has_rotational_dofs: bool
+
+    def estimate_block_bytes(self, block: Any, prec: Any) -> int: ...
 
     def init_block(self, block: Any, nodes: Any, device: str, prec: Any) -> Any: ...
 

@@ -5,396 +5,45 @@
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
-"""General-purpose explicit FEM model intermediate representation (IR)."""
+"""Model container holding nodes, materials, properties, BCs, and validation."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Keep the IR independent of Warp. Element handlers recheck the actual law spec.
-LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
-    "law01_elastic": 0,
-    "law02_johnson_cook": 3,
-    "law02_zerilli_armstrong": 3,
-    "law36_plas_tab": 3,
-    "law44_cowper_symonds": 3,
-}
-
-
-def _check_int32_id(val: int, label: str, ctx: str = "") -> int:
-    if not -2147483648 <= val <= 2147483647:
-        raise ValueError(f"{label}={val} outside signed int32 range{f' in {ctx}' if ctx else ''}")
-    return val
-
-
-def _rate_mode_code(mode: str) -> int:
-    """Internal rate selectors. Native VP flags are translated by the reader."""
-    modes = ("total", "plastic", "deviatoric")
-    if mode not in modes:
-        raise ValueError(f"Unsupported rate_mode={mode!r}, expected one of {modes}")
-    return modes.index(mode)
-
-
-def _validate_failure_state_cols(law_type: str, n_state: int, fail_type: str) -> None:
-    # State columns store plastic strain, plastic rate and material rate.
-    required = {"fail_plastic_strain": 1, "fail_johnson_cook": 3}.get(fail_type, 0)
-    if n_state < required:
-        raise ValueError(
-            f"{fail_type} requires {required} plastic state column(s), "
-            f"but {law_type} provides {n_state}"
-        )
-
-
-# Topology-specific required node count per element
-ELEM_NODE_COUNTS: Dict[str, int] = {
-    "hex8": 8,
-    "tet4": 4,
-    "shell4": 4,
-    "quad4": 4,
-    "tri3": 3,
-    "line2": 2,
-    "truss": 2,
-    "beam": 2,
-    "spring": 2,
-}
-
-
-def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
-    if arr.ndim != 1:
-        raise ValueError(f"{label} node_indices must be 1D, got shape {arr.shape}")
-    if not np.issubdtype(arr.dtype, np.integer):
-        raise ValueError(f"{label} node_indices must have integer dtype, got {arr.dtype}")
-    if arr.size > 0:
-        mn = int(arr.min())
-        mx = int(arr.max())
-        if mn < 0 or mx >= n_nodes:
-            raise ValueError(
-                f"{label} node index out of bounds [0, {n_nodes - 1}] (min={mn}, max={mx})"
-            )
-
-
-# ---------------------------------------------------------------------------
-# Materials
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class Curve:
-    """Tabulated (x, y) material curve (OpenCourant /FUNCT)."""
-
-    curve_id: int
-    name: str
-    x: np.ndarray  # 1D float64
-    y: np.ndarray  # 1D float64
-
-
-@dataclass
-class Material:
-    """Base material definition."""
-
-    mat_id: int
-    name: str
-    rho: float
-    law_type: str = field(init=False)
-
-
-@dataclass
-class ElasticMaterial(Material):
-    """Isotropic linear elastic material (OpenCourant LAW1)."""
-
-    E: float = 0.0
-    nu: float = 0.3
-
-    def __post_init__(self) -> None:
-        self.law_type = "law01_elastic"
-
-
-@dataclass
-class JohnsonCookMaterial(Material):
-    """Elasto-plastic Johnson-Cook material (OpenCourant LAW2)."""
-
-    E: float = 0.0
-    nu: float = 0.3
-    A: float = 0.0
-    B: float = 0.0
-    n: float = 1.0
-    C: float = 0.0
-    eps0_dot: float = 1.0
-    eps_max: float = 0.0
-    sigma_max: float = 0.0
-    rate_mode: str = "plastic"
-    icc: int = 1
-
-    def __post_init__(self) -> None:
-        self.law_type = "law02_johnson_cook"
-
-
-@dataclass
-class TabulatedPlasticMaterial(Material):
-    """Tabulated piecewise-linear elasto-plastic material (OpenCourant LAW36).
-
-    `curves` holds `(strain_rate, eps_p_array, sigma_array)` entries sorted by
-    strictly increasing strain rate when multiple rate curves are provided.
-    """
-
-    E: float = 0.0
-    nu: float = 0.3
-    curves: List[Tuple[float, np.ndarray, np.ndarray]] = field(default_factory=list)
-    log_rate_interp: bool = False
-    eps_max: float = 0.0
-    rate_mode: str = "plastic"
-
-    def __post_init__(self) -> None:
-        self.law_type = "law36_plas_tab"
-
-
-def _law36_zero_crossing(mat: TabulatedPlasticMaterial) -> Optional[float]:
-    """Static-curve failure per starter/source/materials/mat/mat036/law36_upd.F:99-114."""
-    if not mat.curves:
-        return None
-    _, strains, strengths = mat.curves[0]
-    x = np.asarray(strains, dtype=np.float64)
-    y = np.asarray(strengths, dtype=np.float64)
-    if x.ndim != 1 or x.shape != y.shape or x.size < 2:
-        return None  # Full curve validation runs at block packing.
-    if x[-1] > 0.0 and y[-1] == 0.0:
-        return float(x[-1])
-    if y[-2] > y[-1]:
-        return float((x[-1] * y[-2] - x[-2] * y[-1]) / (y[-2] - y[-1]))
-    return None
-
-
-@dataclass
-class CowperSymondsMaterial(Material):
-    """Rate-dependent Cowper-Symonds elasto-plastic material (OpenCourant LAW44)."""
-
-    E: float = 0.0
-    nu: float = 0.3
-    A: float = 0.0
-    B: float = 0.0
-    n: float = 1.0
-    C: float = 0.0
-    P: float = 1.0
-    sigma_max: float = 0.0
-    icc: int = 1
-    eps_max: float = 0.0
-    rate_mode: str = "plastic"
-
-    def __post_init__(self) -> None:
-        self.law_type = "law44_cowper_symonds"
-
-    def check_virgin_yield(self, ctx: str = "") -> None:
-        # sigeps44.F:266-287 jumps from A to A+B immediately after yield.
-        if self.n == 0 and self.B > 0:
-            raise ValueError(f"LAW44 n=0 with B>0 has unsupported discontinuous yield {ctx}".rstrip())
-
-
-@dataclass
-class ZerilliArmstrongMaterial(Material):
-    """Isothermal BCC Zerilli-Armstrong elasto-plastic material (OpenCourant LAW2 option)."""
-
-    E: float = 0.0
-    nu: float = 0.3
-    C0: float = 0.0
-    C1: float = 0.0
-    C3: float = 0.0
-    C4: float = 0.0
-    C5: float = 0.0
-    n: float = 1.0
-    eps0_dot: float = 1.0
-    temp_ref: float = 300.0
-    sigma_max: float = 0.0
-    icc: int = 1
-    eps_max: float = 0.0
-    rate_mode: str = "plastic"
-
-    def __post_init__(self) -> None:
-        self.law_type = "law02_zerilli_armstrong"
-
-
-@dataclass
-class FailureModel:
-    """Base failure model attached to a material ID."""
-
-    fail_id: int
-    mat_id: int
-    fail_type: str = field(init=False)
-
-
-@dataclass
-class PlasticStrainFailure(FailureModel):
-    """Equivalent plastic strain deletion criterion (`eps_p >= eps_p_max`)."""
-
-    eps_p_max: float = 0.0
-
-    def __post_init__(self) -> None:
-        self.fail_type = "fail_plastic_strain"
-
-
-@dataclass
-class JohnsonCookFailure(FailureModel):
-    """Johnson-Cook cumulative damage failure (OpenCourant /FAIL/JOHNSON).
-
-    OpenCourant uses p_mean = +tr(sigma)/3, positive in tension, so standard
-    ductile metals use D3 <= 0 for decreasing fracture strain with triaxiality.
-    """
-
-    D1: float = 0.0
-    D2: float = 0.0
-    D3: float = 0.0
-    D4: float = 0.0
-    D5: float = 0.0
-    eps0_dot: float = 1.0
-    eps_f_min: float = 0.0
-
-    def __post_init__(self) -> None:
-        self.fail_type = "fail_johnson_cook"
-
-
-# ---------------------------------------------------------------------------
-# Properties & Parts
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class SolidProperty:
-    """Solid element property card (OpenCourant /PROP/SOLID).
-
-    Implemented solid formulation is 1-point reduced integration hex8 with
-    combined Flanagan-Belytschko viscous + stiffness hourglass control
-    (matching Radioss Isolid=1 / Isolid=24 family; NOT full-integration Isolid=14).
-    """
-
-    prop_id: int
-    name: str = ""
-    hg_visc: float = 0.05
-    hg_stiff: float = 0.15
-    q1_quad: float = 1.5
-    q2_lin: float = 0.06
-    vol_min_ratio: float = 0.05
-    isolid: int = 24
-
-
-@dataclass
-class Part:
-    """Links a group of elements to a property and material."""
-
-    part_id: int
-    name: str
-    material_id: int
-    property_id: int
-
-
-@dataclass
-class ElementMesh:
-    """Elements of one topological type belonging to one part."""
-
-    elem_type: str
-    part_id: int
-    conn: np.ndarray  # shape (n_elem, nodes_per_elem), int32, 0-based node indices
-    elem_ids: Optional[np.ndarray] = None  # optional 1-based original deck IDs
-
-
-@dataclass
-class ElementBlock:
-    """Elements grouped by (elem_type, material_law_type, failure_type) for zero-branch kernels."""
-
-    elem_type: str
-    law_type: str
-    failure_type: Optional[str]
-    conn: np.ndarray  # (N_block, npe), int32
-    part_ids: np.ndarray  # (N_block,), int32
-    mat_ids: np.ndarray  # (N_block,), int32
-    prop_ids: np.ndarray  # (N_block,), int32
-    materials: Dict[int, Material]
-    properties: Dict[int, SolidProperty]
-    elem_ids: np.ndarray  # (N_block,), int64
-    failures: Dict[int, FailureModel] = field(default_factory=dict)
-
-
-# ---------------------------------------------------------------------------
-# Conditions & Output
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class PointMass:
-    """Concentrated nodal translational masses."""
-
-    node_indices: np.ndarray  # int32
-    masses: np.ndarray  # float64
-
-
-@dataclass
-class BoundaryCondition:
-    """Translational/rotational SPC constraints on a node set."""
-
-    node_indices: np.ndarray  # int32
-    fix_x: bool = False
-    fix_y: bool = False
-    fix_z: bool = False
-    fix_rx: bool = False
-    fix_ry: bool = False
-    fix_rz: bool = False
-
-
-@dataclass
-class InitialVelocity:
-    """Initial translational velocity on a node set."""
-
-    node_indices: np.ndarray  # int32
-    vx: float = 0.0
-    vy: float = 0.0
-    vz: float = 0.0
-
-
-@dataclass
-class ConcentratedLoad:
-    """Constant external nodal force on a node set."""
-
-    node_indices: np.ndarray  # int32
-    fx: float = 0.0
-    fy: float = 0.0
-    fz: float = 0.0
-
-
-@dataclass
-class RigidWall:
-    """Infinite or circular planar rigid wall (OpenCourant /RWALL/PLANE).
-
-    Feasible region is `(x - origin) . normal >= 0`, with unit `normal`.
-    """
-
-    origin: Tuple[float, float, float]
-    normal: Tuple[float, float, float]
-    friction: float = 0.0
-    node_indices: Optional[np.ndarray] = None  # None -> applies to all nodes
-    radius: Optional[float] = None
-    wall_id: int = 1
-
-
-@dataclass
-class OutputRequest:
-    """Simulation runtime control and output trigger settings."""
-
-    t_end: float
-    cfl: float = 0.9
-    dt_init: Optional[float] = None
-    dt_max: Optional[float] = None
-    dt_min_abort: float = 1e-18
-    dt_vtk: Optional[float] = None
-    dt_history: Optional[float] = None
-    output_dir: Optional[str] = None
-    max_cycles: Optional[int] = None
-
-
-# ---------------------------------------------------------------------------
-# Model Container
-# ---------------------------------------------------------------------------
+from miniexp.model.entities import (
+    BoundaryCondition,
+    ConcentratedLoad,
+    ELEM_NODE_COUNTS,
+    ElementBlock,
+    ElementMesh,
+    InitialVelocity,
+    OutputRequest,
+    Part,
+    PointMass,
+    Property,
+    RigidWall,
+    _check_int32_id,
+    _validate_node_indices,
+)
+from miniexp.model.materials import (
+    CowperSymondsMaterial,
+    Curve,
+    FailureModel,
+    JohnsonCookFailure,
+    JohnsonCookMaterial,
+    LAW_PLASTIC_STATE_COLS,
+    Material,
+    PlasticStrainFailure,
+    TabulatedPlasticMaterial,
+    ZerilliArmstrongMaterial,
+    _law36_zero_crossing,
+    _rate_mode_code,
+    _validate_failure_state_cols,
+)
 
 
 class Model:
@@ -403,10 +52,11 @@ class Model:
     def __init__(self, title: str = "miniexp_model") -> None:
         self.title = title
         self.units: Tuple[str, str, str] = ("kg", "m", "s")
+        self.source_units: Optional[Tuple[str, str, str]] = None
         self._nodes: List[np.ndarray] = []
         self._node_ids: Optional[np.ndarray] = None
         self.materials: Dict[int, Material] = {}
-        self.properties: Dict[int, SolidProperty] = {}
+        self.properties: Dict[int, Property] = {}
         self.parts: Dict[int, Part] = {}
         self.curves: Dict[int, Curve] = {}
         self.failures: Dict[int, FailureModel] = {}
@@ -503,7 +153,7 @@ class Model:
         self.failures[fail.mat_id] = fail
         return fail.fail_id
 
-    def add_property(self, prop: SolidProperty) -> int:
+    def add_property(self, prop: Property) -> int:
         if prop.prop_id in self.properties:
             raise ValueError(f"Duplicate property_id={prop.prop_id}")
         self.properties[prop.prop_id] = prop
@@ -682,7 +332,7 @@ class Model:
             prids = []
             eids = []
             block_mats: Dict[int, Material] = {}
-            block_props: Dict[int, SolidProperty] = {}
+            block_props: Dict[int, Property] = {}
             block_fails: Dict[int, FailureModel] = {}
             for mesh in meshes:
                 n = mesh.conn.shape[0]
@@ -734,6 +384,8 @@ class Model:
         return None
 
     def validate(self) -> None:
+        if len(self.units) != 3 or not all(isinstance(u, str) and u.strip() for u in self.units):
+            raise ValueError(f"Model.units must be a 3-tuple of non-empty strings, got {self.units!r}")
         n_nodes = self.num_nodes
         if n_nodes <= 0:
             raise ValueError("Model has no nodes")

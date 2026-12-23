@@ -17,8 +17,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import (
-    JohnsonCookFailure, Model, Part, SolidProperty, ZerilliArmstrongMaterial, _check_int32_id,
+    CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial, Model, Part,
+    SolidProperty, TabulatedPlasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import (
     _parse_id, _parse_id_list_lines, _parse_int, _parse_mixed_row, _parse_node_line,
@@ -36,6 +38,7 @@ class _RadState:
     has_begin: bool = False
     has_title: bool = False
     begin_runname: str = ""
+    unit_scale: UnitScale = field(default_factory=lambda: UnitScale(("kg", "m", "s"), ("kg", "m", "s")))
     model: Model = field(default_factory=Model)
     nodes: List[Tuple[int, float, float, float]] = field(default_factory=list)
     bricks: List[Tuple[int, int, List[int]]] = field(default_factory=list)
@@ -69,11 +72,10 @@ def _parse_begin(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -
     _parse_row_ints(lines[1], count=2, width=10, ctx=ctx)
     in_units = _parse_unit_triple(lines[2], ctx=f"{ctx} (input units)")
     work_units = _parse_unit_triple(lines[3], ctx=f"{ctx} (work units)")
-    si = ("kg", "m", "s")
-    if in_units != si or work_units != si:
-        raise ValueError(f"Expected SI units {si} in {ctx}, got {in_units} and {work_units}")
+    st.unit_scale = resolve_unit_scale(in_units, work_units, ctx=ctx)
     st.has_begin = True
     st.begin_runname = runname
+    st.model.source_units = in_units
     st.model.units = work_units
 
 
@@ -276,10 +278,53 @@ def _match_starter_parser(parts: List[str]) -> Optional[StarterParser]:
     return STARTER_PARSERS.get(key) or STARTER_PARSERS.get("/".join(parts[:2]).upper())
 
 
+def _apply_unit_scale(st: _RadState) -> None:
+    """Convert Starter quantities from `in_units` to `work_units` once `/BEGIN` is confirmed."""
+    u = st.unit_scale
+    if u.is_identity:
+        return
+    f_l, f_v, f_rho, f_sig, f_rate = u.length, u.velocity, u.density, u.stress, u.strain_rate
+    st.nodes = [(nid, x * f_l, y * f_l, z * f_l) for nid, x, y, z in st.nodes]
+    st.inivel_raw = [(vx * f_v, vy * f_v, vz * f_v, gid) for vx, vy, vz, gid in st.inivel_raw]
+    st.rwall_raw = [
+        (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid)
+        for wid, (ox, oy, oz), normal, fric, gid in st.rwall_raw
+    ]
+    for mat in st.model.materials.values():
+        mat.rho *= f_rho
+        if isinstance(mat, ElasticMaterial):
+            mat.E *= f_sig
+        elif isinstance(mat, JohnsonCookMaterial):
+            mat.E *= f_sig
+            mat.A *= f_sig
+            mat.B *= f_sig
+            mat.sigma_max *= f_sig
+            mat.eps0_dot *= f_rate
+        elif isinstance(mat, CowperSymondsMaterial):
+            mat.E *= f_sig
+            mat.A *= f_sig
+            mat.B *= f_sig
+            mat.sigma_max *= f_sig
+            mat.C *= f_rate
+        elif isinstance(mat, ZerilliArmstrongMaterial):
+            mat.E *= f_sig
+            mat.C0 *= f_sig
+            mat.C1 *= f_sig
+            mat.C5 *= f_sig
+            mat.sigma_max *= f_sig
+            mat.eps0_dot *= f_rate
+        elif isinstance(mat, TabulatedPlasticMaterial):
+            mat.E *= f_sig
+            mat.curves = [(r * f_rate, x, y * f_sig) for r, x, y in mat.curves]
+    for fm in st.model.failures.values():
+        if isinstance(fm, JohnsonCookFailure):
+            fm.eps0_dot *= f_rate
+
+
 def _resolve_starter(st: _RadState) -> Model:
     model = st.model
     if not st.has_begin:
-        raise ValueError(f"{st.source_name}: Missing required /BEGIN card for SI units")
+        raise ValueError(f"{st.source_name}: Missing required /BEGIN card for unit definition")
     if not st.has_title and st.begin_runname:
         model.title = st.begin_runname
     if not st.nodes:
@@ -287,6 +332,7 @@ def _resolve_starter(st: _RadState) -> Model:
 
     for pending in st.law36_raw:
         pending.resolve(model)
+    _apply_unit_scale(st)
 
     # mmain.F90:2199-2203 supplies the filtered material rate to
     # fail_johnson.F:119. Failure and material cards may appear in either order.

@@ -35,6 +35,7 @@ and impulse depend on wall ordering. Simultaneous multi-wall LCP projection is
 outside the current M1 scope.
 """
 
+from itertools import combinations
 import functools
 from typing import Any, Optional
 
@@ -43,6 +44,27 @@ import warp as wp
 
 from miniexp.model import RigidWall
 from miniexp.precision import Precision
+
+
+def _walls_coupled(a: RigidWall, b: RigidWall, bc_mask: np.ndarray) -> bool:
+    """Check global and free-DOF normals only on shared slave nodes."""
+    i, j = a.node_indices, b.node_indices
+    shared = j if i is None else i if j is None else np.intersect1d(i, j)
+    masks = bc_mask if shared is None else bc_mask[shared]
+    if not masks.size:
+        return False
+    normals = np.array([a.normal, b.normal], dtype=np.float64)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    if abs(np.dot(*normals)) > 1e-6:
+        return True
+    # Removing a constrained component can destroy global orthogonality.
+    for mask in np.unique(masks):
+        if mask:
+            u, v = normals[:, (mask & np.array([1, 2, 4])) == 0]
+            nu, nv = np.linalg.norm(u), np.linalg.norm(v)
+            if nu > 1e-12 and nv > 1e-12 and abs(u @ v) / (nu * nv) > 1e-6:
+                return True
+    return False
 
 
 @functools.lru_cache(maxsize=4)

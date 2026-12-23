@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="rm-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#dc2626"/>
+    </marker>
+    <marker id="rm-ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect width="800" height="300" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="400" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">J2 반경 복귀 사상 (Radial Return) 및 무조건 유계 브래킷 [0, σ_eq/(3G)]</text>
+
+  <!-- Left panel: Deviatoric π-plane -->
+  <g transform="translate(200, 168)">
+    <text x="0" y="-112" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b">편차응력 평면 (π-plane)</text>
+    <!-- Yield surface n+1 -->
+    <circle cx="0" cy="0" r="68" fill="#dbeafe" fill-opacity="0.4" stroke="#2563eb" stroke-width="2.2"/>
+    <!-- Yield surface n (inner dashed) -->
+    <circle cx="0" cy="0" r="46" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4,3"/>
+    <!-- Origin -->
+    <circle cx="0" cy="0" r="3" fill="#0f172a"/>
+    <text x="-12" y="14" font-size="10.5" fill="#475569">0</text>
+    <!-- Trial stress -->
+    <line x1="0" y1="0" x2="105" y2="-56" stroke="#64748b" stroke-width="1.4" stroke-dasharray="3,3"/>
+    <circle cx="105" cy="-56" r="5" fill="#dc2626"/>
+    <text x="114" y="-58" font-size="11" font-weight="700" fill="#b91c1c">s_trial</text>
+    <!-- Radial return arrow -->
+    <line x1="100" y1="-53" x2="64" y2="-34" stroke="#dc2626" stroke-width="2.3" marker-end="url(#rm-arr)"/>
+    <circle cx="60" cy="-32" r="5" fill="#1d4ed8"/>
+    <text x="72" y="-16" font-size="11" font-weight="700" fill="#1d4ed8">sⁿ⁺¹</text>
+    <text x="0" y="92" text-anchor="middle" font-size="10.5" fill="#334155">반경 감소: 3G·Δε_p = σ_eq − σ_y(ε_p+Δε_p, ε̇)</text>
+  </g>
+
+  <!-- Right panel: Safeguarded Newton-Raphson residual -->
+  <g transform="translate(450, 225)">
+    <text x="155" y="-169" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b">잔차 함수 f(Δε_p) 와 안전 브래킷</text>
+    <!-- Axes -->
+    <line x1="0" y1="-60" x2="310" y2="-60" stroke="#475569" stroke-width="1.5" marker-end="url(#rm-ax)"/>
+    <line x1="20" y1="15" x2="20" y2="-150" stroke="#475569" stroke-width="1.5" marker-end="url(#rm-ax)"/>
+    <text x="315" y="-56" font-size="11" fill="#334155">Δε_p</text>
+    <text x="8" y="-150" font-size="11" fill="#334155">f</text>
+
+    <!-- Curve f(d_ep) -->
+    <path d="M 20 -132 Q 115 -112 162 -60 Q 210 -12 270 10" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+    <!-- Left bracket -->
+    <circle cx="20" cy="-132" r="5" fill="#059669"/>
+    <text x="28" y="-134" font-size="10.5" font-weight="600" fill="#065f46">f(0) &gt; 0</text>
+    <!-- Right bracket -->
+    <circle cx="270" cy="10" r="5" fill="#dc2626"/>
+    <text x="218" y="28" font-size="10.5" font-weight="600" fill="#991b1b">f(d_hi) ≤ 0 (d_hi = σ_eq/3G)</text>
+    <!-- Root -->
+    <circle cx="162" cy="-60" r="6" fill="#d97706" stroke="#ffffff" stroke-width="1.5"/>
+    <text x="162" y="-76" text-anchor="middle" font-size="11" font-weight="700" fill="#92400e">Δε_p* (첫 근)</text>
+    <!-- Bracket span -->
+    <line x1="20" y1="36" x2="270" y2="36" stroke="#059669" stroke-width="1.6"/>
+    <line x1="20" y1="31" x2="20" y2="41" stroke="#059669" stroke-width="1.6"/>
+    <line x1="270" y1="31" x2="270" y2="41" stroke="#059669" stroke-width="1.6"/>
+    <text x="145" y="51" text-anchor="middle" font-size="10" fill="#065f46">연화·포화·비단조 테이블에서도 항상 근 포함 보장</text>
+  </g>
+</svg>

@@ -594,15 +594,50 @@ class Hex8BlockState:
     hg_state: Any
     n_state: int
     n_fail_state: int
+    _x0_init: Any = None
 
 
 class Hex8Handler:
     """ElementHandler implementation for 8-node uniform-strain hexahedra."""
 
     elem_type = "hex8"
+    nodes_per_elem = 8
+    has_rotational_dofs = False
+
+    def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
+        """Estimate device buffer bytes for a Hex8 element block before allocation."""
+        n_elem = int(block.conn.shape[0])
+        fsize = 8 if prec.name == "float64" else 4
+        from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
+
+        n_state = LAW_PLASTIC_STATE_COLS.get(block.law_type, 0)
+        n_fail = {"fail_plastic_strain": 1, "fail_johnson_cook": 1}.get(block.failure_type or "", 0)
+        per_elem = (
+            8 * 4  # conn (int32)
+            + 4  # elem_ids (int32)
+            + 4  # elem_mat_idx (int32)
+            + 4  # elem_prop_idx (int32)
+            + 8  # vol0 (float64)
+            + 4  # active (int32)
+            + 9 * fsize  # stress (mat33)
+            + max(1, n_state) * fsize  # state
+            + max(1, n_fail) * fsize  # fail_state
+            + 12 * fsize  # hg_state
+        )
+        total = n_elem * per_elem
+        total += len(block.materials) * (24 * fsize + 8)
+        total += len(block.properties) * (5 * fsize)
+        total += len(block.materials) * (8 * fsize)
+        # Tabulated LAW36 curves / CSR metadata overhead
+        for mat in block.materials.values():
+            curves = getattr(mat, "curves", None)
+            if curves:
+                n_pts = sum(len(c[1]) for c in curves)
+                total += (2 * n_pts + len(curves) * 4) * fsize + len(curves) * 16
+        return int(total)
 
     def init_block(
-        self, block: ElementBlock, nodes: np.ndarray, device: str, prec: Precision
+        self, block: ElementBlock, nodes: Any, device: str, prec: Precision
     ) -> Hex8BlockState:
         kernels = _build_hex8_kernels(block.law_type, block.failure_type, prec)
         mat_spec = kernels["mat_spec"]
@@ -698,22 +733,29 @@ class Hex8Handler:
             hg_state=wp.zeros((n_elem, 12), dtype=f_t, device=device),
             n_state=n_state,
             n_fail_state=n_fail_state,
+            _x0_init=(
+                nodes
+                if isinstance(nodes, wp.array)
+                else wp.array(nodes, dtype=wp.vec3d, device=device)
+            ),
         )
-        self._nodes_cache = wp.array(nodes, dtype=wp.vec3d, device=device)
         return bstate
 
     def assemble_mass(
         self, block_state: Hex8BlockState, mass_dev: Any, node_elem_count_dev: Any
     ) -> None:
+        if block_state._x0_init is None:
+            raise RuntimeError("Hex8BlockState._x0_init already released before assemble_mass")
         status_tmp = wp.array(
             np.array([0, 2147483647, 0, 2147483647], dtype=np.int32), dtype=wp.int32, device=block_state.device
         )
         wp.launch(
             block_state.kernels["init_geom"], dim=block_state.n_elem,
-            inputs=[block_state.conn, block_state.elem_ids, self._nodes_cache,
+            inputs=[block_state.conn, block_state.elem_ids, block_state._x0_init,
                     block_state.vol0, block_state.active, status_tmp],
             device=block_state.device,
         )
+        block_state._x0_init = None
         st = status_tmp.numpy()
         if int(st[0]) != 0:
             raise ValueError(

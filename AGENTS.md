@@ -9,7 +9,7 @@
   1. **Device-resident hot loop**: Keep nodal/element arrays on the active device; per-cycle host readback is restricted to scalar `dt` and `status` flags.
   2. **Zero runtime branching inside element kernels**: Specialize kernels on `(elem_type, law_type, failure_type, precision)` via Warp closure capture and `functools.lru_cache`.
 - **General-purpose core**: `miniexp/` must NEVER contain benchmark-specific logic, magic tolerances, or example mesh builders. Benchmark geometry/drivers live in `examples/`; verification lives in `tests/`.
-- **Fail-fast honesty**: Reject unsupported Radioss keywords, options, flags, non-SI units, or incompatible material/failure combinations explicitly with `ValueError` (or `KeyError` for unknown registry IDs). Never silently ignore unsupported fields or tune physics/hourglass parameters to pass benchmarks.
+- **Fail-fast honesty**: Reject unsupported Radioss keywords, options, flags, ambiguous/unknown unit tokens, or incompatible material/failure combinations explicitly with `ValueError` (or `KeyError` for unknown registry IDs). Never silently ignore unsupported fields or tune physics/hourglass parameters to pass benchmarks.
 - **Zero-waiver correctness policy**: Never dismiss reproducible CPU/CUDA divergence, silent input corruption, or silent wrong-answer bugs as "unlikely in practice". Either fix them cleanly or record them explicitly in `docs/known_issues.md` with exact reproduction steps and user sign-off.
 
 ## 2. Architecture, Layering & Anti-Bloat Rules
@@ -17,12 +17,13 @@
 ### One-way dependency direction
 ```text
 precision.py
-  -> model.py            (pure Python + NumPy IR; NEVER import warp)
+  -> model/              (pure Python + NumPy IR & EnergyHistory; NEVER import warp)
     -> materials/        (constitutive laws & composable failure specs)
-      -> elements/       (element formulations & block handlers)
+      -> elements/       (element formulations & stateless block handlers)
         -> contact/      (rigid walls, penalty/self/tied contact)
-          -> solver.py   (time-integration RESOL loop)
-            -> io/       (VTK/CSV writers & Radioss/LS-DYNA readers)
+          -> resources.py (Warp-free estimator + live VRAM/RAM planner)
+            -> solver.py (time-integration RESOL loop & OutputSink protocol; ZERO io/ imports)
+              -> io/     (VTK/CSV writers, units.py & Radioss/LS-DYNA readers)
 ```
 Lower layers must never import higher layers.
 
@@ -42,7 +43,7 @@ Lower layers must never import higher layers.
 - **NEVER use `from __future__ import annotations`** in any module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` (breaks Warp closure resolution).
 - **Dual precision (`float32` / `float64`)**: Build kernels via `Precision` factory types (`prec.wp_float`, `prec.wp_vec3`, `prec.wp_mat33`). Promote operands to `wp.float64` **before** dot products and atomic adds for all global accumulators (`energy_buf`, `ke_buf`, `mom_buf`, wall reaction impulses).
 - **Units & sign conventions**:
-  - Internal units are strictly SI `(kg, m, s)`. Reject non-SI or mismatched `/BEGIN` units.
+  - Follows commercial OpenRadioss/LS-DYNA unit policy: any consistent `(mass, length, time)` system (`in_units == work_units`, e.g., `kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms`) runs with identity scaling. When `in_units != work_units`, `miniexp/io/units.py` converts Starter cards from `in_units` to `work_units` at parse time while Engine cards stay in `work_units`. Ambiguous (`ton`), wrong-case (`KG`), or unknown tokens raise `ValueError`.
   - Cauchy stress is positive in tension; pressure `p = -tr(sigma)/3` is positive in compression.
   - Any OpenCourant convention difference must be documented explicitly at the call site (e.g., `/FAIL/JOHNSON` uses `p_mean = +tr(sigma)/3` positive in tension and `D3 <= 0`).
 - **Safeguarded Newton-Raphson return mapping**: Always use an unconditional upper bracket `d_ep_hi = s_eq / (3G)` so softening, saturation, or non-monotonic tables can never leave the root unbracketed.

@@ -46,16 +46,18 @@ import functools
 from itertools import combinations
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 import warnings
 
 import numpy as np
 import warp as wp
 
+from miniexp.contact.rwall import _walls_coupled
 from miniexp.elements import get_element_handler
-from miniexp.io.vtk import EnergyHistory, VtkWriter
-from miniexp.model import ElementBlock, Model, OutputRequest, RigidWall
+from miniexp.model import ElementBlock, EnergyHistory, Model, OutputRequest, RigidWall
+from miniexp.model.history import get_default_output_sink_factory, register_output_sink_factory
 from miniexp.precision import Precision, get_precision, select_device
+from miniexp.resources import ResourcePlan, plan_execution
 
 STATUS_OK = 0
 STATUS_INVERSION = 1
@@ -63,26 +65,31 @@ STATUS_DT_COLLAPSE = 2
 STATUS_MAX_CYCLES = 3
 STATUS_MATERIAL_NONCONVERGENCE = 4
 
+# energy_buf (always float64) slot indices:
+ENERGY_INTERNAL = 0
+ENERGY_HOURGLASS = 1
+ENERGY_EXTERNAL = 2
+ENERGY_RWALL_NORMAL = 3
+ENERGY_RWALL_FRICTION = 4
 
-def _walls_coupled(a: RigidWall, b: RigidWall, bc_mask: np.ndarray) -> bool:
-    """Check global and free-DOF normals only on shared slave nodes."""
-    i, j = a.node_indices, b.node_indices
-    shared = j if i is None else i if j is None else np.intersect1d(i, j)
-    masks = bc_mask if shared is None else bc_mask[shared]
-    if not masks.size:
-        return False
-    normals = np.array([a.normal, b.normal], dtype=np.float64)
-    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
-    if abs(np.dot(*normals)) > 1e-6:
-        return True
-    # Removing a constrained component can destroy global orthogonality.
-    for mask in np.unique(masks):
-        if mask:
-            u, v = normals[:, (mask & np.array([1, 2, 4])) == 0]
-            nu, nv = np.linalg.norm(u), np.linalg.norm(v)
-            if nu > 1e-12 and nv > 1e-12 and abs(u @ v) / (nu * nv) > 1e-6:
-                return True
-    return False
+
+class OutputSink(Protocol):
+    """Output writer interface injected into `Solver.run()` (keeps solver -> io one-way)."""
+
+    def write_frame(
+        self,
+        step_index: int,
+        time: float,
+        points: np.ndarray,
+        cell_blocks: Sequence[tuple[str, np.ndarray]] = (),
+        point_data: Optional[Dict[str, np.ndarray]] = None,
+        cell_data: Optional[Dict[str, np.ndarray]] = None,
+    ) -> None: ...
+
+    def finalize(self, history: EnergyHistory) -> tuple[Optional[Path], Optional[Path]]: ...
+
+
+OutputSinkFactory = Callable[[str], OutputSink]
 
 
 @functools.lru_cache(maxsize=4)
@@ -255,12 +262,15 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
 
 @dataclass
 class SolverConfig:
-    """Execution configuration (device, precision, diagnostic settings)."""
+    """Execution configuration (device, precision, memory headroom, diagnostic settings)."""
 
     device: str = "auto"
     precision: Optional[str] = None
     abort_on_inversion: bool = True
     energy_log_every: int = 0
+    memory_buffer_frac: float = 0.15
+    allow_cpu_fallback: bool = True
+    check_memory: bool = True
 
 
 @dataclass
@@ -299,8 +309,6 @@ class Solver:
         self.model = model
         self.config = config or SolverConfig()
         self.prec = get_precision(self.config.precision)
-        self.device = select_device(self.config.device)
-        self._kernels = _get_solver_kernels(self.prec)
 
         out = model.output or OutputRequest(t_end=0.0)
         self.output = out
@@ -310,6 +318,46 @@ class Solver:
         wp_f = self.prec.wp_float
         vec3_t = self.prec.wp_vec3
 
+        bc_np = np.zeros(self.num_nodes, dtype=np.int32)
+        for bc in model.bcs:
+            bits = (
+                (1 if bc.fix_x else 0)
+                | (2 if bc.fix_y else 0)
+                | (4 if bc.fix_z else 0)
+                | (8 if bc.fix_rx else 0)
+                | (16 if bc.fix_ry else 0)
+                | (32 if bc.fix_rz else 0)
+            )
+            if bits:
+                bc_np[bc.node_indices] |= bits
+        if np.any(bc_np & 56):
+            raise ValueError(
+                "Rotational boundary conditions (fix_rx/fix_ry/fix_rz) are not supported "
+                "until M6 6-DOF shell elements."
+            )
+
+        # Build element blocks BEFORE device allocation so memory pre-check is exact.
+        self.element_blocks: List[ElementBlock] = model.build_element_blocks()
+        block_handlers = [get_element_handler(b.elem_type) for b in self.element_blocks]
+
+        def _estimate_block(block: ElementBlock, prec_name: str) -> int:
+            h = get_element_handler(block.elem_type)
+            est_prec = get_precision(prec_name)
+            return h.estimate_block_bytes(block, est_prec)
+
+        self.resource_plan: ResourcePlan = plan_execution(
+            model,
+            self.element_blocks,
+            device=self.config.device,
+            precision=self.prec.name,
+            memory_buffer_frac=self.config.memory_buffer_frac,
+            allow_cpu_fallback=self.config.allow_cpu_fallback,
+            check_memory=self.config.check_memory,
+            block_bytes_estimator=_estimate_block,
+        )
+        self.device = select_device(self.resource_plan.selected_device)
+        self._kernels = _get_solver_kernels(self.prec)
+
         x0_np = np.ascontiguousarray(model.nodes, dtype=np_f)
         self._x0_host = np.array(model.nodes, dtype=np.float64, copy=True)
         v0_np = np.zeros((self.num_nodes, 3), dtype=np_f)
@@ -317,12 +365,6 @@ class Solver:
             v0_np[iv.node_indices, 0] = np_f(iv.vx)
             v0_np[iv.node_indices, 1] = np_f(iv.vy)
             v0_np[iv.node_indices, 2] = np_f(iv.vz)
-
-        bc_np = np.zeros(self.num_nodes, dtype=np.int32)
-        for bc in model.bcs:
-            bits = (1 if bc.fix_x else 0) | (2 if bc.fix_y else 0) | (4 if bc.fix_z else 0)
-            if bits:
-                bc_np[bc.node_indices] |= bits
 
         # Removing a massive element must preserve a small neighbor's contribution.
         mass_np = np.zeros(self.num_nodes, dtype=np.float64)
@@ -342,9 +384,6 @@ class Solver:
 
         # Scalar buffers on device (diagnostics always float64)
         self.dt_min_buf = wp.zeros(1, dtype=wp_f, device=self.device)
-        # energy_buf (always float64 to avoid drift in float32 runs):
-        #   [0] = internal energy, [1] = hourglass energy, [2] = external work,
-        #   [3] = rigid wall normal work, [4] = rigid wall friction work
         self.energy_buf = wp.zeros(5, dtype=wp.float64, device=self.device)
         self.ke_buf = wp.zeros(1, dtype=wp.float64, device=self.device)
         self.mom_buf = wp.zeros(1, dtype=wp.vec3d, device=self.device)
@@ -375,14 +414,15 @@ class Solver:
             self._load_forces = None
             self._n_loads = 0
 
-        # Build specialized element blocks and assemble lumped mass
-        self.element_blocks: List[ElementBlock] = model.build_element_blocks()
+        # Initialize specialized element blocks with a single temporary float64 coordinate upload
         self.block_states: List[tuple[Any, Any]] = []
-        for block in self.element_blocks:
-            handler = get_element_handler(block.elem_type)
-            bstate = handler.init_block(block, self._x0_host, self.device, self.prec)
-            handler.assemble_mass(bstate, self.mass, self.node_elem_count)
-            self.block_states.append((handler, bstate))
+        if self.element_blocks:
+            x0_f64_dev = wp.array(self._x0_host, dtype=wp.vec3d, device=self.device)
+            for block, handler in zip(self.element_blocks, block_handlers):
+                bstate = handler.init_block(block, x0_f64_dev, self.device, self.prec)
+                handler.assemble_mass(bstate, self.mass, self.node_elem_count)
+                self.block_states.append((handler, bstate))
+            del x0_f64_dev
 
         # Validate positive mass on loaded / unconstrained nodes
         if self._n_loads > 0 or not self.block_states:
@@ -456,12 +496,12 @@ class Solver:
             "time": time,
             "dt": dt,
             "kinetic_energy": ke,
-            "internal_energy": float(eb[0]),
-            "hourglass_energy": float(eb[1]),
-            "external_work": float(eb[2]),
+            "internal_energy": float(eb[ENERGY_INTERNAL]),
+            "hourglass_energy": float(eb[ENERGY_HOURGLASS]),
+            "external_work": float(eb[ENERGY_EXTERNAL]),
             "initial_energy": initial_energy,
-            "rwall_normal_work": float(eb[3]),
-            "rwall_friction_work": float(eb[4]),
+            "rwall_normal_work": float(eb[ENERGY_RWALL_NORMAL]),
+            "rwall_friction_work": float(eb[ENERGY_RWALL_FRICTION]),
         }
 
     def _collect_cell_fields(self) -> Dict[str, np.ndarray]:
@@ -488,7 +528,7 @@ class Solver:
             merged[k] = np.concatenate(chunks, axis=0)
         return merged
 
-    def _write_vtk_snapshot(self, writer: VtkWriter, frame_idx: int, time: float) -> None:
+    def _write_vtk_snapshot(self, sink: OutputSink, frame_idx: int, time: float) -> None:
         pts = np.array(self.x.numpy(), dtype=np.float64, copy=True)
         vel = np.array(self.v.numpy(), dtype=np.float64, copy=True)
         disp = pts - self._x0_host
@@ -498,7 +538,7 @@ class Solver:
         ]
         cell_fields = self._collect_cell_fields()
 
-        writer.write_vtu(
+        sink.write_frame(
             step_index=frame_idx,
             time=time,
             points=pts,
@@ -545,7 +585,7 @@ class Solver:
                 raise RuntimeError(f"{cause} detected at {context}, elem_id={eid}")
         return st
 
-    def run(self) -> RunResult:
+    def run(self, output_sink: Optional[OutputSink] = None) -> RunResult:
         out = self.output
         t_end = float(out.t_end)
         cfl = float(out.cfl)
@@ -566,9 +606,14 @@ class Solver:
         t_tol = 1e-12 * max(t_end, 0.0)
 
         history = EnergyHistory()
-        vtk_writer: Optional[VtkWriter] = None
-        if out.output_dir is not None:
-            vtk_writer = VtkWriter(out.output_dir, prefix="step")
+        vtk_writer: Optional[OutputSink] = output_sink
+        if vtk_writer is None and out.output_dir is not None:
+            factory = get_default_output_sink_factory()
+            if factory is None:
+                raise RuntimeError(
+                    "No default OutputSink factory registered; import miniexp or pass output_sink="
+                )
+            vtk_writer = factory(out.output_dir)
 
         ke0 = self.compute_kinetic_energy()
         initial_energy = ke0
@@ -769,8 +814,7 @@ class Solver:
         if vtk_writer is not None:
             if last_vtk_cycle != cycle:
                 self._write_vtk_snapshot(vtk_writer, frame_idx, t)
-            pvd_path = vtk_writer.write_pvd()
-            csv_path = history.write_csv(Path(out.output_dir) / "energy.csv")  # type: ignore[arg-type]
+            pvd_path, csv_path = vtk_writer.finalize(history)
 
         cell_blocks = [(b.elem_type, b.conn) for b in self.element_blocks]
         cell_fields = self._collect_cell_fields()

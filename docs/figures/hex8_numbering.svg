@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <rect width="760" height="320" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="380" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">hex8 절점 번호 (Radioss /BRICK 및 VTK_HEXAHEDRON 표준)</text>
+
+  <!-- Back hidden edges -->
+  <line x1="250" y1="90" x2="250" y2="220" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+  <line x1="250" y1="220" x2="170" y2="265" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+  <line x1="250" y1="220" x2="430" y2="220" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+
+  <!-- Front & top & side visible edges -->
+  <polygon points="170,135 350,135 350,265 170,265" fill="#eff6ff" fill-opacity="0.45" stroke="#1d4ed8" stroke-width="2"/>
+  <polygon points="170,135 250,90 430,90 350,135" fill="#dbeafe" fill-opacity="0.55" stroke="#1d4ed8" stroke-width="2"/>
+  <polygon points="350,135 430,90 430,220 350,265" fill="#bfdbfe" fill-opacity="0.45" stroke="#1d4ed8" stroke-width="2"/>
+
+  <!-- Center 1-pt integration marker -->
+  <circle cx="300" cy="177" r="6" fill="#dc2626"/>
+  <text x="312" y="182" font-size="10.5" font-weight="700" fill="#b91c1c">1점 평균 (ξ,η,ζ)=(0,0,0)</text>
+
+  <!-- Nodes (bottom 0..3: ζ=-1, top 4..7: ζ=+1) -->
+  <!-- 0: (-1,-1,-1) front-left-bottom -->
+  <circle cx="170" cy="265" r="7" fill="#0f172a"/>
+  <text x="148" y="276" text-anchor="end" font-size="12" font-weight="700" fill="#0f172a">0 (-1,-1,-1)</text>
+  <!-- 1: (+1,-1,-1) front-right-bottom -->
+  <circle cx="350" cy="265" r="7" fill="#0f172a"/>
+  <text x="364" y="276" font-size="12" font-weight="700" fill="#0f172a">1 (+1,-1,-1)</text>
+  <!-- 2: (+1,+1,-1) back-right-bottom -->
+  <circle cx="430" cy="220" r="7" fill="#0f172a"/>
+  <text x="444" y="224" font-size="12" font-weight="700" fill="#0f172a">2 (+1,+1,-1)</text>
+  <!-- 3: (-1,+1,-1) back-left-bottom -->
+  <circle cx="250" cy="220" r="7" fill="#475569"/>
+  <text x="242" y="210" text-anchor="end" font-size="11.5" font-weight="700" fill="#475569">3 (-1,+1,-1)</text>
+
+  <!-- 4: (-1,-1,+1) front-left-top -->
+  <circle cx="170" cy="135" r="7" fill="#2563eb"/>
+  <text x="154" y="138" text-anchor="end" font-size="12" font-weight="700" fill="#1d4ed8">4 (-1,-1,+1)</text>
+  <!-- 5: (+1,-1,+1) front-right-top -->
+  <circle cx="350" cy="135" r="7" fill="#2563eb"/>
+  <text x="362" y="146" font-size="12" font-weight="700" fill="#1d4ed8">5 (+1,-1,+1)</text>
+  <!-- 6: (+1,+1,+1) back-right-top -->
+  <circle cx="430" cy="90" r="7" fill="#2563eb"/>
+  <text x="444" y="94" font-size="12" font-weight="700" fill="#1d4ed8">6 (+1,+1,+1)</text>
+  <!-- 7: (-1,+1,+1) back-left-top -->
+  <circle cx="250" cy="90" r="7" fill="#2563eb"/>
+  <text x="240" y="80" text-anchor="end" font-size="12" font-weight="700" fill="#1d4ed8">7 (-1,+1,+1)</text>
+
+  <!-- Natural axes legend -->
+  <g transform="translate(565, 110)">
+    <rect x="0" y="0" width="168" height="165" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="84" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">자연좌표계 및 체크</text>
+    <line x1="36" y1="88" x2="108" y2="88" stroke="#dc2626" stroke-width="2.2"/>
+    <text x="116" y="92" font-size="12" font-weight="700" fill="#dc2626">ξ</text>
+    <line x1="36" y1="88" x2="36" y2="42" stroke="#2563eb" stroke-width="2.2"/>
+    <text x="32" y="38" font-size="12" font-weight="700" fill="#2563eb">ζ</text>
+    <line x1="36" y1="88" x2="72" y2="62" stroke="#059669" stroke-width="2.2"/>
+    <text x="76" y="61" font-size="12" font-weight="700" fill="#059669">η</text>
+    <text x="14" y="118" font-size="10.5" fill="#334155">• 2×2×2 Gauss 평균 Bₐ</text>
+    <text x="14" y="136" font-size="10.5" fill="#334155">• 8개 Gauss점 det(J) &gt; 0</text>
+    <text x="14" y="154" font-size="10.5" fill="#334155">• 상대좌표 yₐ = xₐ − x̄</text>
+  </g>
+</svg>

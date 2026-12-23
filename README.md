@@ -41,8 +41,9 @@ $env:MINIEXP_PRECISION="float32"
 
 ## 지원 범위 및 한계 (M0–M3)
 
-- **엔지니어링 헌장 및 알려진 이슈**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md)
-- **단위계 (`/BEGIN`)**: 현재 SI `(kg, m, s)`만 지원하며 입력 단위와 작업 단위가 일치해야 합니다(비-SI 단위계 지원 및 자동 환산은 Phase C 예정).
+- **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
+- **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
+- **실행 전 자원 점검 (`miniexp/resources.py`)**: GPU 여유 VRAM 및 OS 가용 RAM을 버퍼(`memory_buffer_frac=0.15`)와 함께 사전 확인합니다. 정밀도는 절대 임의로 낮추지 않으며, `device="auto"`에서 VRAM이 부족하면 동일 정밀도로 CPU RAM에 폴백하고 명시적 `device="cuda:0"` 지정 시에는 `MemoryError`로 즉시 중단합니다. 스케일링 벤치마크: `examples/bench_scaling.py`.
 - **구성 방정식 (Materials)**:
   - `LAW1` (`/MAT/LAW1`, `/MAT/ELAST`): 등방성 선형 탄성
   - `LAW2` (`/MAT/LAW2`, `/MAT/PLAS_JOHNS`): Johnson-Cook 탄소성 (`ICC=1/2`, `sigma_max`, `rate_mode`)

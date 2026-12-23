@@ -145,28 +145,45 @@ def test_m2_rad_adversarial_parsing(tmp_path: Path) -> None:
 
 
 def test_m2_rad_begin_units_strict(tmp_path: Path) -> None:
-    """R01 regression: /BEGIN is strictly validated and non-SI or mismatched units raise."""
+    """Commercial OpenRadioss/LS-DYNA /BEGIN unit policy: accept consistent & convertible, reject ambiguous/invalid."""
     base_body = "/NODE\n1 0 0 0\n/END\n"
 
-    # Valid SI propagates to model.units
-    ok = tmp_path / "si_0000.rad"
-    ok.write_text(
-        "/BEGIN\nsi_case\n      2026         0\n"
-        "                  kg                   m                   s\n"
-        "                  kg                   m                   s\n"
-        + base_body,
+    # Consistent unit systems propagate cleanly with identity scaling
+    for label, unit_str, expected in (
+        ("si_kg_m_s", "kg m s", ("kg", "m", "s")),
+        ("g_mm_ms", "g mm ms", ("g", "mm", "ms")),
+        ("Mg_mm_s", "Mg mm s", ("Mg", "mm", "s")),
+        ("t_mm_s", "t mm s", ("t", "mm", "s")),
+        ("kg_mm_ms", "kg mm ms", ("kg", "mm", "ms")),
+    ):
+        p_ok = tmp_path / f"{label}_0000.rad"
+        p_ok.write_text(
+            f"/BEGIN\n{label}\n      2026         0\n"
+            f"{unit_str}\n{unit_str}\n"
+            + base_body,
+            encoding="utf-8",
+        )
+        m_ok = load_rad(p_ok)
+        assert m_ok.units == expected
+        assert m_ok.source_units == expected
+
+    # Convertible in_units -> work_units
+    p_conv = tmp_path / "conv_0000.rad"
+    p_conv.write_text(
+        "/BEGIN\nconv\n2026 0\nkg m s\nMg mm s\n/NODE\n1 1.0 2.0 3.0\n/END\n",
         encoding="utf-8",
     )
-    m_ok = load_rad(ok)
-    assert m_ok.units == ("kg", "m", "s")
-    assert m_ok.title == "si_case"
+    m_conv = load_rad(p_conv)
+    assert m_conv.source_units == ("kg", "m", "s")
+    assert m_conv.units == ("Mg", "mm", "s")
+    assert np.allclose(m_conv.nodes[0], [1000.0, 2000.0, 3000.0])
 
+    # Ambiguous, wrong-case, unknown, non-positive, missing, or malformed /BEGIN still rejected
     for label, begin_block in (
-        ("non_si_g_mm_ms", "/BEGIN\nb\n2026 0\ng mm ms\ng mm ms\n"),
-        ("non_si_ton_mm_s", "/BEGIN\nb\n2026 0\nton mm s\nton mm s\n"),
-        ("non_si_Mg_mm_s", "/BEGIN\nb\n2026 0\nMg mm s\nMg mm s\n"),
-        ("mismatch_in_work", "/BEGIN\nb\n2026 0\nkg m s\nkg mm s\n"),
+        ("ambiguous_ton", "/BEGIN\nb\n2026 0\nton mm s\nton mm s\n"),
         ("wrong_case_KG", "/BEGIN\nb\n2026 0\nKG m s\nKG m s\n"),
+        ("unknown_foo", "/BEGIN\nb\n2026 0\nfoo m s\nfoo m s\n"),
+        ("zero_scale", "/BEGIN\nb\n2026 0\n0 m s\nkg m s\n"),
         ("missing_work_units", "/BEGIN\nb\n2026 0\nkg m s\n"),
         ("missing_begin", ""),
         ("double_slash_begin", "//BEGIN\nb\n2026 0\nkg m s\nkg m s\n"),

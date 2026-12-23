@@ -22,6 +22,8 @@ def main() -> None:
     parser.add_argument("--precision", default=None, choices=["float64", "float32"])
     parser.add_argument("--out", default=None, help="Output directory for .vtu/.pvd and energy.csv")
     parser.add_argument("--max-cycles", type=int, default=None, help="Optional maximum cycle cap")
+    parser.add_argument("--memory-buffer", type=float, default=0.15, help="Memory headroom buffer fraction")
+    parser.add_argument("--no-cpu-fallback", action="store_true", help="Error instead of falling back to CPU RAM")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -35,7 +37,15 @@ def main() -> None:
             Path(args.out).mkdir(parents=True, exist_ok=True)
             model.output.output_dir = str(args.out)
         t_target = model.output.t_end
-        solver = Solver(model, SolverConfig(device=args.device, precision=args.precision))
+        solver = Solver(
+            model,
+            SolverConfig(
+                device=args.device,
+                precision=args.precision,
+                memory_buffer_frac=args.memory_buffer,
+                allow_cpu_fallback=not args.no_cpu_fallback,
+            ),
+        )
         res = solver.run()
     except Exception as exc:
         elapsed = time.perf_counter() - t0
@@ -56,16 +66,18 @@ def main() -> None:
 
     stream = sys.stdout if exit_code != 1 else sys.stderr
     rec = res.energy_history.records[-1]
+    u_m, u_l, u_t = model.units
+    u_e = "J" if model.units == ("kg", "m", "s") else f"{u_m}·{u_l}^2/{u_t}^2"
     print(
         f"{banner} | title={model.title} | device={res.device} | prec={res.precision} | "
-        f"cycles={res.cycles} | t={res.final_time:.6e}/{t_target:.6e} s | "
+        f"units=({u_m},{u_l},{u_t}) | cycles={res.cycles} | t={res.final_time:.6e}/{t_target:.6e} {u_t} | "
         f"status={res.status_code} ({res.termination_reason}) | elapsed={elapsed:.3f} s",
         file=stream,
     )
     print(
-        f"ENERGY | KE={rec.kinetic_energy:.6f} J | IE={rec.internal_energy:.6f} J | "
-        f"HG={rec.hourglass_energy:.6f} J | W_ext={rec.external_work:.6f} J | "
-        f"W_rwall_n={rec.rwall_normal_work:.6f} J | W_rwall_f={rec.rwall_friction_work:.6f} J | "
+        f"ENERGY ({u_e}) | KE={rec.kinetic_energy:.6f} | IE={rec.internal_energy:.6f} | "
+        f"HG={rec.hourglass_energy:.6f} | W_ext={rec.external_work:.6f} | "
+        f"W_rwall_n={rec.rwall_normal_work:.6f} | W_rwall_f={rec.rwall_friction_work:.6f} | "
         f"ratio={rec.energy_ratio:.6f} | bal_ratio={rec.energy_balance_ratio:.6f}",
         file=stream,
     )

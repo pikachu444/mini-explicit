@@ -10,19 +10,20 @@
 
 from __future__ import annotations
 
-import csv
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from miniexp.model.history import EnergyHistory, EnergyRecord
+
 VTK_CELL_TYPES: Dict[str, int] = {
     "vertex": 1,
     "line2": 3,
     "tri3": 5,
     "quad4": 9,
+    "shell4": 9,
     "tet4": 10,
     "hex8": 12,
 }
@@ -49,129 +50,6 @@ def _vtk_type_name(dtype: np.dtype) -> str:
     if dtype == np.uint8:
         return "UInt8"
     return "Float64"
-
-
-@dataclass
-class EnergyRecord:
-    """Single time-history energy balance sample.
-
-    `total_energy` and `energy_ratio` preserve pure mechanical conservation
-    (`KE + IE + HG - W_ext`) without absorbing rigid wall dissipation.
-    `energy_balance_ratio` accounts separately for normal and frictional rigid
-    wall work (`total_energy - (W_rwall_n + W_rwall_f)`).
-
-    At Step 4b and final synchronization, leapfrog samples KE(t - dt/2)
-    using the last step size. W_ext uses dx = dt * v_new, so single-step
-    energy ratios under load can differ from unity by O(dt).
-    """
-
-    cycle: int
-    time: float
-    dt: float
-    kinetic_energy: float
-    internal_energy: float
-    hourglass_energy: float
-    external_work: float
-    total_energy: float
-    energy_ratio: float
-    rwall_normal_work: float = 0.0
-    rwall_friction_work: float = 0.0
-    energy_balance_ratio: float = 1.0
-
-
-@dataclass
-class EnergyHistory:
-    """In-memory and CSV-exportable energy history table."""
-
-    records: List[EnergyRecord] = field(default_factory=list)
-
-    def append(
-        self,
-        cycle: int,
-        time: float,
-        dt: float,
-        kinetic_energy: float,
-        internal_energy: float = 0.0,
-        hourglass_energy: float = 0.0,
-        external_work: float = 0.0,
-        initial_energy: Optional[float] = None,
-        rwall_normal_work: float = 0.0,
-        rwall_friction_work: float = 0.0,
-    ) -> EnergyRecord:
-        """Record staggered leapfrog KE(t - dt/2) with work through time t.
-
-        W_ext uses dx = dt * v_new. This timing difference can contribute
-        an O(dt) discrepancy to either single-step ratio under load.
-        """
-        total = kinetic_energy + internal_energy + hourglass_energy - external_work
-        total_with_rwall = total - (rwall_normal_work + rwall_friction_work)
-        ref = (
-            initial_energy
-            if initial_energy is not None
-            else (self.records[0].total_energy if self.records else total)
-        )
-        if abs(ref) > 0.0:
-            ratio = total / ref
-            bal_ratio = total_with_rwall / ref
-        else:
-            ratio = 1.0 if abs(total) == 0.0 else float("nan")
-            bal_ratio = 1.0 if abs(total_with_rwall) == 0.0 else float("nan")
-        rec = EnergyRecord(
-            cycle=int(cycle),
-            time=float(time),
-            dt=float(dt),
-            kinetic_energy=float(kinetic_energy),
-            internal_energy=float(internal_energy),
-            hourglass_energy=float(hourglass_energy),
-            external_work=float(external_work),
-            total_energy=float(total),
-            energy_ratio=float(ratio),
-            rwall_normal_work=float(rwall_normal_work),
-            rwall_friction_work=float(rwall_friction_work),
-            energy_balance_ratio=float(bal_ratio),
-        )
-        self.records.append(rec)
-        return rec
-
-    def write_csv(self, path: str | Path) -> Path:
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("w", newline="", encoding="utf-8") as fp:
-            writer = csv.writer(fp)
-            writer.writerow(
-                [
-                    "cycle",
-                    "time",
-                    "dt",
-                    "kinetic_energy",
-                    "internal_energy",
-                    "hourglass_energy",
-                    "external_work",
-                    "rwall_normal_work",
-                    "rwall_friction_work",
-                    "total_energy",
-                    "energy_ratio",
-                    "energy_balance_ratio",
-                ]
-            )
-            for r in self.records:
-                writer.writerow(
-                    [
-                        r.cycle,
-                        f"{r.time:.17e}",
-                        f"{r.dt:.17e}",
-                        f"{r.kinetic_energy:.17e}",
-                        f"{r.internal_energy:.17e}",
-                        f"{r.hourglass_energy:.17e}",
-                        f"{r.external_work:.17e}",
-                        f"{r.rwall_normal_work:.17e}",
-                        f"{r.rwall_friction_work:.17e}",
-                        f"{r.total_energy:.17e}",
-                        f"{r.energy_ratio:.17e}",
-                        f"{r.energy_balance_ratio:.17e}",
-                    ]
-                )
-        return out
 
 
 class VtkWriter:
@@ -340,3 +218,28 @@ class VtkWriter:
         ET.indent(tree, space="  ")
         tree.write(out_path, encoding="utf-8", xml_declaration=True)
         return out_path
+
+    def write_frame(
+        self,
+        step_index: int,
+        time: float,
+        points: np.ndarray,
+        cell_blocks: Sequence[tuple[str, np.ndarray]] = (),
+        point_data: Optional[Dict[str, np.ndarray]] = None,
+        cell_data: Optional[Dict[str, np.ndarray]] = None,
+    ) -> None:
+        """OutputSink adapter writing one `.vtu` snapshot."""
+        self.write_vtu(
+            step_index=step_index,
+            time=time,
+            points=points,
+            cell_blocks=cell_blocks,
+            point_data=point_data,
+            cell_data=cell_data,
+        )
+
+    def finalize(self, history: EnergyHistory) -> tuple[Optional[Path], Optional[Path]]:
+        """OutputSink adapter writing the `.pvd` series and `energy.csv`."""
+        pvd_path = self.write_pvd()
+        csv_path = history.write_csv(self.output_dir / "energy.csv")
+        return pvd_path, csv_path

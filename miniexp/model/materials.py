@@ -1,0 +1,215 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Derivative work referencing OpenCourant (https://github.com/OpenCourant/OpenCourant).
+# Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
+# Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
+
+"""Pure-Python material, curve, and failure model IR (Warp-free)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+# Keep the IR independent of Warp. Element handlers recheck the actual law spec.
+LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
+    "law01_elastic": 0,
+    "law02_johnson_cook": 3,
+    "law02_zerilli_armstrong": 3,
+    "law36_plas_tab": 3,
+    "law44_cowper_symonds": 3,
+}
+
+
+def _rate_mode_code(mode: str) -> int:
+    """Internal rate selectors. Native VP flags are translated by the reader."""
+    modes = ("total", "plastic", "deviatoric")
+    if mode not in modes:
+        raise ValueError(f"Unsupported rate_mode={mode!r}, expected one of {modes}")
+    return modes.index(mode)
+
+
+def _validate_failure_state_cols(law_type: str, n_state: int, fail_type: str) -> None:
+    # State columns store plastic strain, plastic rate and material rate.
+    required = {"fail_plastic_strain": 1, "fail_johnson_cook": 3}.get(fail_type, 0)
+    if n_state < required:
+        raise ValueError(
+            f"{fail_type} requires {required} plastic state column(s), "
+            f"but {law_type} provides {n_state}"
+        )
+
+
+@dataclass
+class Curve:
+    """Tabulated (x, y) material curve (OpenCourant /FUNCT)."""
+
+    curve_id: int
+    name: str
+    x: np.ndarray  # 1D float64
+    y: np.ndarray  # 1D float64
+
+
+@dataclass
+class Material:
+    """Base material definition."""
+
+    mat_id: int
+    name: str
+    rho: float
+    law_type: str = field(init=False)
+
+
+@dataclass
+class ElasticMaterial(Material):
+    """Isotropic linear elastic material (OpenCourant LAW1)."""
+
+    E: float = 0.0
+    nu: float = 0.3
+
+    def __post_init__(self) -> None:
+        self.law_type = "law01_elastic"
+
+
+@dataclass
+class JohnsonCookMaterial(Material):
+    """Elasto-plastic Johnson-Cook material (OpenCourant LAW2)."""
+
+    E: float = 0.0
+    nu: float = 0.3
+    A: float = 0.0
+    B: float = 0.0
+    n: float = 1.0
+    C: float = 0.0
+    eps0_dot: float = 1.0
+    eps_max: float = 0.0
+    sigma_max: float = 0.0
+    rate_mode: str = "plastic"
+    icc: int = 1
+
+    def __post_init__(self) -> None:
+        self.law_type = "law02_johnson_cook"
+
+
+@dataclass
+class TabulatedPlasticMaterial(Material):
+    """Tabulated piecewise-linear elasto-plastic material (OpenCourant LAW36).
+
+    `curves` holds `(strain_rate, eps_p_array, sigma_array)` entries sorted by
+    strictly increasing strain rate when multiple rate curves are provided.
+    """
+
+    E: float = 0.0
+    nu: float = 0.3
+    curves: List[Tuple[float, np.ndarray, np.ndarray]] = field(default_factory=list)
+    log_rate_interp: bool = False
+    eps_max: float = 0.0
+    rate_mode: str = "plastic"
+
+    def __post_init__(self) -> None:
+        self.law_type = "law36_plas_tab"
+
+
+def _law36_zero_crossing(mat: TabulatedPlasticMaterial) -> Optional[float]:
+    """Static-curve failure per starter/source/materials/mat/mat036/law36_upd.F:99-114."""
+    if not mat.curves:
+        return None
+    _, strains, strengths = mat.curves[0]
+    x = np.asarray(strains, dtype=np.float64)
+    y = np.asarray(strengths, dtype=np.float64)
+    if x.ndim != 1 or x.shape != y.shape or x.size < 2:
+        return None  # Full curve validation runs at block packing.
+    if x[-1] > 0.0 and y[-1] == 0.0:
+        return float(x[-1])
+    if y[-2] > y[-1]:
+        return float((x[-1] * y[-2] - x[-2] * y[-1]) / (y[-2] - y[-1]))
+    return None
+
+
+@dataclass
+class CowperSymondsMaterial(Material):
+    """Rate-dependent Cowper-Symonds elasto-plastic material (OpenCourant LAW44)."""
+
+    E: float = 0.0
+    nu: float = 0.3
+    A: float = 0.0
+    B: float = 0.0
+    n: float = 1.0
+    C: float = 0.0
+    P: float = 1.0
+    sigma_max: float = 0.0
+    icc: int = 1
+    eps_max: float = 0.0
+    rate_mode: str = "plastic"
+
+    def __post_init__(self) -> None:
+        self.law_type = "law44_cowper_symonds"
+
+    def check_virgin_yield(self, ctx: str = "") -> None:
+        # sigeps44.F:266-287 jumps from A to A+B immediately after yield.
+        if self.n == 0 and self.B > 0:
+            raise ValueError(f"LAW44 n=0 with B>0 has unsupported discontinuous yield {ctx}".rstrip())
+
+
+@dataclass
+class ZerilliArmstrongMaterial(Material):
+    """Isothermal BCC Zerilli-Armstrong elasto-plastic material (OpenCourant LAW2 option)."""
+
+    E: float = 0.0
+    nu: float = 0.3
+    C0: float = 0.0
+    C1: float = 0.0
+    C3: float = 0.0
+    C4: float = 0.0
+    C5: float = 0.0
+    n: float = 1.0
+    eps0_dot: float = 1.0
+    temp_ref: float = 300.0
+    sigma_max: float = 0.0
+    icc: int = 1
+    eps_max: float = 0.0
+    rate_mode: str = "plastic"
+
+    def __post_init__(self) -> None:
+        self.law_type = "law02_zerilli_armstrong"
+
+
+@dataclass
+class FailureModel:
+    """Base failure model attached to a material ID."""
+
+    fail_id: int
+    mat_id: int
+    fail_type: str = field(init=False)
+
+
+@dataclass
+class PlasticStrainFailure(FailureModel):
+    """Equivalent plastic strain deletion criterion (`eps_p >= eps_p_max`)."""
+
+    eps_p_max: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.fail_type = "fail_plastic_strain"
+
+
+@dataclass
+class JohnsonCookFailure(FailureModel):
+    """Johnson-Cook cumulative damage failure (OpenCourant /FAIL/JOHNSON).
+
+    OpenCourant uses p_mean = +tr(sigma)/3, positive in tension, so standard
+    ductile metals use D3 <= 0 for decreasing fracture strain with triaxiality.
+    """
+
+    D1: float = 0.0
+    D2: float = 0.0
+    D3: float = 0.0
+    D4: float = 0.0
+    D5: float = 0.0
+    eps0_dot: float = 1.0
+    eps_f_min: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.fail_type = "fail_johnson_cook"
