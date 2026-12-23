@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif">
+  <defs>
+    <marker id="hg-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,1 L10,5 L0,9 z" fill="#dc2626"/>
+    </marker>
+  </defs>
+  <rect width="820" height="310" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">hex8 1점 감차적분의 4개 Hourglass 기본 모드 (h_α) 및 직교화</text>
+
+  <!-- Mode 1: (+,+,-,-,-,-,+,+) twist/bend in xi-zeta -->
+  <g transform="translate(36, 54)">
+    <rect x="0" y="0" width="166" height="170" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="83" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">α = 0  (h₀ = η·ζ)</text>
+    <!-- Distorted hourglass shape -->
+    <polygon points="34,58 132,74 118,136 48,120" fill="#dbeafe" fill-opacity="0.6" stroke="#1d4ed8" stroke-width="2"/>
+    <line x1="83" y1="66" x2="83" y2="128" stroke="#94a3b8" stroke-dasharray="3,3"/>
+    <line x1="41" y1="89" x2="125" y2="105" stroke="#94a3b8" stroke-dasharray="3,3"/>
+    <circle cx="34" cy="58" r="4" fill="#dc2626"/><text x="26" y="54" font-size="10" fill="#b91c1c">−</text>
+    <circle cx="132" cy="74" r="4" fill="#059669"/><text x="139" y="74" font-size="10" fill="#065f46">+</text>
+    <circle cx="118" cy="136" r="4" fill="#dc2626"/><text x="125" y="142" font-size="10" fill="#b91c1c">−</text>
+    <circle cx="48" cy="120" r="4" fill="#059669"/><text x="34" y="126" font-size="10" fill="#065f46">+</text>
+    <text x="83" y="158" text-anchor="middle" font-size="10" fill="#475569">[+1,+1,−1,−1,−1,−1,+1,+1]</text>
+  </g>
+
+  <!-- Mode 2 -->
+  <g transform="translate(226, 54)">
+    <rect x="0" y="0" width="166" height="170" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="83" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">α = 1  (h₁ = ξ·ζ)</text>
+    <polygon points="48,60 118,60 136,130 30,130" fill="#dbeafe" fill-opacity="0.6" stroke="#1d4ed8" stroke-width="2"/>
+    <line x1="83" y1="60" x2="83" y2="130" stroke="#94a3b8" stroke-dasharray="3,3"/>
+    <line x1="39" y1="95" x2="127" y2="95" stroke="#94a3b8" stroke-dasharray="3,3"/>
+    <circle cx="48" cy="60" r="4" fill="#dc2626"/><text x="34" y="57" font-size="10" fill="#b91c1c">−</text>
+    <circle cx="118" cy="60" r="4" fill="#059669"/><text x="125" y="57" font-size="10" fill="#065f46">+</text>
+    <circle cx="136" cy="130" r="4" fill="#dc2626"/><text x="142" y="136" font-size="10" fill="#b91c1c">−</text>
+    <circle cx="30" cy="130" r="4" fill="#059669"/><text x="18" y="136" font-size="10" fill="#065f46">+</text>
+    <text x="83" y="158" text-anchor="middle" font-size="10" fill="#475569">[+1,−1,−1,+1,−1,+1,+1,−1]</text>
+  </g>
+
+  <!-- Mode 3 -->
+  <g transform="translate(416, 54)">
+    <rect x="0" y="0" width="166" height="170" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="83" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">α = 2  (h₂ = ξ·η)</text>
+    <polygon points="34,74 132,58 118,120 48,136" fill="#dbeafe" fill-opacity="0.6" stroke="#1d4ed8" stroke-width="2"/>
+    <line x1="83" y1="66" x2="83" y2="128" stroke="#94a3b8" stroke-dasharray="3,3"/>
+    <line x1="41" y1="105" x2="125" y2="89" stroke="#94a3b8" stroke-dasharray="3,3"/>
+    <circle cx="34" cy="74" r="4" fill="#059669"/><text x="20" y="74" font-size="10" fill="#065f46">+</text>
+    <circle cx="132" cy="58" r="4" fill="#dc2626"/><text x="139" y="58" font-size="10" fill="#b91c1c">−</text>
+    <circle cx="118" cy="120" r="4" fill="#059669"/><text x="125" y="126" font-size="10" fill="#065f46">+</text>
+    <circle cx="48" cy="136" r="4" fill="#dc2626"/><text x="34" y="142" font-size="10" fill="#b91c1c">−</text>
+    <text x="83" y="158" text-anchor="middle" font-size="10" fill="#475569">[+1,−1,+1,−1,+1,−1,+1,−1]</text>
+  </g>
+
+  <!-- Mode 4 -->
+  <g transform="translate(606, 54)">
+    <rect x="0" y="0" width="178" height="170" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="89" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">α = 3  (h₃ = ξ·η·ζ)</text>
+    <polygon points="36,64 134,54 146,126 42,134" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
+    <polygon points="50,76 122,70 128,118 56,122" fill="#bfdbfe" fill-opacity="0.6" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="4,3"/>
+    <line x1="36" y1="64" x2="50" y2="76" stroke="#dc2626" stroke-width="1.6" marker-end="url(#hg-arr)"/>
+    <line x1="134" y1="54" x2="122" y2="70" stroke="#dc2626" stroke-width="1.6" marker-end="url(#hg-arr)"/>
+    <line x1="146" y1="126" x2="128" y2="118" stroke="#dc2626" stroke-width="1.6" marker-end="url(#hg-arr)"/>
+    <line x1="42" y1="134" x2="56" y2="122" stroke="#dc2626" stroke-width="1.6" marker-end="url(#hg-arr)"/>
+    <text x="89" y="158" text-anchor="middle" font-size="10" fill="#475569">[−1,+1,−1,+1,+1,−1,+1,−1]</text>
+  </g>
+
+  <!-- Orthogonalization strip -->
+  <rect x="36" y="242" width="748" height="50" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.4"/>
+  <text x="410" y="263" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">Flanagan-Belytschko 직교화 (선형 변형장 에너지 오염 방지)</text>
+  <text x="410" y="281" text-anchor="middle" font-size="11" fill="#047857">γ_{α,a} = h_{α,a} − (∑_b h_{α,b} x_b) · B_a     →     모든 선형 속도장 v = L·x 에 대해 q̇_α = ∑_a γ_{α,a} v_a ≡ 0</text>
+</svg>

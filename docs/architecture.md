@@ -68,3 +68,4 @@ precision.py
 - 스케일링 벤치마크: `.venv\Scripts\python.exe examples\bench_scaling.py --sizes 200,1000 --cycles 40`
 - 매뉴얼 빌드: `.venv\Scripts\python.exe docs\build_manual.py`
 - 이식형 아키텍처 자문관: `.agents/agents/fem-architecture-advisor/` (Antigravity `Gemini Carbon High`) 및 `.codex/agents/fem_architecture_advisor.toml` (Codex `gpt-6.3-astra xhigh`).
+- **원격 OpenClaw 연동 메모 (선택)**: 로컬 Windows 노드(`home-pc`)가 원격 OpenClaw 게이트웨이에 연결되어 있을 때, CLI 설정에 `gateway.mode=remote`, `gateway.remote.url=ws://<HOST>:18789`, `gateway.remote.token=<TOKEN>`을 한 번 등록하면 `openclaw agent` 및 `openclaw health`로 원격 비서(영구 메모리·텔레그램 허브)와 연결할 수 있습니다. (토큰·인증 정보는 절대 저장소에 커밋하지 않습니다.)

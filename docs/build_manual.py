@@ -5,7 +5,7 @@
 
 Uses only the Python standard library. Inline SVGs are embedded directly so
 all diagrams work 100% offline. LaTeX math (`$...$`, `$$...$$`) is preserved
-verbatim for KaTeX auto-render (with clean monospace fallback when offline).
+verbatim for KaTeX auto-render.
 """
 
 from __future__ import annotations
@@ -45,12 +45,31 @@ def _restore_math(text: str, tokens: List[str]) -> str:
 
 def _inline_md(text: str) -> str:
     protected, math_tokens = _protect_math(text)
-    s = html.escape(protected, quote=False)
-    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    # Protect inline code spans before bold/italic/links so underscores inside code stay literal
+    code_tokens: List[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(m.group(1))
+        return f"\x00CODE{idx}\x00"
+
+    s = re.sub(r"`([^`]+)`", _stash_code, protected)
+    s = html.escape(s, quote=False)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", s)
+    s = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"<em>\1</em>", s)
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', s)
+    for idx, raw_code in enumerate(code_tokens):
+        s = s.replace(f"\x00CODE{idx}\x00", f"<code>{html.escape(raw_code, quote=False)}</code>")
     return _restore_math(s, math_tokens)
+
+
+def _clean_toc_label(raw: str) -> str:
+    s = re.sub(r"[`*$]", "", raw)
+    s = s.replace(r"\Delta ", "Δ").replace(r"\Delta", "Δ")
+    s = s.replace(r"\times", "×")
+    s = re.sub(r"\\mathbf\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\\mathrm\{([^}]*)\}", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _render_markdown(md: str, doc_prefix: str) -> Tuple[str, List[Tuple[int, str, str]]]:
@@ -78,8 +97,10 @@ def _render_markdown(md: str, doc_prefix: str) -> Tuple[str, List[Tuple[int, str
         if in_code:
             if stripped.startswith("```"):
                 out.append(
+                    '<div class="code-wrap">'
+                    '<button class="copy-btn" onclick="copyCode(this)">복사</button>'
                     f'<pre><code class="lang-{html.escape(code_lang)}">'
-                    f"{html.escape(chr(10).join(code_buf))}</code></pre>"
+                    f"{html.escape(chr(10).join(code_buf))}</code></pre></div>"
                 )
                 in_code = False
                 code_buf = []
@@ -149,7 +170,7 @@ def _render_markdown(md: str, doc_prefix: str) -> Tuple[str, List[Tuple[int, str
             raw_title = m_h.group(2).strip()
             hid = f"{doc_prefix}-{_slugify(raw_title)}"
             if lvl in (1, 2, 3):
-                toc.append((lvl, hid, re.sub(r"[`*]", "", raw_title)))
+                toc.append((lvl, hid, _clean_toc_label(raw_title)))
             out.append(f'<h{lvl} id="{hid}">{_inline_md(raw_title)}</h{lvl}>')
             i += 1
             continue
@@ -223,9 +244,10 @@ def build_manual(output_path: Path | None = None) -> Path:
     theory_html, theory_toc = _render_markdown(theory_md, "theory")
     arch_html, arch_toc = _render_markdown(arch_md, "arch")
 
-    def _render_toc(items: List[Tuple[int, str, str]]) -> str:
+    def _render_toc(items: List[Tuple[int, str, str]], doc_id: str) -> str:
         return "\n".join(
-            f'<a class="toc-l{lvl}" href="#{hid}">{html.escape(label)}</a>'
+            f'<a class="toc-l{lvl}" data-doc="{doc_id}" href="#{hid}" onclick="jumpTo(\'{doc_id}\', \'{hid}\'); return false;">'
+            f"{html.escape(label)}</a>"
             for lvl, hid, label in items
         )
 
@@ -237,8 +259,7 @@ def build_manual(output_path: Path | None = None) -> Path:
 <title>mini-explicit — Theory &amp; Architecture Manual</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
-  onload="renderMathInElement(document.body, {{delimiters:[{{left:'$$',right:'$$',display:true}},{{left:'$',right:'$',display:false}}]}});"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="renderAllMath()"></script>
 <style>
   :root {{
     --bg: #ffffff; --fg: #0f172a; --muted: #475569; --card: #f8fafc;
@@ -249,45 +270,54 @@ def build_manual(output_path: Path | None = None) -> Path:
     --border: #334155; --accent: #60a5fa; --code-bg: #1e293b;
   }}
   * {{ box-sizing: border-box; }}
+  html {{ scroll-behavior: smooth; }}
   body {{
     margin: 0; font-family: "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
-    background: var(--bg); color: var(--fg); line-height: 1.68; display: flex;
+    background: var(--bg); color: var(--fg); line-height: 1.72; display: flex;
   }}
   aside {{
-    width: 280px; min-width: 280px; height: 100vh; position: sticky; top: 0;
+    width: 296px; min-width: 296px; height: 100vh; position: sticky; top: 0;
     overflow-y: auto; border-right: 1px solid var(--border); background: var(--card); padding: 18px 14px;
   }}
-  aside h2 {{ font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 6px; }}
+  aside h2 {{ font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 16px 0 6px; }}
   aside a {{ display: block; color: var(--fg); text-decoration: none; font-size: 13px; padding: 3px 6px; border-radius: 5px; }}
   aside a:hover {{ background: rgba(37,99,235,0.12); color: var(--accent); }}
   aside a.toc-l2 {{ padding-left: 14px; }}
   aside a.toc-l3 {{ padding-left: 26px; font-size: 12px; color: var(--muted); }}
-  .brand {{ font-weight: 800; font-size: 17px; color: var(--accent); margin-bottom: 10px; }}
+  aside a.hidden {{ display: none; }}
+  .brand {{ font-weight: 800; font-size: 18px; color: var(--accent); margin-bottom: 10px; }}
   .nav-tabs {{ display: flex; gap: 6px; margin-bottom: 10px; }}
+  .toc-search {{
+    width: 100%; padding: 6px 9px; margin-bottom: 8px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg); font-size: 12.5px;
+  }}
   button {{
     cursor: pointer; border: 1px solid var(--border); background: var(--bg); color: var(--fg);
     padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
   }}
   button.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
-  main {{ flex: 1; max-width: 960px; padding: 32px 44px 80px; margin: 0 auto; }}
+  main {{ flex: 1; max-width: 980px; padding: 34px 48px 90px; margin: 0 auto; }}
   section.doc {{ display: none; }}
   section.doc.active {{ display: block; }}
   h1 {{ font-size: 28px; border-bottom: 2px solid var(--border); padding-bottom: 8px; }}
-  h2 {{ font-size: 21px; margin-top: 36px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }}
+  h2 {{ font-size: 21px; margin-top: 38px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }}
   h3 {{ font-size: 17px; margin-top: 24px; color: var(--accent); }}
+  main a {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
   code {{ background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }}
-  pre {{ background: var(--code-bg); padding: 14px; border-radius: 8px; overflow-x: auto; border: 1px solid var(--border); }}
+  .code-wrap {{ position: relative; margin: 14px 0; }}
+  pre {{ background: var(--code-bg); padding: 14px; border-radius: 8px; overflow-x: auto; border: 1px solid var(--border); margin: 0; }}
+  .copy-btn {{ position: absolute; top: 8px; right: 8px; padding: 2px 8px; font-size: 11px; opacity: 0.85; }}
   blockquote {{ border-left: 4px solid var(--accent); background: var(--card); margin: 16px 0; padding: 8px 16px; border-radius: 0 8px 8px 0; }}
   .table-wrap {{ overflow-x: auto; margin: 16px 0; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; }}
   th, td {{ border: 1px solid var(--border); padding: 8px 10px; text-align: left; }}
   th {{ background: var(--card); }}
   .math-block {{ overflow-x: auto; padding: 10px 0; text-align: center; }}
-  .svg-figure {{ margin: 20px 0; text-align: center; }}
-  .svg-figure svg {{ max-width: 100%; height: auto; border-radius: 10px; }}
-  .svg-figure figcaption {{ font-size: 12.5px; color: var(--muted); margin-top: 6px; }}
+  .svg-figure {{ margin: 22px 0; text-align: center; padding: 8px; background: #f8fafc; border-radius: 12px; border: 1px solid var(--border); }}
+  .svg-figure svg {{ max-width: 100%; height: auto; display: block; margin: 0 auto; }}
+  .svg-figure figcaption {{ font-size: 12.5px; color: #475569; margin-top: 6px; }}
   @media print {{
-    aside {{ display: none; }}
+    aside, .copy-btn {{ display: none; }}
     section.doc {{ display: block !important; page-break-after: always; }}
     main {{ max-width: none; padding: 0; }}
   }}
@@ -301,26 +331,60 @@ def build_manual(output_path: Path | None = None) -> Path:
     <button id="btn-arch" onclick="showDoc('arch')">아키텍처</button>
     <button onclick="toggleTheme()" title="테마 전환">◐</button>
   </div>
+  <input class="toc-search" type="search" placeholder="목차 검색..." oninput="filterToc(this.value)">
   <h2>Theory Manual</h2>
-  {_render_toc(theory_toc)}
+  {_render_toc(theory_toc, "theory")}
   <h2>Architecture Manual</h2>
-  {_render_toc(arch_toc)}
+  {_render_toc(arch_toc, "arch")}
 </aside>
 <main>
   <section id="doc-theory" class="doc active">{theory_html}</section>
   <section id="doc-arch" class="doc">{arch_html}</section>
 </main>
 <script>
+  function renderAllMath() {{
+    if (typeof renderMathInElement === 'function') {{
+      renderMathInElement(document.body, {{
+        delimiters: [
+          {{ left: '$$', right: '$$', display: true }},
+          {{ left: '$', right: '$', display: false }}
+        ],
+        throwOnError: false
+      }});
+    }}
+  }}
   function showDoc(id) {{
     document.querySelectorAll('section.doc').forEach(s => s.classList.remove('active'));
     document.querySelectorAll('.nav-tabs button').forEach(b => b.classList.remove('active'));
     document.getElementById('doc-' + id).classList.add('active');
     document.getElementById('btn-' + id).classList.add('active');
+    renderAllMath();
     window.scrollTo(0, 0);
+  }}
+  function jumpTo(docId, targetId) {{
+    showDoc(docId);
+    const el = document.getElementById(targetId);
+    if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+  }}
+  function filterToc(q) {{
+    const needle = (q || '').trim().toLowerCase();
+    document.querySelectorAll('aside a').forEach(a => {{
+      const match = !needle || a.textContent.toLowerCase().includes(needle);
+      a.classList.toggle('hidden', !match);
+    }});
   }}
   function toggleTheme() {{
     const cur = document.documentElement.getAttribute('data-theme');
     document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+  }}
+  function copyCode(btn) {{
+    const code = btn.parentElement.querySelector('code');
+    if (!code) return;
+    navigator.clipboard.writeText(code.innerText).then(() => {{
+      const old = btn.textContent;
+      btn.textContent = '복사됨';
+      setTimeout(() => btn.textContent = old, 1200);
+    }});
   }}
 </script>
 </body>
