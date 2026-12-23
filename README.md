@@ -57,7 +57,7 @@ $env:MINIEXP_PRECISION="float32"
 - **요소 정식화 (`miniexp/elements/`)**:
   - `hex8` (`/BRICK`): 1점 감차적분 + Hughes-Winget Jaumann + combined FB hourglass (`Isolid=1, 24`)
   - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
-- **결정적 부동소수점 (`fuse_fp: False`)**: 전체 13개 Warp 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 임계 삭제·행렬식 불일치를 제거했습니다.
+- **결정적 부동소수점 (`fuse_fp: False`)**: 전체 13개 Warp 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
   - `Isolid=24` (`miniexp`의 1점 적분 + **combined FB 점성/강성 hourglass 근사**로 매핑 — 진성 Radioss HEPH 정식화가 아니며, 진성 HEPH는 Phase 5 이후 선택 과제로 분리)
@@ -77,7 +77,7 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M1**: `hex8` (uniform-strain 1점 적분 + Hughes-Winget Jaumann + combined FB hourglass), `LAW1`, `LAW2`, 강체벽, Taylor bar 검증 (OpenCourant 동일 덱 회귀 + Abaqus 1.3.10 2,700요소 대조)
 - [x] **M2**: 엄격한 Radioss `.rad` 리더 최소판 (`Isolid=1, 24` 지원, SI 전용) 및 네이티브 OpenCourant 무수정 동일 덱 교차검증 (외부 참고: OpenCourant `Isolid=14`)
 - [x] **M3**: `LAW36`/`LAW44`/`PLAS_ZERIL`, 조합 가능 파손(`/FAIL/JOHNSON`, `eps_max`), 활성 질량 재조립 삭제, 모듈형 `miniexp/io/rad/` 패키지 (`436/436` pytest 통과, 6개 OpenCourant 교차검증; 합성 변종 잔여 항목은 [docs/known_issues.md](docs/known_issues.md)에 기록)
-- [x] **M4**: `tet4` (`/TETRA4`, `Itetra4=0/1000`, 오른손 `VTK_TETRA` 정규화, 무-hourglass, `fuse_fp: False` CPU/CUDA 결정성), 정합 Taylor bar `tet4` vs `hex8` 잠김 비교, 네이티브 OpenCourant `/TETRA4` 인장(`0.183%`)·압축(`0.212%`) 대조 (`513 + 36 = 549` pytest 통과)
+- [x] **M4**: `tet4` (`/TETRA4`, `Itetra4=0/1000`, 오른손 `VTK_TETRA` 정규화, 무-hourglass, `fuse_fp: False` CPU/CUDA 결정성), 정합 Taylor bar `tet4` vs `hex8` 잠김 비교, 네이티브 OpenCourant `/TETRA4` 인장(`IE 0.009% / KE 0.183%`)·압축(`IE 0.009% / KE 0.212%`) 대조 (`513 + 36 = 549` pytest 통과)
 - [ ] **M5–M13**: Phase 3~5 순차 진행
 
 ### M4 `tet4` 검증 요약 (`float64` / `float32`, CPU + CUDA, `549` tests)
@@ -89,8 +89,8 @@ $env:MINIEXP_PRECISION="float32"
 | 1D 탄성파 속도 | `5016.62 m/s` vs 이론 `5063.70 m/s` (`0.93%`) | CPU·CUDA 일치 (기준 ±2%) |
 | 정합 Taylor bar `1/1/12` (216 tet4) | `tet4`: `dL=13.703 mm`, `dR=2.177 mm` vs `hex8`: `dL=14.497 mm`, `dR=2.271 mm` | 비정합면 `0`, `HG=0.0 J` |
 | 정합 Taylor bar `3/3/48` (7,776 tet4) | `tet4`: `dL=13.560 mm`, `dR=4.681 mm` vs `hex8`: `dL=13.272 mm`, `dR=5.516 mm` | 반경 팽창 `-15.1%` 억제 (축방향 순서는 격자 의존) |
-| 네이티브 OpenCourant `/TETRA4` (`Itetra4=1000`) | 인장 `IE` 차 `0.183%` (`192` 사이클) / 압축 `0.212%` (`181` 사이클) | 허용치 1% 이내 PASS |
-| CPU/CUDA 삭제 임계값 스윕 (`7,161`건 `f32`) | 불일치 **`0`건** (소성변형률 최대 차 `0`) | `fuse_fp: False` 적용 |
+| 네이티브 OpenCourant `/TETRA4` (`Itetra4=1000`) | 인장 `IE 0.009% / KE 0.183%` (`192` 사이클) / 압축 `IE 0.009% / KE 0.212%` (`181` 사이클) | 초기 `KE` 대비, 허용치 1% 이내 PASS |
+| CPU/CUDA 삭제 임계값 스윕 (`7,161`건 `f32`, 고정 지수) | 불일치 **`0`건** | 비선형 `pow`/`log` `f32` 1-ULP 차이는 [known_issues.md](docs/known_issues.md) 참조 |
 
 ### M3 OpenCourant 교차검증 요약 (6개 케이스, `float64`, `436/436` pytest 통과)
 

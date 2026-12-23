@@ -807,3 +807,55 @@ def test_rad_units_and_parity(tmp_path: Path) -> None:
                     baseline = physical
                 for actual, ref in zip(physical, baseline):
                     assert np.linalg.norm(actual - ref) / np.linalg.norm(ref) < 1e-11
+
+
+def test_r2_cards_indented_free_and_underflow_and_h04(tmp_path: Path) -> None:
+    from miniexp.io.rad.cards import _parse_mixed_row, _parse_node_line, _parse_row_floats, _parse_row_ints
+
+    assert _parse_node_line(" " * 10 + "1 2 3 4") == (1, 2.0, 3.0, 4.0)
+    assert _parse_row_ints(" " * 10 + "72 1 2 3 4 5 6 7 8", 9) == [72, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert _parse_row_floats(" " * 20 + "2e11 .3", 2) == [2e11, 0.3]
+    assert _parse_row_floats(" " * 20 + ".8 0", 2) == [0.8, 0.0]
+
+    with pytest.raises(ValueError, match="Ambiguous|underflow"):
+        _parse_mixed_row(f"{1:20d}" + "1e-324".ljust(20), [("f", 20), ("f", 20)])
+
+    row = " " * 60 + f"{1:10d}{0:10d}" + " " * 19 + "-0 0 0 0 0 0 0"
+    with pytest.raises(ValueError):
+        _parse_mixed_row(row, [("i", 10)] * 8 + [("f", 20)])
+
+
+def test_r2_tet4_h02_rho_underflow_h05_prestress_and_vm_scale(device: str) -> None:
+    # H02: unrepresentable rho_cur underflow with active bulk viscosity must reject cleanly.
+    m_rho = _solid(
+        nodes=1e-50 * UNIT_TET,
+        mat=ElasticMaterial(1, "u", 1e-30, E=1e34, nu=0.0),
+        prop=SolidProperty(1, q1_quad=0.0, q2_lin=0.06),
+    )
+    so_rho = Solver(m_rho, SolverConfig(device=device, precision="float64"))
+    so_rho.x.assign(1e50 * UNIT_TET)
+    so_rho.v.assign(-1e50 * UNIT_TET)
+    so_rho.dt_min_buf.fill_(1.0)
+    so_rho._launch_internal_forces(0.0, 0.9)
+    assert so_rho.status_buf.numpy()[0] == STATUS_INVERSION
+
+    # H05: prestressed (sigma = 2I) dilated regular tet must stay below critical dt (0.471405 s).
+    X = np.array([[1., 1., 1.], [-1., 1., -1.], [1., -1., -1.], [-1., -1., 1.]])
+    m_pre = _solid(nodes=X, mat=ElasticMaterial(1, "pre", 1.0, E=1.0, nu=0.25))
+    so_pre = Solver(m_pre, SolverConfig(device=device, precision="float64"))
+    so_pre.x.assign(3.0 * X)
+    so_pre.v.assign(np.zeros_like(X))
+    so_pre.block_states[0][1].stress.assign(np.array([2.0 * np.eye(3)]))
+    so_pre.dt_min_buf.fill_(1.0)
+    so_pre._launch_internal_forces(0.0, 0.9)
+    assert so_pre.status_buf.numpy()[0] == STATUS_OK
+    assert float(so_pre.dt_min_buf.numpy()[0]) < 0.471404521
+
+    # R2-H02: extreme finite stress scales must yield finite nonzero von Mises.
+    for scale, expected in ((1e170, 1e162), (1e-170, 1e-178)):
+        m_vm = _solid(mat=ElasticMaterial(1, "sc", scale, E=scale, nu=0.0))
+        m_vm.add_inivel([3], vz=0.01)
+        m_vm.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
+        r = Solver(m_vm, SolverConfig(device=device, precision="float64")).run()
+        vm = float(r.cell_fields["von_mises"][0])
+        assert math.isfinite(vm) and vm == pytest.approx(expected, rel=1e-5)

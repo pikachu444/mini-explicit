@@ -270,11 +270,20 @@ def _build_tet4_kernels(
 
         # Reference lumped mass gives rho_cur = rho_ref / J. For auxetic
         # materials the shear bound 2G can exceed the longitudinal modulus.
+        # Add scaled Cauchy-stress Frobenius norm to bound geometric stiffness.
         g_eff = mat_g(mat_p, state, e)
         c_base = wp.max(mat_cs(mat_p), wp.sqrt(f_t(2.0) * g_eff / mat_p.rho))
-        c_cur = c_base * wp.sqrt(V / V_ref)
+        s_max = wp.max(
+            wp.max(wp.max(wp.abs(sig_new[0, 0]), wp.abs(sig_new[0, 1])), wp.max(wp.abs(sig_new[0, 2]), wp.abs(sig_new[1, 0]))),
+            wp.max(wp.max(wp.max(wp.abs(sig_new[1, 1]), wp.abs(sig_new[1, 2])), wp.max(wp.abs(sig_new[2, 0]), wp.abs(sig_new[2, 1]))), wp.abs(sig_new[2, 2])),
+        )
+        sig_norm = f_t(0.0)
+        if wp.isfinite(s_max) and s_max > f_t(0.0):
+            s_scaled = sig_new / s_max
+            sig_norm = s_max * wp.sqrt(wp.ddot(s_scaled, s_scaled))
+        c_cur = wp.sqrt(c_base * c_base + sig_norm / mat_p.rho) * wp.sqrt(V / V_ref)
         if not (wp.isfinite(inv_l) and inv_l > f_t(0.0) and wp.isfinite(h_bv) and h_bv > f_t(0.0)
-                and wp.isfinite(c_cur) and c_cur > f_t(0.0)):
+                and wp.isfinite(sig_norm) and wp.isfinite(c_cur) and c_cur > f_t(0.0)):
             reject_step(e, elem_ids[e], dt_old, status_buf, state, fail_state, old_state, old_damage)
             return
 
@@ -284,6 +293,10 @@ def _build_tet4_kernels(
         b_eff = prop_p.q2_lin
         if trD < f_t(0.0):
             rho_cur = mat_p.rho * (V_ref / V)
+            if ((prop_p.q1_quad > f_t(0.0) or prop_p.q2_lin > f_t(0.0))
+                    and not (wp.isfinite(rho_cur) and rho_cur > f_t(0.0))):
+                reject_step(e, elem_ids[e], dt_old, status_buf, state, fail_state, old_state, old_damage)
+                return
             q_bv = rho_cur * h_bv * (
                 prop_p.q1_quad * h_bv * trD * trD - prop_p.q2_lin * c_cur * trD
             )
@@ -482,7 +495,10 @@ class Tet4Handler:
         sig = np.asarray(block_state.stress.numpy(), dtype=np.float64)
         pressure = -np.trace(sig, axis1=1, axis2=2) / 3.0
         s_dev = sig + pressure[:, None, None] * np.eye(3)
-        vm = np.sqrt(1.5 * np.sum(s_dev * s_dev, axis=(1, 2)))
+        scale = np.max(np.abs(s_dev), axis=(1, 2))
+        safe = np.where(scale > 0.0, scale, 1.0)
+        s_scaled = s_dev / safe[:, None, None]
+        vm = np.where(scale > 0.0, scale * np.sqrt(1.5 * np.sum(s_scaled * s_scaled, axis=(1, 2))), 0.0)
         fields = {"von_mises": vm, "pressure": pressure, "active": block_state.active.numpy()}
         if block_state.n_state >= 1:
             fields["eff_plastic_strain"] = block_state.state.numpy()[:, 0].astype(np.float64)

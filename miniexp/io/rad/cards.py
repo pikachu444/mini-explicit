@@ -19,7 +19,7 @@ from typing import Container, List, Mapping, Optional, Sequence, Tuple, cast
 from miniexp.model import _check_int32_id
 
 
-def _parse_float(token: str, default: float = 0.0, *, ctx: str = "") -> float:
+def _parse_float(token: str, default: float = 0.0, *, ctx: str = "", allow_underflow: bool = False) -> float:
     t = token.strip()
     if not t:
         return default
@@ -31,7 +31,8 @@ def _parse_float(token: str, default: float = 0.0, *, ctx: str = "") -> float:
         raise ValueError(f"Invalid float token {token!r}{f' in {ctx}' if ctx else ''}") from exc
     if not math.isfinite(val):
         raise ValueError(f"Non-finite float value {token!r}{f' in {ctx}' if ctx else ''}")
-    if val == 0.0 and re.search(r"[1-9]", re.split(r"[eEdD]", t, maxsplit=1)[0]):
+    if (not allow_underflow and val == 0.0
+            and re.search(r"[1-9]", re.split(r"[eEdD]", t, maxsplit=1)[0])):
         raise ValueError(f"Float literal underflowed to zero: {token!r}{f' in {ctx}' if ctx else ''}")
     return val
 
@@ -59,7 +60,10 @@ def _valid_number(token: str, kind: str) -> bool:
     if not token.strip() or kind == "blank":
         return False
     try:
-        (_parse_int if kind == "i" else _parse_float)(token)
+        if kind == "i":
+            _parse_int(token)
+        else:
+            _parse_float(token, allow_underflow=True)
     except ValueError:
         return False
     return True
@@ -78,9 +82,10 @@ def _fixed_fields(
     packed = False
     crowded = next((i for i, field in enumerate(fields) if len(field.split()) > 1), None)
     free = crowded is not None
-    # A crowded suffix cannot turn a positional row with omitted columns
-    # into a free row. Doing so would shift the preceding flags to the left.
-    if crowded is not None and any(not field.strip() for field in fields[:crowded]):
+    # A crowded suffix cannot turn a positional row with omitted internal columns
+    # into a free row. Leading indentation on a pure free-format row is allowed.
+    if (crowded is not None and any(field.strip() for field in fields[:crowded])
+            and any(not field.strip() for field in fields[:crowded])):
         raise ValueError(f"Malformed or mixed-width fixed-format row in {ctx}: {s!r}")
     all_int_shifted = (not free and len(s) > total_width and len(matches) == len(specs)
                        and sum(1 for m in matches if m.start() >= total_width) == 1
@@ -103,6 +108,8 @@ def _fixed_fields(
                 if complete and "0" <= s[end] <= "9":
                     raise ValueError(f"Unexpected trailing fields in {ctx}: {s!r}")
                 if (left == "f" and _valid_number(token, "f")
+                        and not s[match.end():].strip()
+                        and not (any(f.strip() for f in fields[:k]) and any(not f.strip() for f in fields[:k]))
                         and (not complete or s[end] in "eEdD.")):
                     free = True
                 continue

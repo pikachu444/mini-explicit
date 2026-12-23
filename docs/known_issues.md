@@ -192,3 +192,22 @@ Recognize exact equal-ordinate interpolation (`y1 == y0`) and preserve its prove
 - **Locations**: `miniexp/solver.py:56`, `miniexp/model.py` (`877` lines vs `<= 800`-line target)
 - **Description**: `solver.py` imports `EnergyHistory` and `VtkWriter` upward from `miniexp/io/vtk.py`, breaking the strict one-way dependency order in `AGENTS.md` §2. `model.py` has grown to `877` lines as M3 constitutive laws and failure definitions were added.
 - **Planned resolution**: Address in Phase C guided by `fem-architecture-advisor` review before starting M4 (`tet4`).
+
+---
+
+## M4-B01 — `float32` transcendental (`pow`/`log`) 1-ULP CPU/CUDA difference near failure threshold
+
+- **Severity**: High (irreversible boundary sensitivity in `float32` only; user-selected precision trade-off)
+- **Locations**: `miniexp/materials/law02_johnson_cook.py:90-98`, `miniexp/materials/failure.py:103-108`
+- **Root cause**: `wp.set_module_options({"fuse_fp": False})` eliminates FMA contraction differences (0/180,000 disagreements on fixed-exponent cases and 0/60,000 on `H01` orientations). However, IEEE-754 does not require bit-identical `pow`/`log` between CPU `libm` and CUDA `libdevice`, so a 1-ULP difference in `float32` can flip `eps_p >= eps_max` for elements sitting directly on the deletion boundary.
+- **Minimal reproduction** (M4 Round 2 Audit `scratch/audit_m4_r2.md`):
+
+```python
+mat = JohnsonCookMaterial(1, "steel", 7800., E=2e11, A=2e8, B=1e9, n=.318, eps_max=.003)
+m = _solid(mat=mat)
+m.add_inivel([3], vz=6848.166015625)
+m.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
+```
+
+  In `float32`: CPU gives `ep=0.002999999793` (`active=1`, `mass=1300 kg`), CUDA gives `ep=0.003000000026` (`active=0`, `mass=0 kg`). Same class affects `hex8` (357/150,000 randomized boundary cases) and `tet4` (369/150,000).
+- **Decision**: Per precision-mode contract, `float32` stays pure single precision for speed rather than mixing `float64` transcendental promotion into constitutive laws. Use the default `float64` mode when maximum numerical precision is required.

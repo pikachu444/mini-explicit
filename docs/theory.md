@@ -232,10 +232,11 @@ $$
 
   12개 자유도가 6개 강체 모드와 6개 상수 변형률 모드로 정확히 대응되므로 **hourglass 모드가 0개**입니다(`hg_state` 및 `energy_buf[1]` 없음). 집중 질량은 $m_n = \frac{1}{4}\rho V_0$이며, 강체 평행이동 시 `float32` 소거 오차를 막기 위해 상대속도 구배 $\mathbf{L} = \sum_{k=1}^3 (\mathbf{v}_k - \mathbf{v}_0) \otimes \mathbf{B}_k$를 사용합니다.
 - **정밀도 결정성 (`fuse_fp: False`) 및 안전 가드**: CPU(LLVM)와 CUDA(NVRTC) 간 FMA 수축 차이로 인한 임계 삭제·행렬식 불일치를 제거하기 위해 모든 Warp 모듈에서 `fuse_fp: False`를 사용합니다. Shewchuk(1997) 1차 부호 필터(`4*eps = 8u`)와 전 성분 유한성 검사, 스케일드 노름 `inv_l` 계산을 통해 오버플로/`NaN` 유출을 차단합니다.
-- **현재 밀도 기반 Courant 한계 및 체적 잠김**:
+- **현재 밀도 및 기하 강성 기반 Courant 한계와 체적 잠김**:
 
 $$
-c_{\text{cur}} = \max\!\left(c_{\text{dil}},\;\sqrt{\frac{2G}{\rho_0}}\right)\sqrt{\frac{V}{V_0}}, \qquad
+c_{\text{base}} = \max\!\left(c_{\text{dil}},\;\sqrt{\frac{2G}{\rho_0}}\right), \qquad
+c_{\text{cur}} = \sqrt{c_{\text{base}}^2 + \frac{\|\boldsymbol{\sigma}\|_F}{\rho_0}}\sqrt{\frac{V}{V_0}}, \qquad
 L_c = h_{\text{bv}} = \frac{1}{\sqrt{\sum_{a=0}^{3}\|\mathbf{B}_a\|^2}}, \qquad
 \Delta t_c = \frac{\mathrm{CFL}}{c_{\text{eff}} / L_c}
 $$

@@ -810,7 +810,10 @@ class Hex8Handler:
         s_dev[:, 0, 0] += pressure
         s_dev[:, 1, 1] += pressure
         s_dev[:, 2, 2] += pressure
-        vm = np.sqrt(np.maximum(0.0, 1.5 * np.sum(s_dev * s_dev, axis=(1, 2))))
+        scale = np.max(np.abs(s_dev), axis=(1, 2))
+        safe = np.where(scale > 0.0, scale, 1.0)
+        s_scaled = s_dev / safe[:, None, None]
+        vm = np.where(scale > 0.0, scale * np.sqrt(1.5 * np.sum(s_scaled * s_scaled, axis=(1, 2))), 0.0)
         fields: Dict[str, np.ndarray] = {
             "von_mises": vm,
             "pressure": pressure,
