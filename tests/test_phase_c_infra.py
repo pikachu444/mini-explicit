@@ -419,8 +419,17 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
         for prec_name in ("float64", "float32"):
             prec = get_precision(prec_name)
             for fail_type in (None, "none", "fail_plastic_strain", "fail_johnson_cook"):
-                for law_type in ("law01_elastic", "law34_viscoelastic"):
+                for law_type in ("law01_elastic", "law34_viscoelastic", "law70_foam"):
                     blk = _make_block(elem_type, law_type, fail_type)
+                    if law_type == "law70_foam":
+                        from miniexp.model import TabulatedFoamMaterial
+                        blk.materials = {
+                            1: TabulatedFoamMaterial(
+                                1, "f", 100.0, E0=1e6, nu=0.0,
+                                load_curve=(np.array([0.0, 0.5]), np.array([0.0, 1e5])),
+                                unload_curve=(np.array([0.0, 0.5]), np.array([0.0, 5e4])),
+                            )
+                        }
                     assert _default_block_bytes(blk, prec_name) == handler.estimate_block_bytes(blk, prec)
 
         bad_law = _make_block(elem_type, "law99_unknown", None)

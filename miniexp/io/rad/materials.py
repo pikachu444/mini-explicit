@@ -34,8 +34,8 @@ from typing import TYPE_CHECKING, List
 
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial,
-    MAX_PRONY_TERMS, Model, TabulatedPlasticMaterial, ViscoelasticMaterial,
-    ZerilliArmstrongMaterial, _check_int32_id,
+    MAX_PRONY_TERMS, Model, TabulatedFoamMaterial, TabulatedPlasticMaterial,
+    ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
 
@@ -319,6 +319,106 @@ def _parse_visc_prony(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         if ki > 0.0:
             prony_bulk.append((ki, bki))
     st.visc_prony_raw.append(_PendingViscProny(mid, prony_shear, prony_bulk, ctx))
+
+
+@dataclass
+class _PendingLaw70:
+    """Deferred /MAT/LAW70 curve resolution (curves may appear after the material card)."""
+
+    material: TabulatedFoamMaterial
+    load_fid: int
+    load_scale: float
+    unload_fid: int
+    unload_scale: float
+    ctx: str
+
+    def resolve(self, model: Model) -> None:
+        if self.load_fid not in model.curves:
+            raise KeyError(f"{self.ctx}: Undefined load curve ID={self.load_fid}")
+        lc = model.curves[self.load_fid]
+        self.material.load_curve = (lc.x.copy(), lc.y * self.load_scale)
+        if self.unload_fid > 0:
+            if self.unload_fid not in model.curves:
+                raise KeyError(f"{self.ctx}: Undefined unload curve ID={self.unload_fid}")
+            uc = model.curves[self.unload_fid]
+            self.material.unload_curve = (uc.x.copy(), uc.y * self.unload_scale)
+        model.add_material(self.material)
+
+
+def _parse_mat_law70(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    if len(lines) < 5:
+        raise ValueError(f"Incomplete material in {ctx}")
+    mid, name, rho = _material_header(hdr, lines, ctx)
+    E0, nu, E_max, eps_max, itens = _parse_mixed_row(
+        lines[2], [_F, _F, _F, _F, _I], ctx=ctx, required=2
+    )
+    # Card 3 column 2 is Israte in OpenCourant (hm_read_mat70.F); any nonzero value is rejected.
+    fcut, israte, nload, nunload, iflag, shape, hys = _parse_mixed_row(
+        lines[3], [_F, _I, _I, _I, _I, _F, _F], ctx=ctx, required=3
+    )
+    if rho <= 0.0 or E0 <= 0.0 or not (0.0 <= nu < 0.5):
+        raise ValueError(f"Invalid rho/E0/nu ({rho}, {E0}, {nu}) in {ctx}")
+    if E_max < 0.0 or eps_max < 0.0:
+        raise ValueError(f"Negative E_max/EPS_max in {ctx}")
+    if shape < 0.0:
+        raise ValueError(f"Negative Shape={shape} in {ctx}")
+    if hys < 0.0 or hys > 1.0:
+        raise ValueError(f"Invalid Hys={hys} (expected 0 or in (0, 1]) in {ctx}")
+    if itens != 0 or fcut != 0.0 or israte != 0:
+        raise ValueError(f"Unsupported Itens/F_cut/Israte ({itens}, {fcut}, {israte}) in {ctx}")
+    if nload != 1 or nunload not in (0, 1):
+        raise ValueError(
+            f"Unsupported Nload={nload}/Nunload={nunload} (supported: Nload=1, Nunload in 0/1) in {ctx}"
+        )
+    if iflag not in (0, 1, 2, 3, 4):
+        raise ValueError(f"Unsupported Iflag={iflag} in {ctx}")
+    if iflag in (1, 2) and nunload == 0:
+        raise ValueError(f"Iflag={iflag} requires Nunload=1 in {ctx}")
+    expected_cards = 5 + nunload
+    _check_cards(lines, expected_cards, expected_cards, ctx)
+
+    load_fid, _rate_l, load_scale = _parse_mixed_row(
+        lines[4], [_I, _F, _F], ctx=ctx, required=1
+    )
+    _check_int32_id(load_fid, "funcID_load", ctx)
+    if load_fid <= 0:
+        raise ValueError(f"Expected positive loading curve ID in {ctx}")
+    if load_scale < 0.0:
+        raise ValueError(f"Negative load curve scale={load_scale} in {ctx}")
+    unload_fid = 0
+    unload_scale = 1.0
+    if nunload == 1:
+        unload_fid, _rate_u, unload_scale = _parse_mixed_row(
+            lines[5], [_I, _F, _F], ctx=ctx, required=1
+        )
+        _check_int32_id(unload_fid, "funcID_unload", ctx)
+        if unload_fid <= 0:
+            raise ValueError(f"Expected positive unloading curve ID in {ctx}")
+        if unload_scale < 0.0:
+            raise ValueError(f"Negative unload curve scale={unload_scale} in {ctx}")
+    mat = TabulatedFoamMaterial(
+        mat_id=mid,
+        name=name,
+        rho=rho,
+        E0=E0,
+        nu=nu,
+        E_max=E_max,
+        eps_max=1.0 if eps_max == 0.0 else eps_max,
+        iflag=int(iflag),
+        shape=1.0 if shape == 0.0 else shape,
+        hys=1.0 if hys == 0.0 else hys,
+    )
+    st.law70_raw.append(
+        _PendingLaw70(
+            mat,
+            int(load_fid),
+            1.0 if load_scale == 0.0 else load_scale,
+            int(unload_fid),
+            1.0 if unload_scale == 0.0 else unload_scale,
+            ctx,
+        )
+    )
 
 
 def _parse_fail_johnson(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:

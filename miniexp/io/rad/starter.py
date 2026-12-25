@@ -22,17 +22,17 @@ import numpy as np
 from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial, Model, Part,
-    SolidProperty, TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
-    _check_int32_id,
+    SolidProperty, TabulatedFoamMaterial, TabulatedPlasticMaterial, ViscoelasticMaterial,
+    ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import (
     _parse_id, _parse_id_list_lines, _parse_int, _parse_mixed_row, _parse_node_line,
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
 from .materials import (
-    _PendingLaw36, _PendingViscProny, _parse_fail_johnson, _parse_funct, _parse_mat_law1,
-    _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law44, _parse_mat_plas_zeril,
-    _parse_visc_prony, _reject_zeril_filter,
+    _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct, _parse_mat_law1,
+    _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law44, _parse_mat_law70,
+    _parse_mat_plas_zeril, _parse_visc_prony, _reject_zeril_filter,
 )
 
 
@@ -54,6 +54,7 @@ class _RadState:
         default_factory=list
     )
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
+    law70_raw: List[_PendingLaw70] = field(default_factory=list)
     visc_prony_raw: List[_PendingViscProny] = field(default_factory=list)
 
     def _ctx(self, hdr: List[str], lineno: int) -> str:
@@ -285,6 +286,8 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "MAT/PLAS_TAB": _parse_mat_law36,
     "MAT/LAW44": _parse_mat_law44,
     "MAT/COWPER": _parse_mat_law44,
+    "MAT/LAW70": _parse_mat_law70,
+    "MAT/FOAM_TAB": _parse_mat_law70,
     "VISC/PRONY": _parse_visc_prony,
     "FAIL/JOHNSON": _parse_fail_johnson,
     "GRNOD": _parse_grnod,
@@ -345,6 +348,15 @@ def _apply_unit_scale(st: _RadState) -> None:
         elif isinstance(mat, TabulatedPlasticMaterial):
             mat.E *= f_sig
             mat.curves = [(r * f_rate, x, y * f_sig) for r, x, y in mat.curves]
+        elif isinstance(mat, TabulatedFoamMaterial):
+            mat.E0 *= f_sig
+            mat.E_max *= f_sig
+            if mat.load_curve is not None:
+                lx, ly = mat.load_curve
+                mat.load_curve = (lx, ly * f_sig)
+            if mat.unload_curve is not None:
+                ux, uy = mat.unload_curve
+                mat.unload_curve = (ux, uy * f_sig)
         elif isinstance(mat, ViscoelasticMaterial):
             mat.K_inf *= f_sig
             mat.G_inf *= f_sig
@@ -366,6 +378,8 @@ def _resolve_starter(st: _RadState) -> Model:
 
     for pending in st.law36_raw:
         pending.resolve(model)
+    for pending_f in st.law70_raw:
+        pending_f.resolve(model)
     seen_visc: set[int] = set()
     for pending_v in st.visc_prony_raw:
         if pending_v.mat_id in seen_visc:

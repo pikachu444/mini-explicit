@@ -372,9 +372,11 @@ class Model:
 
     def _resolve_material_failure(self, mat: Material) -> Optional[FailureModel]:
         explicit = self.failures.get(mat.mat_id)
-        eps_max = float(getattr(mat, "eps_max", 0.0))
         if explicit is not None:
             return explicit
+        if LAW_PLASTIC_STATE_COLS.get(mat.law_type, 0) <= 0:
+            return None
+        eps_max = float(getattr(mat, "eps_max", 0.0))
         if isinstance(mat, TabulatedPlasticMaterial):
             zero = _law36_zero_crossing(mat)
             if zero is not None and zero > 0.0:
@@ -465,13 +467,14 @@ class Model:
             if (mid in self.failures and isinstance(mat, TabulatedPlasticMaterial)
                     and _law36_zero_crossing(mat) is not None):
                 raise ValueError(f"LAW36 material {mid} has both a curve zero crossing and explicit failure")
-            eps_max = float(getattr(mat, "eps_max", 0.0))
-            if not math.isfinite(eps_max) or eps_max < 0.0:
-                raise ValueError(f"Material {mid} eps_max must be finite and >= 0, got {eps_max}")
-            if mid in self.failures and eps_max > 0.0:
-                raise ValueError(
-                    f"Material {mid} defines both an explicit failure model and mat.eps_max={eps_max}"
-                )
+            if LAW_PLASTIC_STATE_COLS.get(mat.law_type, 0) > 0:
+                eps_max = float(getattr(mat, "eps_max", 0.0))
+                if not math.isfinite(eps_max) or eps_max < 0.0:
+                    raise ValueError(f"Material {mid} eps_max must be finite and >= 0, got {eps_max}")
+                if mid in self.failures and eps_max > 0.0:
+                    raise ValueError(
+                        f"Material {mid} defines both an explicit failure model and mat.eps_max={eps_max}"
+                    )
 
         for mid, fm in self.failures.items():
             if mid not in self.materials:

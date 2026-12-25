@@ -133,6 +133,13 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
         if curves:
             n_pts = sum(len(c[1]) for c in curves)
             total += (2 * n_pts + len(curves) * 4) * fsize + len(curves) * 16
+        load_curve = getattr(mat, "load_curve", None)
+        if load_curve is not None:
+            n_pts = len(load_curve[0])
+            unload_curve = getattr(mat, "unload_curve", None)
+            if unload_curve is not None:
+                n_pts += len(unload_curve[0])
+            total += 2 * n_pts * fsize + 4
     return int(total)
 
 

@@ -25,6 +25,7 @@ LAW_STATE_COLS: Dict[str, int] = {
     "law34_viscoelastic": MAX_PRONY_TERMS * PRONY_STATE_PER_TERM,
     "law36_plas_tab": 3,
     "law44_cowper_symonds": 3,
+    "law70_foam": 14,
 }
 
 LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
@@ -34,6 +35,7 @@ LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
     "law34_viscoelastic": 0,
     "law36_plas_tab": 3,
     "law44_cowper_symonds": 3,
+    "law70_foam": 0,
 }
 
 FAILURE_STATE_COLS: Dict[str, int] = {
@@ -228,6 +230,24 @@ class ViscoelasticMaterial(Material):
         gv = G0 - G_inf
         shear = [(gv, beta)] if gv > 0.0 else []
         return cls(mat_id=mat_id, name=name, rho=rho, K_inf=K, G_inf=G_inf, prony_shear=shear)
+
+
+@dataclass
+class TabulatedFoamMaterial(Material):
+    """Tabulated compressible foam with unloading/hysteresis (OpenCourant LAW70 / /MAT/FOAM_TAB)."""
+
+    E0: float = 0.0
+    nu: float = 0.0
+    E_max: float = 0.0
+    eps_max: float = 1.0
+    load_curve: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    unload_curve: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    iflag: int = 0
+    shape: float = 1.0
+    hys: float = 1.0
+
+    def __post_init__(self) -> None:
+        self.law_type = "law70_foam"
 
 
 @dataclass
