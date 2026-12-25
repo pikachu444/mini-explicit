@@ -69,7 +69,6 @@ def get_element_handler(elem_type: str) -> ElementHandler:
 
 def _load_default_handlers() -> None:
     global _LOADED_DEFAULTS
-    _LOADED_DEFAULTS = True
     try:
         from miniexp.elements.hex8 import Hex8Handler
     except ModuleNotFoundError as exc:
@@ -81,3 +80,4 @@ def _load_default_handlers() -> None:
     from miniexp.elements.tet4 import Tet4Handler
 
     register_element_handler(Tet4Handler())
+    _LOADED_DEFAULTS = True

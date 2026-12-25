@@ -35,7 +35,6 @@ and impulse depend on wall ordering. Simultaneous multi-wall LCP projection is
 outside the current M1 scope.
 """
 
-from itertools import combinations
 import functools
 from typing import Any, Optional
 

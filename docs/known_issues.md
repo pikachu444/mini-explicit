@@ -16,7 +16,7 @@ Before freezing M3, the full test suite and native cross-checks passed:
   - `LAW2_cap (ICC=1)`: IE `0.010%` / mean nominal stress `0.359%`
 - **R6 Regression Sweeps**: `2,886/2,886` historical parser mutations (0 silent changes), `1,152/1,152` compiled constitutive sweeps (CPU+CUDA, fp32+fp64), `104/104` historical LAW36 hidden crossings (safe status 4), `404/404` coincident-knot probes (safe status 4), `20,000` scaled-product reconstructions exact (`R5-L01` fixed), `1,800/1,800` endpoint probes (`R4-M01` fixed).
 
-The four items below (`R6-H01`, `R6-H02`, `R6-H03`, `R6-M01`) are synthetic adversarial variants outside standard decks and historical regressions. They are documented here instead of pursuing an open-ended single-exemption ratchet, and `R2-L01` is scheduled for cleanup before M4.
+The four items below (`R6-H01`, `R6-H02`, `R6-H03`, `R6-M01`) are synthetic adversarial variants outside standard decks and historical regressions. They are documented here instead of pursuing an open-ended single-exemption ratchet. `R2-L01` was resolved in Phase C (`7fcb27f`).
 
 ---
 
@@ -186,12 +186,12 @@ Recognize exact equal-ordinate interpolation (`y1 == y0`) and preserve its prove
 
 ---
 
-## R2-L01 — Upward `solver.py -> io.vtk` import and `model.py` file size (Deferred to Phase C)
+## R2-L01 — Upward `solver.py -> io.vtk` import and `model.py` file size (Resolved in Phase C `7fcb27f`)
 
+- **Status**: Resolved in Phase C (`7fcb27f`)
 - **Severity**: Low (architecture & maintainability debt)
-- **Locations**: `miniexp/solver.py:56`, `miniexp/model.py` (`877` lines vs `<= 800`-line target)
-- **Description**: `solver.py` imports `EnergyHistory` and `VtkWriter` upward from `miniexp/io/vtk.py`, breaking the strict one-way dependency order in `AGENTS.md` §2. `model.py` has grown to `877` lines as M3 constitutive laws and failure definitions were added.
-- **Planned resolution**: Address in Phase C guided by `fem-architecture-advisor` review before starting M4 (`tet4`).
+- **Original locations**: `miniexp/solver.py:56`, `miniexp/model.py` (`877` lines vs `<= 800`-line target)
+- **Resolution**: Split `miniexp/model.py` into the Warp-free `miniexp/model/` package (`core.py`, `entities.py`, `materials.py`, `history.py`), replaced direct `io.vtk` imports in `solver.py` with the injected `OutputSink` protocol, and enforced one-way layering via AST tests in `tests/test_phase_c_infra.py`.
 
 ---
 

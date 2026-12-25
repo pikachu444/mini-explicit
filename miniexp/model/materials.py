@@ -23,6 +23,12 @@ LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
     "law44_cowper_symonds": 3,
 }
 
+FAILURE_STATE_COLS: Dict[str, int] = {
+    "none": 0,
+    "fail_plastic_strain": 1,
+    "fail_johnson_cook": 1,
+}
+
 
 def _rate_mode_code(mode: str) -> int:
     """Internal rate selectors. Native VP flags are translated by the reader."""

@@ -28,7 +28,7 @@ import warnings
 
 from miniexp.model.core import Model
 from miniexp.model.entities import ELEM_NODE_COUNTS, ElementBlock
-from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
+from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
 _DATACENTER_GPU_TOKENS = ("a100", "h100", "h200", "v100", "p100", "b100", "b200", "gh200", "tesla")
@@ -99,8 +99,21 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     fsize = 8 if precision_name == "float64" else 4
     n_elem = int(block.conn.shape[0])
     npe = ELEM_NODE_COUNTS.get(block.elem_type, int(block.conn.shape[1]) if block.conn.ndim == 2 else 8)
-    n_state = LAW_PLASTIC_STATE_COLS.get(block.law_type, 0)
-    n_fail = {"fail_plastic_strain": 1, "fail_johnson_cook": 1}.get(block.failure_type or "", 0)
+    if block.law_type not in LAW_PLASTIC_STATE_COLS:
+        raise KeyError(
+            f"Unsupported material law {block.law_type!r}. "
+            f"Available: {sorted(LAW_PLASTIC_STATE_COLS)}"
+        )
+    n_state = LAW_PLASTIC_STATE_COLS[block.law_type]
+    if block.failure_type is None:
+        n_fail = 0
+    elif block.failure_type not in FAILURE_STATE_COLS:
+        raise KeyError(
+            f"Unsupported failure model {block.failure_type!r}. "
+            f"Available: {sorted(FAILURE_STATE_COLS)}"
+        )
+    else:
+        n_fail = FAILURE_STATE_COLS[block.failure_type]
     hg_cols = 12 if block.elem_type == "hex8" else 0
     per_elem = (
         npe * 4  # conn
@@ -113,7 +126,8 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     )
     total = n_elem * per_elem
     total += len(block.materials) * (32 * fsize + 8)
-    total += len(block.properties) * (5 * fsize)
+    prop_floats = 3 if block.elem_type == "tet4" else 5
+    total += len(block.properties) * (prop_floats * fsize)
     for mat in block.materials.values():
         curves = getattr(mat, "curves", None)
         if curves:

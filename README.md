@@ -48,7 +48,7 @@ $env:MINIEXP_PRECISION="float32"
   - `LAW1` (`/MAT/LAW1`, `/MAT/ELAST`): 등방성 선형 탄성
   - `LAW2` (`/MAT/LAW2`, `/MAT/PLAS_JOHNS`): Johnson-Cook 탄소성 (`ICC=1/2`, `sigma_max`, `rate_mode`)
   - `PLAS_ZERIL` (`/MAT/PLAS_ZERIL`): 등온 BCC Zerilli-Armstrong (`.rad`에서는 필터링 제약으로 `C1*C4=0`만 허용, Python API에서 비필터 다중 조합 가능)
-  - `LAW36` (`/MAT/LAW36`, `/MAT/PLAS_TAB`): 구간 선형 테이블 탄소성 (`.rad`는 단일 커브, Python API는 다중 변형률 속도 커브 및 선형/로그 보간 지원)
+  - `LAW36` (`/MAT/LAW36`, `/MAT/PLAS_TAB`): 구간 선형 테이블 탄소성 (`.rad`는 단일 커브, Python API는 다중 변형률 속도 커브 및 선형/로그 보간 지원; ⚠️ 인위적 극단 입력(`synthetic adversarial`) 케이스 `R6-H02`/`R6-H03`/`R6-M01`은 `float64`에서도 재현 가능 — [docs/known_issues.md](docs/known_issues.md) 참조, 검증된 표준 덱 범위에서만 사용 권장)
   - `LAW44` (`/MAT/LAW44`, `/MAT/COWPER`): Cowper-Symonds 속도 의존 탄소성
 - **조합 가능 파손 및 요소 삭제 (Composable Failure)**:
   - `PlasticStrainFailure` (`eps_max` 및 `LAW36` 정적 커브 영점 교차 자동 유도)
@@ -57,7 +57,7 @@ $env:MINIEXP_PRECISION="float32"
 - **요소 정식화 (`miniexp/elements/`)**:
   - `hex8` (`/BRICK`): 1점 감차적분 + Hughes-Winget Jaumann + combined FB hourglass (`Isolid=1, 24`)
   - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
-- **결정적 부동소수점 (`fuse_fp: False`)**: 전체 13개 Warp 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
+- **결정적 부동소수점 (`fuse_fp: False`)**: 모든 Warp 커널/함수 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
   - `Isolid=24` (`miniexp`의 1점 적분 + **combined FB 점성/강성 hourglass 근사**로 매핑 — 진성 Radioss HEPH 정식화가 아니며, 진성 HEPH는 Phase 5 이후 선택 과제로 분리)

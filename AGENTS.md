@@ -41,6 +41,7 @@ Lower layers must never import higher layers.
 ## 3. Warp Kernel & Numerical Invariants
 
 - **NEVER use `from __future__ import annotations`** in any module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` (breaks Warp closure resolution).
+- **Disable FMA contraction (`wp.set_module_options({"fuse_fp": False})`)** at module level in every module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` to prevent CPU/CUDA FMA divergence (enforced by AST tests in `tests/test_phase_c_infra.py`).
 - **Dual precision (`float32` / `float64`)**: Build kernels via `Precision` factory types (`prec.wp_float`, `prec.wp_vec3`, `prec.wp_mat33`). Promote operands to `wp.float64` **before** dot products and atomic adds for all global accumulators (`energy_buf`, `ke_buf`, `mom_buf`, wall reaction impulses).
 - **Units & sign conventions**:
   - Follows commercial OpenRadioss/LS-DYNA unit policy: any consistent `(mass, length, time)` system (`in_units == work_units`, e.g., `kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms`) runs with identity scaling. When `in_units != work_units`, `miniexp/io/units.py` converts Starter cards from `in_units` to `work_units` at parse time while Engine cards stay in `work_units`. Ambiguous (`ton`), wrong-case (`KG`), or unknown tokens raise `ValueError`.

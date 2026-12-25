@@ -752,9 +752,9 @@ def test_mixed_vtu_and_memory(tmp_path: Path, device: str) -> None:
         tet_bytes = get_element_handler("tet4").estimate_block_bytes(blocks[1], prec)
         assert tet_bytes == 40 + 11*size + 32*size + 8 + 3*size
         expected = tet_bytes + get_element_handler("hex8").estimate_block_bytes(blocks[0], prec)
-        # The Warp-free fallback reserves five property scalars for every
-        # solid. Solver's handler-aware plan reserves exactly three for tet4.
-        assert estimate_model_memory(m, blocks, name).element_bytes == expected + 2*size
+        # Both Warp-free fallback and handler-aware plan reserve three property
+        # scalars for tet4 and five for hex8.
+        assert estimate_model_memory(m, blocks, name).element_bytes == expected
         if name == solver.prec.name:
             assert solver.resource_plan.estimate.element_bytes == expected
 

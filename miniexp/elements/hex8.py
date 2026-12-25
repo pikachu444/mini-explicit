@@ -610,10 +610,23 @@ class Hex8Handler:
         """Estimate device buffer bytes for a Hex8 element block before allocation."""
         n_elem = int(block.conn.shape[0])
         fsize = 8 if prec.name == "float64" else 4
-        from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
+        from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
 
-        n_state = LAW_PLASTIC_STATE_COLS.get(block.law_type, 0)
-        n_fail = {"fail_plastic_strain": 1, "fail_johnson_cook": 1}.get(block.failure_type or "", 0)
+        if block.law_type not in LAW_PLASTIC_STATE_COLS:
+            raise KeyError(
+                f"Unsupported material law {block.law_type!r}. "
+                f"Available: {sorted(LAW_PLASTIC_STATE_COLS)}"
+            )
+        n_state = LAW_PLASTIC_STATE_COLS[block.law_type]
+        if block.failure_type is None:
+            n_fail = 0
+        elif block.failure_type not in FAILURE_STATE_COLS:
+            raise KeyError(
+                f"Unsupported failure model {block.failure_type!r}. "
+                f"Available: {sorted(FAILURE_STATE_COLS)}"
+            )
+        else:
+            n_fail = FAILURE_STATE_COLS[block.failure_type]
         per_elem = (
             8 * 4  # conn (int32)
             + 4  # elem_ids (int32)

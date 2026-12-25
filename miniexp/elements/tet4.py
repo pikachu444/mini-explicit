@@ -31,7 +31,7 @@ wp.set_module_options({"fuse_fp": False})
 from miniexp.materials import get_material_spec
 from miniexp.materials.failure import get_failure_spec
 from miniexp.model import ElementBlock, SolidProperty, _validate_failure_state_cols
-from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
+from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
 from miniexp.precision import Precision, get_precision
 
 
@@ -368,8 +368,21 @@ class Tet4Handler:
 
     def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
         fsize = np.dtype(prec.np_float).itemsize
-        n_state = LAW_PLASTIC_STATE_COLS.get(block.law_type, 0)
-        n_fail = int(block.failure_type in ("fail_plastic_strain", "fail_johnson_cook"))
+        if block.law_type not in LAW_PLASTIC_STATE_COLS:
+            raise KeyError(
+                f"Unsupported material law {block.law_type!r}. "
+                f"Available: {sorted(LAW_PLASTIC_STATE_COLS)}"
+            )
+        n_state = LAW_PLASTIC_STATE_COLS[block.law_type]
+        if block.failure_type is None:
+            n_fail = 0
+        elif block.failure_type not in FAILURE_STATE_COLS:
+            raise KeyError(
+                f"Unsupported failure model {block.failure_type!r}. "
+                f"Available: {sorted(FAILURE_STATE_COLS)}"
+            )
+        else:
+            n_fail = FAILURE_STATE_COLS[block.failure_type]
         # Four node indices, three IDs/indices, active flag and float64 volume.
         per_elem = 8 * 4 + 8 + (9 + max(1, n_state) + max(1, n_fail)) * fsize
         total = len(block.conn) * per_elem + len(block.properties) * 3 * fsize

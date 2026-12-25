@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
@@ -312,3 +313,176 @@ def test_phase_c_commercial_unit_invariance(tmp_path: Path) -> None:
             assert np.max(np.abs(cur[3] - ref[3])) <= 1e-11
             assert np.max(np.abs(cur[4] - ref[4])) <= 1e-11
             assert abs(cur[5] - ref[5]) <= 1e-11 * max(1.0, abs(ref[5]))
+
+
+def _is_warp_decorator(dec: ast.expr) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    return (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "wp"
+        and target.attr in ("kernel", "func", "struct")
+    )
+
+
+def _has_fuse_fp_false(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+            continue
+        call = node.value
+        if (
+            isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "wp"
+            and call.func.attr == "set_module_options"
+            and call.args
+            and isinstance(call.args[0], ast.Dict)
+        ):
+            d = call.args[0]
+            for k, v in zip(d.keys, d.values):
+                if (
+                    isinstance(k, ast.Constant)
+                    and k.value == "fuse_fp"
+                    and isinstance(v, ast.Constant)
+                    and v.value is False
+                ):
+                    return True
+    return False
+
+
+def test_warp_module_conventions() -> None:
+    """Enforce AGENTS.md §3: no future annotations and fuse_fp=False in all Warp modules."""
+    warp_modules: List[Path] = []
+    for py in sorted((REPO_ROOT / "miniexp").rglob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        has_warp_def = any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and any(_is_warp_decorator(d) for d in node.decorator_list)
+            for node in ast.walk(tree)
+        )
+        if not has_warp_def:
+            continue
+        warp_modules.append(py)
+        has_future_annotations = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
+        rel = py.relative_to(REPO_ROOT).as_posix()
+        assert not has_future_annotations, f"{rel} must not use 'from __future__ import annotations'"
+        assert _has_fuse_fp_false(tree), f"{rel} must call wp.set_module_options({{'fuse_fp': False}})"
+    assert len(warp_modules) >= 14, f"Expected >= 14 Warp modules, found {len(warp_modules)}"
+
+
+def test_manual_html_in_sync(tmp_path: Path) -> None:
+    """Verify committed docs/manual.html matches fresh output of docs/build_manual.py."""
+    script_path = REPO_ROOT / "docs" / "build_manual.py"
+    spec = importlib.util.spec_from_file_location("build_manual_check", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    generated_path = mod.build_manual(tmp_path / "manual.html")
+    generated = generated_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    committed = (REPO_ROOT / "docs" / "manual.html").read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert generated == committed, "docs/manual.html is out of sync; run docs/build_manual.py"
+
+
+def test_memory_estimator_fail_fast_and_parity() -> None:
+    """Verify unknown law/failure raise KeyError and default estimator matches handlers."""
+    from miniexp.model.entities import ElementBlock
+    from miniexp.precision import get_precision
+    from miniexp.resources import _default_block_bytes
+
+    def _make_block(
+        elem_type: str,
+        law_type: str,
+        failure_type: Optional[str],
+    ) -> ElementBlock:
+        npe = 8 if elem_type == "hex8" else 4
+        return ElementBlock(
+            elem_type=elem_type,
+            law_type=law_type,
+            failure_type=failure_type,
+            conn=np.zeros((2, npe), dtype=np.int32),
+            part_ids=np.ones(2, dtype=np.int32),
+            mat_ids=np.ones(2, dtype=np.int32),
+            prop_ids=np.ones(2, dtype=np.int32),
+            materials={1: ElasticMaterial(mat_id=1, name="el", rho=7800.0, E=2e11, nu=0.3)},
+            properties={1: SolidProperty(prop_id=1, name="s")},
+            elem_ids=np.array([1, 2], dtype=np.int64),
+            failures={},
+        )
+
+    for elem_type in ("hex8", "tet4"):
+        handler = get_element_handler(elem_type)
+        for prec_name in ("float64", "float32"):
+            prec = get_precision(prec_name)
+            for fail_type in (None, "none", "fail_plastic_strain", "fail_johnson_cook"):
+                blk = _make_block(elem_type, "law01_elastic", fail_type)
+                assert _default_block_bytes(blk, prec_name) == handler.estimate_block_bytes(blk, prec)
+
+        bad_law = _make_block(elem_type, "law99_unknown", None)
+        with pytest.raises(KeyError, match="law99_unknown"):
+            _default_block_bytes(bad_law, "float64")
+        with pytest.raises(KeyError, match="law99_unknown"):
+            handler.estimate_block_bytes(bad_law, get_precision("float64"))
+
+        bad_fail = _make_block(elem_type, "law01_elastic", "fail_unknown")
+        with pytest.raises(KeyError, match="fail_unknown"):
+            _default_block_bytes(bad_fail, "float64")
+        with pytest.raises(KeyError, match="fail_unknown"):
+            handler.estimate_block_bytes(bad_fail, get_precision("float64"))
+
+
+def test_state_col_tables_match_registries() -> None:
+    """Verify IR state-column tables stay in exact sync with material/failure specs."""
+    from miniexp.materials import MATERIAL_FACTORIES, get_material_spec
+    from miniexp.materials.failure import FAILURE_FACTORIES, get_failure_spec
+    from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
+    from miniexp.precision import get_precision
+
+    prec = get_precision("float64")
+    assert set(LAW_PLASTIC_STATE_COLS) == set(MATERIAL_FACTORIES)
+    for law_type in MATERIAL_FACTORIES:
+        assert get_material_spec(law_type, prec).n_state == LAW_PLASTIC_STATE_COLS[law_type]
+
+    assert set(FAILURE_STATE_COLS) == set(FAILURE_FACTORIES)
+    for fail_type in FAILURE_FACTORIES:
+        assert get_failure_spec(fail_type, prec).n_fail_state == FAILURE_STATE_COLS[fail_type]
+
+
+def test_element_registry_import_failure_does_not_stick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _LOADED_DEFAULTS stays False if default handler loading fails mid-way.
+
+    By design (fail-fast), subsequent lookups retry loading until all default
+    handlers succeed cleanly.
+    """
+    import builtins
+    import miniexp.elements as elems
+
+    saved_handlers = dict(elems._ELEMENT_HANDLERS)
+    saved_loaded = elems._LOADED_DEFAULTS
+    real_import = builtins.__import__
+
+    def _failing_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "miniexp.elements.tet4":
+            raise RuntimeError("simulated tet4 import failure")
+        return real_import(name, globals, locals, fromlist, level)
+
+    try:
+        elems._ELEMENT_HANDLERS.clear()
+        elems._LOADED_DEFAULTS = False
+        monkeypatch.setattr(builtins, "__import__", _failing_import)
+        with pytest.raises(RuntimeError, match="simulated tet4 import failure"):
+            elems.get_element_handler("tet4")
+        assert elems._LOADED_DEFAULTS is False
+
+        monkeypatch.setattr(builtins, "__import__", real_import)
+        assert elems.get_element_handler("tet4").elem_type == "tet4"
+        assert elems.get_element_handler("hex8").elem_type == "hex8"
+        assert elems._LOADED_DEFAULTS is True
+    finally:
+        elems._ELEMENT_HANDLERS.clear()
+        elems._ELEMENT_HANDLERS.update(saved_handlers)
+        elems._LOADED_DEFAULTS = saved_loaded

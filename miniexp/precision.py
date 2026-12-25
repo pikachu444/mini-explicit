@@ -15,6 +15,8 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+wp.set_module_options({"fuse_fp": False})
+
 
 @dataclass(frozen=True)
 class Precision:
