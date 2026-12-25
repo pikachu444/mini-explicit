@@ -28,11 +28,15 @@ precision.py
 
 ## 2. 모듈 맵 및 메모리 설계
 
-- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR), `entities.py`(`Property`/`SolidProperty`, `ElementBlock`, BC/하중/강체벽), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
-- **`miniexp/solver.py`**: `OutputSink` 프로토콜(`write_frame`, `finalize`)만 알고 있으며, `miniexp/__init__.py`가 `VtkWriter` 기본 팩토리를 등록해 `solver -> io` 역방향 의존을 완전히 제거했습니다.
-- **`miniexp/resources.py`**: 모델 바이트 추정(`estimate_model_memory`)과 OS 가용 RAM 조회(`query_host_memory`)는 Warp 없이 동작합니다. `Solver.__init__`은 `model.build_element_blocks()`를 먼저 호출한 뒤 `plan_execution()`을 실행해 GPU 여유 VRAM(기본 버퍼 `15%`)을 점검합니다.
+- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR + **단일 진실 공급원** `resolve_state_cols()`·`estimate_material_table_bytes()`), `entities.py`(`Property`/`SolidProperty`, `ElementBlock`, BC/하중/강체벽), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
+- **`miniexp/_solver_kernels.py` / `miniexp/solver.py`**: 순수 Warp 절점 커널(`@wp.kernel`)과 호스트 `RESOL` 루프 오케스트레이션을 물리 분리했습니다. `solver.py`는 `@wp.*` 데코레이터 0개를 유지하며 `OutputSink` 프로토콜(`write_frame`, `finalize`)로 `solver -> io` 역방향 의존을 완전히 제거했습니다.
+- **`miniexp/elements/` (커널/호스트 분리)**:
+  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — M6 6-DOF 선택 인자 예약), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`.
+  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`.
+  - 호스트 코드 수정 시 CUDA PTX 캐시가 무효화되지 않습니다(AST 테스트로 강제).
+- **`miniexp/resources.py`**: 모델 바이트 추정(`estimate_model_memory`)과 OS 가용 RAM 조회(`query_host_memory`)는 Warp 없이 동작합니다. `_default_block_bytes`와 요소 핸들러는 `model.materials.estimate_material_table_bytes()`를 공유합니다.
   - **정밀도 비타협 원칙**: `device="auto"`에서 VRAM이 부족하면 `float64`를 유지한 채 CPU RAM으로 폴백하며(`ResourceWarning`), 명시적 `device="cuda:0"` 지정 시에는 즉시 `MemoryError`를 발생시킵니다.
-- **`miniexp/elements/hex8.py`**: 전역 싱글턴 `Hex8Handler`는 상태를 보유하지 않습니다(임시 초기화 좌표 `x0_f64_dev`는 `Solver.__init__`에서 1회만 생성해 공유하고 `assemble_mass` 직후 해제).
+- **`miniexp/io/rad/`**: `cards.py`, `starter.py`(카드 파서), `resolve.py`(전역 참조 해결 & 단위 변환 — 모든 `Pending`은 스케일 전 해결 불변식), `materials.py`(탄성·금속 J2 소성), `materials_nonlinear.py`(M5 `LAW34`/`PRONY`/`LAW70`/`LAW42`/`FAIL/JOHNSON`), `engine.py`.
 - **`miniexp/io/units.py`**: 상용 OpenRadioss/LS-DYNA 단위계 환산표(`unit_code.F` 접두사 + `t`/`tonne`/`in`/`ft`). 모호한 토큰(`ton`, `KG`)은 `ValueError`로 명시 거부합니다.
 
 ---
@@ -40,9 +44,9 @@ precision.py
 ## 3. 30줄 확장 레시피 (Extension Recipes)
 
 ### 3.1 새 구성 방정식 추가
-1. `miniexp/model/materials.py`에 `@dataclass class MyMaterial(Material)` 추가 (`law_type = "lawXX_name"`), `LAW_PLASTIC_STATE_COLS`에 `n_state` 등록.
-2. `miniexp/materials/lawXX_name.py`에 `make_lawXX_spec(prec: Precision) -> MaterialLawSpec` 구현 (`@functools.lru_cache(maxsize=4)`). J2 탄소성이라면 `make_j2_update(prec, Params, eval_yield)`를 재사용합니다.
-3. `miniexp/materials/__init__.py`의 레지스트리에 등록하면 모든 기존 요소 핸들러·파손 기준과 자동 조합됩니다.
+1. `miniexp/model/materials.py`에 `@dataclass class MyMaterial(Material)` 추가 (`law_type = "lawXX_name"`), `LAW_STATE_COLS`·`LAW_PLASTIC_STATE_COLS`(소성 시 `3`, 비소성 `0`) 등록 및 보조 테이블이 있으면 `estimate_material_table_bytes()`에 추가.
+2. `miniexp/materials/lawXX_name.py`에 `make_lawXX_spec(prec: Precision) -> MaterialLawSpec` 구현 (`@functools.lru_cache(maxsize=4)`). J2 탄소성이라면 `make_j2_update(prec, Params, eval_yield)`를 재사용하고 `n_plastic_state=3`을 명시합니다.
+3. `miniexp/materials/__init__.py`의 레지스트리에 등록하면 모든 기존 요소 핸들러·파손 기준과 자동 조합됩니다. (`_common.py` / `resources.py` / `hex8.py` / `tet4.py` 수정 불필요!)
 
 ### 3.2 새 파손 기준 추가
 1. `miniexp/model/materials.py`에 `FailureModel` 하위 데이터클래스 추가, `_validate_failure_state_cols`에 필요 상태 열 수 등록.

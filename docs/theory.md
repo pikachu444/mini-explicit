@@ -373,3 +373,58 @@ $$
 | 1000 | 1331 | `cpu` | `float64` | 0.46 | 0.047 | 854.1 | 0.854 | — |
 | 1000 | 1331 | `cuda:0` | `float32` | 0.29 | 0.018 | 2189.3 | 2.189 | **2.39x** |
 | 1000 | 1331 | `cuda:0` | `float64` | 0.46 | 0.033 | 1220.4 | 1.220 | **1.43x** |
+
+---
+
+## 10. M5 비선형 구성 방정식 (점탄성 · 폼 · 초탄성)
+
+### 10.1 점탄성: `LAW34` (Boltzmann) 및 `/VISC/PRONY`
+
+**대응 원본**: `engine/source/materials/mat/mat034/sigeps34.F`, `engine/source/materials/visc/visc_prony.F`.
+
+장기(평형) 탄성 응답과 최대 $M = 6$개 Maxwell 점성 가지의 편차·체적 과응력($\mathbf{h}_k$, $q_k$)을 분리해 적분합니다.
+
+$$\boldsymbol{\sigma}(t) = K_\infty\,\mathrm{tr}(\boldsymbol{\varepsilon})\,\mathbf{I} + 2 G_\infty\,\mathrm{dev}(\boldsymbol{\varepsilon}) + \sum_{k=1}^{M}\left(\mathbf{h}_k + q_k\,\mathbf{I}\right)$$
+
+중간시점 변형률 속도 $\mathbf{D}$가 일정하다고 가정한 **정확 지수 적분기(exact exponential integrator)** 로 매 스텝 갱신하며, 객관성 유지를 위해 Hughes-Winget 회전 행렬 $\mathbf{Q}$로 $\mathbf{h}_k^{\mathrm{rot}} = \mathbf{Q}\mathbf{h}_k^n\mathbf{Q}^T$를 적용합니다.
+
+$$\mathbf{h}_k^{n+1} = e^{-\beta_k\Delta t}\mathbf{h}_k^{\mathrm{rot}} + 2 G_k \Delta t\,\phi_1(\beta_k\Delta t)\,\mathrm{dev}(\mathbf{D}), \qquad q_k^{n+1} = e^{-\beta_{kk}\Delta t}q_k^n + K_k \Delta t\,\phi_1(\beta_{kk}\Delta t)\,\mathrm{tr}(\mathbf{D})$$
+
+여기서 $\phi_1(x) = (1 - e^{-x})/x$는 정밀도별 임계값(`float64`: $10^{-3}$, `float32`: $0.1$) 미만에서 **4차 Taylor 전개**로 치환해 소거 오차를 방지합니다.
+
+> **OpenCourant 차이점**: OpenCourant는 `/VISC/PRONY`의 점성 응력(`SV1..SV6`) 일을 `INTERNAL ENERGY` 합계에서 제외하지만, `miniexp`는 `midpoint_work`로 전체 Cauchy 응력 일을 적분해 `KE + IE` 에너지 보존을 유지합니다.
+
+### 10.2 테이블형 압축성 폼: `LAW70` (`/MAT/FOAM_TAB`)
+
+**대응 원본**: `engine/source/materials/mat/mat070/sigeps70.F`, `starter/source/materials/mat/mat070/hm_read_mat70.F`.
+
+객관 회전된 전체 변형률 텐서 $\boldsymbol{\varepsilon}^{n+1} = \mathbf{Q}\boldsymbol{\varepsilon}^n\mathbf{Q}^T + \mathbf{D}\Delta t$의 Frobenius 노름 $\varepsilon_t = \|\boldsymbol{\varepsilon}^{n+1}\|_F$로 하중/제하 곡선을 조회합니다.
+
+- **유효 탄성계수 $E$ 진화**: $E \in [E_0, E_{\max}]$, $\varepsilon_s^{\mathrm{new}} = \max(0, \varepsilon_t - \sigma_y / E)$, $AA = (E_{\max} - E_0) / \varepsilon_{\max}$.
+- **구면 투영**: $\boldsymbol{\sigma}_{\mathrm{el}} = \lambda(E,\nu)\,\mathrm{tr}(\boldsymbol{\varepsilon}^{n+1})\mathbf{I} + 2G(E,\nu)\boldsymbol{\varepsilon}^{n+1}$, $\boldsymbol{\sigma} = (\sigma_y / \|\boldsymbol{\sigma}_{\mathrm{el}}\|_F)\boldsymbol{\sigma}_{\mathrm{el}}$.
+- **Lock-up**: $\varepsilon_t \ge \varepsilon_{\max}$ 이후 기울기 $E_{\max}$로 선형 경화.
+- **제하 정식화 (`iflag = 0..4`)**:
+  - `0`: 명시적 제하 곡선 + 탄성 전환(`IE_CST`)
+  - `1/2`: 제하/하중 응력비를 편차부(`1`) 또는 전체 텐서(`2`)에 적용
+  - `3/4`: 에너지 비율 기반 이력 감쇠 $r_u = 1 - (1 - \mathrm{hys})\bigl(1 - (w/w_{\max})^{\mathrm{shape}}\bigr)$를 편차부(`3`) 또는 전체(`4`)에 적용
+- **Courant 음속**: 보수적 상한 $c_{\mathrm{dil}} = \sqrt{E_{\max}(1-\nu)/((1+\nu)(1-2\nu)\rho)}$.
+
+> **OpenCourant 차이점**: `hm_read_mat70.F:379`는 `LAW70`에 `SMALL_STRAIN` 플래그를 강제합니다. `miniexp`는 로그 변형률 증분 $\mathbf{D}\Delta t$와 현재 체적 $V$를 사용하므로 대변형($>10\%$)에서 1–2% 차이가 발생할 수 있습니다.
+
+### 10.3 초탄성 고무: `LAW42` (`/MAT/OGDEN`, Mooney-Rivlin, Neo-Hookean)
+
+**대응 원본**: `engine/source/materials/mat/mat042/sigeps42.F`, `starter/source/materials/mat/mat042/hm_read_mat42.F`.
+
+변형 구배 $\mathbf{F}$는 중간시점 Cayley 사다리꼴 갱신으로 진화시켜 순수 강체 회전에 대해 직교성을 유지합니다.
+
+$$\mathbf{F}_{n+1} = \left(\mathbf{I} - \tfrac{1}{2}\Delta t\,\mathbf{L}\right)^{-1}\left(\mathbf{I} + \tfrac{1}{2}\Delta t\,\mathbf{L}\right)\mathbf{F}_n, \qquad \mathbf{B} = \mathbf{F}_{n+1}\mathbf{F}_{n+1}^T$$
+
+상태 배열에는 $\mathbf{H} = \mathbf{F} - \mathbf{I}$(9열)을 저장해 영초기화 상태가 곧 항등행렬 $\mathbf{F}=\mathbf{I}$가 되도록 합니다. $\mathbf{B} = \mathbf{V}\,\mathrm{diag}(\lambda_j^2)\,\mathbf{V}^T$는 3×3 대칭 Jacobi 고유분해(정밀도별 허용오차 `f64: 1e-14`, `f32: 1e-6`)로 구하며, 편차 주신장 $\bar{\lambda}_j = J^{-1/3}\lambda_j$ ($J=\det\mathbf{F}$)로부터 주 Cauchy 응력을 계산합니다.
+
+$$d_j = \sum_{i=1}^{N}\mu_i \bar{\lambda}_j^{\alpha_i}, \qquad \sigma_j = \frac{d_j - \frac{1}{3}\sum_k d_k}{J} + \frac{\partial \Psi_{\mathrm{vol}}}{\partial J}$$
+
+- `iform == 1` (표준): $\partial\Psi_{\mathrm{vol}}/\partial J = P(J - 1)$
+- `iform == 2` (수정): $\partial\Psi_{\mathrm{vol}}/\partial J = P(1 - 1/J)$
+- **극한 압축 체적 강화 (`P_FAC`)**: $K > 24 G_{\max}$이고 $\min\lambda_j < 0.2$일 때 $P = P_{\mathrm{fac}} K$ (`sigeps42.F:209-215`).
+- **동적 음속 (`GTMAX`)**: $c_{\mathrm{dil}} = \sqrt{(\frac{2}{3}G_{\mathrm{tmax}} + P)/\rho}$ (`sigeps42.F:242-255, 349`).
+- **인장 컷오프 (`sigma_cut > 0`)**: Biot 주응력 $T_j = J\sigma_j/\lambda_j > \sigma_{\mathrm{cut}}$이면 응력을 0으로 고정(래치)합니다(요소 삭제 자체는 조합 가능 `FailureLawSpec`이 전담).
