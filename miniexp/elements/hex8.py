@@ -118,6 +118,23 @@ def _build_hex8_kernels(
         ) -> tuple[mat33_t, f_t, wp.int32]:
             return mat_update(sig, D_in, dt_in, mp, st, ip, af, ai)
 
+    if mat_spec.needs_state_sound_speed:
+        @wp.func
+        def call_sound_speed(
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+        ) -> f_t:
+            return mat_cs(mp, st, ip)
+    else:
+        @wp.func
+        def call_sound_speed(
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+        ) -> f_t:
+            return mat_cs(mp)
+
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
     fail_check = fail_spec.check_failure
@@ -454,7 +471,7 @@ def _build_hex8_kernels(
         inv_l = wp.sqrt(f_t(2.0) * sum_b2)
         h_bv = f_t(1.0) / inv_l
         rho_cur = mat_p.rho * (V_ref / V)
-        c_sound = mat_cs(mat_p)
+        c_sound = call_sound_speed(mat_p, state, e)
         h_char = wp.pow(V, f_t(1.0) / f_t(3.0))
 
         q_bv = f_t(0.0)
@@ -688,6 +705,9 @@ class Hex8Handler:
                 if unload_curve is not None:
                     n_pts += len(unload_curve[0])
                 total += 2 * n_pts * fsize + 4
+            ogden_terms = getattr(mat, "ogden_terms", None)
+            if ogden_terms:
+                total += 2 * len(ogden_terms) * fsize + 4
         return int(total)
 
     def init_block(

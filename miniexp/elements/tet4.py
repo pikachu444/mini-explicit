@@ -105,6 +105,23 @@ def _build_tet4_kernels(
         ) -> tuple[mat33_t, f_t, wp.int32]:
             return mat_update(sig, D_in, dt_in, mp, st, ip, af, ai)
 
+    if mat_spec.needs_state_sound_speed:
+        @wp.func
+        def call_sound_speed(
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+        ) -> f_t:
+            return mat_cs(mp, st, ip)
+    else:
+        @wp.func
+        def call_sound_speed(
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+        ) -> f_t:
+            return mat_cs(mp)
+
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
     fail_check = fail_spec.check_failure
@@ -305,7 +322,7 @@ def _build_tet4_kernels(
         # materials the shear bound 2G can exceed the longitudinal modulus.
         # Add scaled Cauchy-stress Frobenius norm to bound geometric stiffness.
         g_eff = mat_g(mat_p, state, e)
-        c_base = wp.max(mat_cs(mat_p), wp.sqrt(f_t(2.0) * g_eff / mat_p.rho))
+        c_base = wp.max(call_sound_speed(mat_p, state, e), wp.sqrt(f_t(2.0) * g_eff / mat_p.rho))
         s_max = wp.max(
             wp.max(wp.max(wp.abs(sig_new[0, 0]), wp.abs(sig_new[0, 1])), wp.max(wp.abs(sig_new[0, 2]), wp.abs(sig_new[1, 0]))),
             wp.max(wp.max(wp.max(wp.abs(sig_new[1, 1]), wp.abs(sig_new[1, 2])), wp.max(wp.abs(sig_new[2, 0]), wp.abs(sig_new[2, 1]))), wp.abs(sig_new[2, 2])),
@@ -433,6 +450,9 @@ class Tet4Handler:
                 if unload_curve is not None:
                     n_pts += len(unload_curve[0])
                 total += 2 * n_pts * fsize + 4
+            ogden_terms = getattr(mat, "ogden_terms", None)
+            if ogden_terms:
+                total += 2 * len(ogden_terms) * fsize + 4
         return int(total)
 
     def init_block(

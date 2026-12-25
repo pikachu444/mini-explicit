@@ -33,9 +33,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, List
 
 from miniexp.model import (
-    CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial,
-    MAX_PRONY_TERMS, Model, TabulatedFoamMaterial, TabulatedPlasticMaterial,
-    ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
+    CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
+    JohnsonCookMaterial, MAX_OGDEN_TERMS, MAX_PRONY_TERMS, Model, TabulatedFoamMaterial,
+    TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
 
@@ -419,6 +419,63 @@ def _parse_mat_law70(st: _RadState, hdr: List[str], lines: List[str], lineno: in
             ctx,
         )
     )
+
+
+def _parse_mat_law42(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    """Parse /MAT/LAW42 or /MAT/OGDEN hyperelastic rubber (hm_read_mat42.F, matl42_Ogden.cfg)."""
+    ctx = st._ctx(hdr, lineno)
+    # Cards: title, rho, card2, mu1..5, mu6..10, alpha1..5, [alpha6..10 (may be trimmed if blank)]
+    _check_cards(lines, 6, 7, ctx)
+    mid, name, rho = _material_header(hdr, lines, ctx)
+    nu, sigma_cut, jstrain, fun_bulk, _fscale_bulk, m_prony, iform = _parse_mixed_row(
+        lines[2], [_F, _F, _I, _I, _F, _I, _I], ctx=ctx, required=0
+    )
+    if rho <= 0.0:
+        raise ValueError(f"Invalid rho={rho} in {ctx}")
+    if not (0.0 <= nu < 0.5):
+        raise ValueError(f"Invalid nu={nu} (expected in [0, 0.5)) in {ctx}")
+    if sigma_cut < 0.0:
+        raise ValueError(f"Negative sigma_cut={sigma_cut} in {ctx}")
+    if jstrain != 0:
+        raise ValueError(f"Unsupported Jstrain={jstrain} in {ctx}")
+    if fun_bulk != 0:
+        raise ValueError(f"Unsupported funIDbulk={fun_bulk} (tabulated bulk not supported) in {ctx}")
+    if m_prony != 0:
+        raise ValueError(f"Unsupported Prony order M={m_prony} in /MAT/LAW42 in {ctx}")
+    if iform not in (0, 1, 2):
+        raise ValueError(f"Unsupported I_form={iform} (expected 0, 1, or 2) in {ctx}")
+
+    mu_1_5 = _parse_row_floats(lines[3], 5, ctx=ctx) if lines[3].strip() else [0.0] * 5
+    mu_6_10 = _parse_row_floats(lines[4], 5, ctx=ctx) if lines[4].strip() else [0.0] * 5
+    al_1_5 = _parse_row_floats(lines[5], 5, ctx=ctx) if lines[5].strip() else [0.0] * 5
+    al_6_10 = (
+        _parse_row_floats(lines[6], 5, ctx=ctx)
+        if len(lines) >= 7 and lines[6].strip()
+        else [0.0] * 5
+    )
+
+    terms = [
+        (mu, al)
+        for mu, al in zip(mu_1_5 + mu_6_10, al_1_5 + al_6_10)
+        if mu != 0.0
+    ]
+    if not (1 <= len(terms) <= MAX_OGDEN_TERMS):
+        raise ValueError(f"Expected 1..{MAX_OGDEN_TERMS} non-zero Ogden terms in {ctx}, got {len(terms)}")
+    if any(al == 0.0 for _mu, al in terms):
+        raise ValueError(f"Ogden exponent alpha cannot be 0 when mu != 0 in {ctx}")
+    gmax = sum(mu * al for mu, al in terms)
+    if gmax <= 0.0:
+        raise ValueError(f"Ogden initial stiffness sum(mu_i*alpha_i) must be > 0, got {gmax} in {ctx}")
+
+    st.model.add_material(HyperelasticMaterial(
+        mat_id=mid,
+        name=name,
+        rho=rho,
+        nu=0.495 if nu == 0.0 else nu,
+        ogden_terms=terms,
+        iform=1 if iform == 0 else int(iform),
+        sigma_cut=sigma_cut,
+    ))
 
 
 def _parse_fail_johnson(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:

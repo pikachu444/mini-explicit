@@ -21,18 +21,19 @@ import numpy as np
 
 from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import (
-    CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial, Model, Part,
-    SolidProperty, TabulatedFoamMaterial, TabulatedPlasticMaterial, ViscoelasticMaterial,
-    ZerilliArmstrongMaterial, _check_int32_id,
+    CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
+    JohnsonCookMaterial, Model, Part, SolidProperty, TabulatedFoamMaterial,
+    TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import (
     _parse_id, _parse_id_list_lines, _parse_int, _parse_mixed_row, _parse_node_line,
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
 from .materials import (
-    _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct, _parse_mat_law1,
-    _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law44, _parse_mat_law70,
-    _parse_mat_plas_zeril, _parse_visc_prony, _reject_zeril_filter,
+    _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct,
+    _parse_mat_law1, _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law42,
+    _parse_mat_law44, _parse_mat_law70, _parse_mat_plas_zeril, _parse_visc_prony,
+    _reject_zeril_filter,
 )
 
 
@@ -284,6 +285,8 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "MAT/BOLTZMAN": _parse_mat_law34,
     "MAT/LAW36": _parse_mat_law36,
     "MAT/PLAS_TAB": _parse_mat_law36,
+    "MAT/LAW42": _parse_mat_law42,
+    "MAT/OGDEN": _parse_mat_law42,
     "MAT/LAW44": _parse_mat_law44,
     "MAT/COWPER": _parse_mat_law44,
     "MAT/LAW70": _parse_mat_law70,
@@ -357,6 +360,12 @@ def _apply_unit_scale(st: _RadState) -> None:
             if mat.unload_curve is not None:
                 ux, uy = mat.unload_curve
                 mat.unload_curve = (ux, uy * f_sig)
+        elif isinstance(mat, HyperelasticMaterial):
+            mat.ogden_terms = [(mu * f_sig, al) for mu, al in mat.ogden_terms]
+            if mat.sigma_cut > 0.0:
+                mat.sigma_cut *= f_sig
+            if mat.bulk_modulus is not None:
+                mat.bulk_modulus *= f_sig
         elif isinstance(mat, ViscoelasticMaterial):
             mat.K_inf *= f_sig
             mat.G_inf *= f_sig

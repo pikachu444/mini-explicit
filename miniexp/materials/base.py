@@ -35,8 +35,9 @@ class MaterialLawSpec:
     #   needs_kinematics=True:  (sigma, D, L, Q, dt, params, state, ip, aux_f, aux_i)
     # Returns (sigma_new, d_ie_density, conv_ok). 1 = converged, 0 = failed with state unchanged.
     update_stress: Any
-    sound_speed: Any  # @wp.func(params) -> float
+    sound_speed: Any  # @wp.func(params) or (params, state, ip) when needs_state_sound_speed=True
     tangent_shear: Any  # @wp.func(params, state, ip) -> float
     # Optional block-level packer returning (mat_params_arr, aux_f, aux_i) for tabulated laws
     pack_block_params: Optional[Callable[[Any, str, Any], tuple[Any, Any, Any]]] = None
     needs_kinematics: bool = False
+    needs_state_sound_speed: bool = False

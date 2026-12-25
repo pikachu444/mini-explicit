@@ -16,6 +16,7 @@ import numpy as np
 
 MAX_PRONY_TERMS: int = 6
 PRONY_STATE_PER_TERM: int = 7
+MAX_OGDEN_TERMS: int = 10
 
 # Keep the IR independent of Warp. Element handlers recheck the actual law spec.
 LAW_STATE_COLS: Dict[str, int] = {
@@ -24,6 +25,7 @@ LAW_STATE_COLS: Dict[str, int] = {
     "law02_zerilli_armstrong": 3,
     "law34_viscoelastic": MAX_PRONY_TERMS * PRONY_STATE_PER_TERM,
     "law36_plas_tab": 3,
+    "law42_hyperelastic": 12,
     "law44_cowper_symonds": 3,
     "law70_foam": 14,
 }
@@ -34,6 +36,7 @@ LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
     "law02_zerilli_armstrong": 3,
     "law34_viscoelastic": 0,
     "law36_plas_tab": 3,
+    "law42_hyperelastic": 0,
     "law44_cowper_symonds": 3,
     "law70_foam": 0,
 }
@@ -248,6 +251,70 @@ class TabulatedFoamMaterial(Material):
 
     def __post_init__(self) -> None:
         self.law_type = "law70_foam"
+
+
+@dataclass
+class HyperelasticMaterial(Material):
+    """Compressible hyperelastic Ogden/Mooney-Rivlin/Neo-Hookean (OpenCourant LAW42 / /MAT/OGDEN)."""
+
+    nu: float = 0.495
+    ogden_terms: List[Tuple[float, float]] = field(default_factory=list)
+    iform: int = 1
+    sigma_cut: float = 0.0
+    bulk_modulus: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        self.law_type = "law42_hyperelastic"
+
+    @classmethod
+    def from_neo_hookean(
+        cls,
+        mat_id: int,
+        rho: float,
+        mu: float,
+        nu: float = 0.495,
+        iform: int = 1,
+        name: str = "",
+        bulk_modulus: Optional[float] = None,
+    ) -> "HyperelasticMaterial":
+        """Construct compressible Neo-Hookean rubber: Psi_iso = (mu/2) * (I1_bar - 3)."""
+        return cls(
+            mat_id=mat_id,
+            name=name or f"neo_hookean_{mat_id}",
+            rho=rho,
+            nu=nu,
+            ogden_terms=[(float(mu), 2.0)],
+            iform=iform,
+            bulk_modulus=bulk_modulus,
+        )
+
+    @classmethod
+    def from_mooney_rivlin(
+        cls,
+        mat_id: int,
+        rho: float,
+        C10: float,
+        C01: float,
+        nu: float = 0.495,
+        iform: int = 1,
+        name: str = "",
+        bulk_modulus: Optional[float] = None,
+    ) -> "HyperelasticMaterial":
+        """Construct 2-term Mooney-Rivlin rubber: Psi_iso = C10*(I1_bar-3) + C01*(I2_bar-3)."""
+        terms: List[Tuple[float, float]] = []
+        if C10 != 0.0:
+            terms.append((2.0 * float(C10), 2.0))
+        if C01 != 0.0:
+            terms.append((-2.0 * float(C01), -2.0))
+        return cls(
+            mat_id=mat_id,
+            name=name or f"mooney_rivlin_{mat_id}",
+            rho=rho,
+            nu=nu,
+            ogden_terms=terms,
+            iform=iform,
+            bulk_modulus=bulk_modulus,
+        )
 
 
 @dataclass

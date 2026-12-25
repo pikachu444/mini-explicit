@@ -140,6 +140,9 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
             if unload_curve is not None:
                 n_pts += len(unload_curve[0])
             total += 2 * n_pts * fsize + 4
+        ogden_terms = getattr(mat, "ogden_terms", None)
+        if ogden_terms:
+            total += 2 * len(ogden_terms) * fsize + 4
     return int(total)
 
 
