@@ -26,6 +26,7 @@ from miniexp.model.entities import (
     PointMass,
     Property,
     RigidWall,
+    ShellProperty,
     _check_int32_id,
     _validate_node_indices,
 )
@@ -236,19 +237,29 @@ class Model:
     def add_inivel(
         self,
         node_indices: Sequence[int] | np.ndarray,
-        vx: float = 0.0,
-        vy: float = 0.0,
-        vz: float = 0.0,
+        vx: Optional[float] = None,
+        vy: Optional[float] = None,
+        vz: Optional[float] = None,
+        wx: Optional[float] = None,
+        wy: Optional[float] = None,
+        wz: Optional[float] = None,
     ) -> None:
         nidx = np.asarray(node_indices)
         if nidx.ndim != 1 or not np.issubdtype(nidx.dtype, np.integer):
             raise ValueError("InitialVelocity node_indices must be a 1D integer array")
+        has_t = any(c is not None for c in (vx, vy, vz))
+        has_r = any(c is not None for c in (wx, wy, wz))
         self.initial_velocities.append(
             InitialVelocity(
                 node_indices=nidx.astype(np.int32, copy=True),
-                vx=float(vx),
-                vy=float(vy),
-                vz=float(vz),
+                vx=0.0 if vx is None else float(vx),
+                vy=0.0 if vy is None else float(vy),
+                vz=0.0 if vz is None else float(vz),
+                wx=0.0 if wx is None else float(wx),
+                wy=0.0 if wy is None else float(wy),
+                wz=0.0 if wz is None else float(wz),
+                set_trans=has_t or not has_r,
+                set_rot=has_r,
             )
         )
 
@@ -454,9 +465,28 @@ class Model:
         for bc in self.bcs:
             _validate_node_indices(bc.node_indices, n_nodes, "BoundaryCondition")
 
+        for prop_id, prop in self.properties.items():
+            if isinstance(prop, ShellProperty):
+                if not math.isfinite(prop.thickness) or prop.thickness <= 0.0:
+                    raise ValueError(f"ShellProperty {prop_id} thickness must be finite and > 0")
+                if not (1 <= prop.n_ipts <= 9):
+                    raise ValueError(f"ShellProperty {prop_id} n_ipts must be in 1..9, got {prop.n_ipts}")
+                if prop.ishell != 1:
+                    raise ValueError(
+                        f"ShellProperty {prop_id} unsupported ishell={prop.ishell} "
+                        "(QEPH/other not yet implemented; use ishell=1)"
+                    )
+                if not math.isfinite(prop.ashear) or prop.ashear <= 0.0:
+                    raise ValueError(f"ShellProperty {prop_id} ashear must be finite and > 0")
+                for hname, hval in (("hm", prop.hm), ("hf", prop.hf), ("hr", prop.hr)):
+                    if not math.isfinite(hval) or hval < 0.0:
+                        raise ValueError(f"ShellProperty {prop_id} {hname} must be finite and >= 0")
+                if not math.isfinite(prop.vol_min_ratio) or not (0.0 <= prop.vol_min_ratio < 1.0):
+                    raise ValueError(f"ShellProperty {prop_id} vol_min_ratio must be in [0, 1)")
+
         for iv in self.initial_velocities:
             _validate_node_indices(iv.node_indices, n_nodes, "InitialVelocity")
-            if not (math.isfinite(iv.vx) and math.isfinite(iv.vy) and math.isfinite(iv.vz)):
+            if not all(math.isfinite(c) for c in (iv.vx, iv.vy, iv.vz, iv.wx, iv.wy, iv.wz)):
                 raise ValueError("InitialVelocity components must be finite")
 
         for ld in self.loads:

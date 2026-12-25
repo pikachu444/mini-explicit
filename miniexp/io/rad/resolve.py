@@ -20,7 +20,7 @@ import numpy as np
 
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
-    JohnsonCookMaterial, Model, SolidProperty, TabulatedFoamMaterial,
+    JohnsonCookMaterial, Model, ShellProperty, SolidProperty, TabulatedFoamMaterial,
     TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
 )
 from .cards import _parse_id_list_lines
@@ -37,7 +37,16 @@ def _apply_unit_scale(st: _RadState) -> None:
         return
     f_l, f_v, f_rho, f_sig, f_rate = u.length, u.velocity, u.density, u.stress, u.strain_rate
     st.nodes = [(nid, x * f_l, y * f_l, z * f_l) for nid, x, y, z in st.nodes]
-    st.inivel_raw = [(vx * f_v, vy * f_v, vz * f_v, gid) for vx, vy, vz, gid in st.inivel_raw]
+    # Rotational velocity (/INIVEL/ROT) has dimension 1/T (same as strain_rate), never L/T.
+    st.inivel_raw = [
+        (kind, v1 * (f_v if kind == "TRA" else f_rate),
+         v2 * (f_v if kind == "TRA" else f_rate),
+         v3 * (f_v if kind == "TRA" else f_rate), gid)
+        for kind, v1, v2, v3, gid in st.inivel_raw
+    ]
+    for prop in st.model.properties.values():
+        if isinstance(prop, ShellProperty):
+            prop.thickness *= f_l
     st.rwall_raw = [
         (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid)
         for wid, (ox, oy, oz), normal, fric, gid in st.rwall_raw
@@ -129,19 +138,35 @@ def _resolve_starter(st: _RadState) -> Model:
 
     brick_parts = {pid for pid, _, _ in st.bricks}
     tetra_parts = {pid for pid, _, _ in st.tetras}
+    shell_parts = {pid for pid, _, _ in st.shells}
     used_props = set()
-    for pid in sorted(brick_parts | tetra_parts):
-        keyword = "BRICK" if pid in brick_parts else "TETRA4"
+    for pid in sorted(brick_parts | tetra_parts | shell_parts):
+        keyword = "SHELL" if pid in shell_parts else ("BRICK" if pid in brick_parts else "TETRA4")
         if pid not in model.parts:
             raise ValueError(f"{st.source_name}: /{keyword}/{pid} references undefined part_id={pid}")
         prop_id = model.parts[pid].property_id
         prop = model.properties.get(prop_id)
-        if not isinstance(prop, SolidProperty):
-            raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
-        if pid in brick_parts and prop.isolid not in (1, 24):
-            raise ValueError(f"Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
-        if pid in tetra_parts and prop.itetra4 not in (0, 1000):
-            raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
+        if pid in shell_parts:
+            if not isinstance(prop, ShellProperty):
+                raise ValueError(f"/SHELL/{pid} requires a shell property, got property_id={prop_id}")
+            if prop.ishell != 1:
+                raise ValueError(
+                    f"Unsupported Ishell={prop.ishell} for /SHELL/{pid} "
+                    "(QEPH/other not yet implemented; use Ishell=1)"
+                )
+            mid = model.parts[pid].material_id
+            if st.fail_johnson_failip.get(mid, 0) != 0:
+                raise ValueError(
+                    f"Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /SHELL/{pid} "
+                    "(only FAILIP=0 all-IP deletion is supported)"
+                )
+        else:
+            if not isinstance(prop, SolidProperty):
+                raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
+            if pid in brick_parts and prop.isolid not in (1, 24):
+                raise ValueError(f"Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
+            if pid in tetra_parts and prop.itetra4 not in (0, 1000):
+                raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
         used_props.add(prop_id)
     for prop_id, prop in model.properties.items():
         if prop_id not in used_props and isinstance(prop, SolidProperty):
@@ -149,7 +174,11 @@ def _resolve_starter(st: _RadState) -> Model:
                 raise ValueError(f"Unsupported Isolid=0 for unreferenced /PROP/SOLID/{prop_id}")
 
     part_to_nodes: Dict[int, np.ndarray] = {}
-    for keyword, family, records in (("BRICK", "hex8", st.bricks), ("TETRA4", "tet4", st.tetras)):
+    for keyword, family, records in (
+        ("BRICK", "hex8", st.bricks),
+        ("TETRA4", "tet4", st.tetras),
+        ("SHELL", "shell4", st.shells),
+    ):
         by_part: Dict[int, Tuple[List[int], List[List[int]]]] = {}
         for pid, eid, nlist in records:
             try:
@@ -200,13 +229,20 @@ def _resolve_starter(st: _RadState) -> Model:
             return np.unique(np.concatenate(chunks)).astype(np.int32)
         raise KeyError(f"{st.source_name}: Undefined node group ID={gid}")
 
-    for tr_code, _skew_id, gid in st.bcs_raw:
+    for tr_code, rot_code, _skew_id, gid in st.bcs_raw:
         nidx = resolve_grnod(gid)
-        model.add_bc(nidx, fix_x=tr_code[0] == "1", fix_y=tr_code[1] == "1", fix_z=tr_code[2] == "1")
+        model.add_bc(
+            nidx,
+            fix_x=tr_code[0] == "1", fix_y=tr_code[1] == "1", fix_z=tr_code[2] == "1",
+            fix_rx=rot_code[0] == "1", fix_ry=rot_code[1] == "1", fix_rz=rot_code[2] == "1",
+        )
 
-    for vx, vy, vz, gid in st.inivel_raw:
+    for kind, v1, v2, v3, gid in st.inivel_raw:
         nidx = resolve_grnod(gid)
-        model.add_inivel(nidx, vx=vx, vy=vy, vz=vz)
+        if kind == "TRA":
+            model.add_inivel(nidx, vx=v1, vy=v2, vz=v3)
+        else:
+            model.add_inivel(nidx, wx=v1, wy=v2, wz=v3)
 
     for wall_id, origin, normal, fric, gid in st.rwall_raw:
         nidx = resolve_grnod(gid)

@@ -94,4 +94,8 @@ def _load_default_handlers() -> None:
     from miniexp.elements.tet4 import Tet4Handler
 
     register_element_handler(Tet4Handler())
+
+    from miniexp.elements.shell4 import Shell4Handler
+
+    register_element_handler(Shell4Handler())
     _LOADED_DEFAULTS = True

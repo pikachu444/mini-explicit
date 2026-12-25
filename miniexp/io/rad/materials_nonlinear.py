@@ -297,6 +297,7 @@ def _parse_fail_johnson(st: _RadState, hdr: List[str], lines: List[str], lineno:
         raise ValueError(f"Unsupported D5/IXFEM/IFAIL_SO/FAILIP in {ctx}")
     if eps_min < 0 or eps0 < 0 or (d4 and not eps0):
         raise ValueError(f"Invalid EPSF_MIN or EPSILON_DOT_0 in {ctx}")
+    st.fail_johnson_failip[mid] = int(failip)
     st.model.add_failure(JohnsonCookFailure(
         fail_id=mid, mat_id=mid, D1=d1, D2=d2, D3=d3, D4=d4,
         eps0_dot=eps0 or 1.0, eps_f_min=eps_min,

@@ -36,6 +36,8 @@ ELEM_NODE_COUNTS: Dict[str, int] = {
     "spring": 2,
 }
 
+ROTATIONAL_ELEM_TYPES = frozenset({"shell4"})
+
 
 def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
     if arr.ndim != 1:
@@ -84,6 +86,29 @@ class SolidProperty(Property):
 
     def __post_init__(self) -> None:
         self.prop_type = "solid"
+
+
+@dataclass
+class ShellProperty(Property):
+    """Shell element property card (OpenCourant /PROP/SHELL, /PROP/TYPE1).
+
+    Implemented shell4 formulation is 4-node Belytschko-Tsay / Mindlin-Reissner
+    with through-thickness Gauss-Legendre integration (1..9 IPs) and viscous +
+    corotated stiffness hourglass stabilization (Ishell=1 or 24 approximation).
+    """
+
+    thickness: float = 0.0
+    n_ipts: int = 5
+    ishell: int = 1
+    ismstr: int = 2
+    ashear: float = 5.0 / 6.0
+    hm: float = 0.01
+    hf: float = 0.01
+    hr: float = 0.01
+    vol_min_ratio: float = 1.0e-3
+
+    def __post_init__(self) -> None:
+        self.prop_type = "shell"
 
 
 @dataclass
@@ -151,12 +176,17 @@ class BoundaryCondition:
 
 @dataclass
 class InitialVelocity:
-    """Initial translational velocity on a node set."""
+    """Initial translational and optional rotational velocity on a node set."""
 
     node_indices: np.ndarray  # int32
     vx: float = 0.0
     vy: float = 0.0
     vz: float = 0.0
+    wx: float = 0.0
+    wy: float = 0.0
+    wz: float = 0.0
+    set_trans: bool = True
+    set_rot: bool = False
 
 
 @dataclass

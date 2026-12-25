@@ -3,6 +3,7 @@
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p14_solid.cfg
+#   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p1_shell.cfg
 #   - hm_cfg_files/config/CFG/radioss2026/RWALL/plane.cfg
 #   - starter/source/properties/solid/hm_read_prop14.F
 #   - starter/source/elements/reader/hm_read_solid.F
@@ -22,7 +23,7 @@ import numpy as np
 from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
-    JohnsonCookMaterial, Model, Part, SolidProperty, TabulatedFoamMaterial,
+    JohnsonCookMaterial, Model, Part, ShellProperty, SolidProperty, TabulatedFoamMaterial,
     TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import (
@@ -48,15 +49,17 @@ class _RadState:
     nodes: List[Tuple[int, float, float, float]] = field(default_factory=list)
     bricks: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     tetras: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    shells: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     groups: Dict[int, Tuple[str, List[str], str]] = field(default_factory=dict)
-    bcs_raw: List[Tuple[str, int, int]] = field(default_factory=list)  # (dof_code, skew_id, gid)
-    inivel_raw: List[Tuple[float, float, float, int]] = field(default_factory=list)
+    bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
+    inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
     rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int]] = field(
         default_factory=list
     )
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
     law70_raw: List[_PendingLaw70] = field(default_factory=list)
     visc_prony_raw: List[_PendingViscProny] = field(default_factory=list)
+    fail_johnson_failip: Dict[int, int] = field(default_factory=dict)
 
     def _ctx(self, hdr: List[str], lineno: int) -> str:
         return f"{self.source_name}:{lineno} /{'/'.join(hdr)}"
@@ -133,6 +136,23 @@ def _parse_tetra4(st: _RadState, hdr: List[str], lines: List[str], lineno: int) 
         st.tetras.append((part_id, vals[0], vals[1:]))
 
 
+def _parse_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 2:
+        raise ValueError(f"Expected /SHELL/<part_id> in {ctx}")
+    part_id = _parse_id(hdr[1], "part_id", ctx)
+    for ln in lines:
+        if not ln.strip():
+            continue
+        vals = _parse_row_ints(ln, count=5, width=10, ctx=ctx)
+        if vals[0] <= 0 or any(nid <= 0 for nid in vals[1:]):
+            raise ValueError(f"Incomplete/non-positive /SHELL record in {ctx}: {ln!r}")
+        if len(set(vals[1:])) < 4:
+            raise ValueError(f"Degenerate 3-node /SHELL record not supported in {ctx}: {ln!r}")
+        _check_int32_id(vals[0], "elem_id", ctx)
+        st.shells.append((part_id, vals[0], vals[1:]))
+
+
 def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(hdr) != 2:
@@ -182,6 +202,66 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     ))
 
 
+def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 3:
+        raise ValueError(f"Expected /PROP/SHELL/<prop_id> (unit IDs not yet supported) in {ctx}")
+    prop_id = _parse_id(hdr[2], "prop_id", ctx)
+    if len(lines) < 4:
+        raise ValueError(f"Incomplete /PROP/SHELL card in {ctx} (expected 4 cards)")
+    if any(line.strip() for line in lines[4:]):
+        raise ValueError(f"Unexpected extra card in {ctx}")
+    name = lines[0].strip() or f"prop_{prop_id}"
+    ishell, ismstr, ish3, idrill, ipinch, p_thick_fail = _parse_mixed_row(
+        lines[1], [("i", 10)] * 5 + [("blank", 10), ("f", 20)], ctx=ctx,
+    )
+    if ishell not in (0, 1):
+        raise ValueError(
+            f"Unsupported Ishell={ishell} in {ctx} (QEPH/other not yet implemented; use Ishell=1 or 0->1)"
+        )
+    if ismstr not in (0, 2):
+        raise ValueError(f"Unsupported Ismstr={ismstr} in {ctx} (supported: 0/2)")
+    for key, value in (("Ish3", ish3), ("Idrill", idrill), ("Ipinch", ipinch)):
+        if value:
+            raise ValueError(f"Unsupported {key}={value} in {ctx}")
+    if p_thick_fail:
+        raise ValueError(f"Unsupported P_Thick_Fail={p_thick_fail} in {ctx}")
+    hm, hf, hr, dm, dn = _parse_row_floats(lines[2], count=5, width=20, ctx=ctx)
+    if min(hm, hf, hr) < 0.0:
+        raise ValueError(f"Shell hourglass coefficients must be >= 0 in {ctx}")
+    if dm or dn:
+        raise ValueError(f"Unsupported shell damping Dm={dm}, Dn={dn} in {ctx}")
+    n_ipts, istrain, thick, ashear, ithick, iplas, ipos = _parse_mixed_row(
+        lines[3],
+        [("i", 10), ("i", 10), ("f", 20), ("f", 20), ("blank", 10), ("i", 10), ("i", 10), ("i", 10)],
+        ctx=ctx,
+    )
+    if n_ipts == 0:
+        n_ipts = 5
+    if not (1 <= int(n_ipts) <= 9):
+        raise ValueError(f"Unsupported shell N={n_ipts} in {ctx} (supported: 1..9 or 0->5)")
+    if istrain:
+        raise ValueError(f"Unsupported Istrain={istrain} in {ctx}")
+    if thick <= 0.0:
+        raise ValueError(f"Shell Thick must be > 0 in {ctx}, got {thick}")
+    if ashear < 0.0:
+        raise ValueError(f"Shell Ashear must be >= 0 in {ctx}, got {ashear}")
+    for key, value in (("Ithick", ithick), ("Iplas", iplas), ("Ipos", ipos)):
+        if value:
+            raise ValueError(f"Unsupported {key}={value} in {ctx}")
+    # OpenRadioss defaults (prop_p1_shell.cfg): Hm=Hf=Hr=0.01 when zero/blank, Ashear=5/6.
+    eff_ishell = 1 if int(ishell) == 0 else int(ishell)
+    eff_ashear = (5.0 / 6.0) if ashear == 0.0 else float(ashear)
+    st.model.add_property(ShellProperty(
+        prop_id=prop_id, name=name, thickness=float(thick), n_ipts=int(n_ipts),
+        ishell=eff_ishell, ismstr=2 if int(ismstr) == 0 else int(ismstr),
+        ashear=eff_ashear,
+        hm=0.01 if hm == 0.0 else float(hm),
+        hf=0.01 if hf == 0.0 else float(hf),
+        hr=0.01 if hr == 0.0 else float(hr),
+    ))
+
+
 def _parse_grnod(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(hdr) != 3:
@@ -209,22 +289,21 @@ def _parse_bcs(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> 
         raise ValueError(f"Invalid /BCS translational DOF code {tr_code!r} in {ctx}")
     if len(rot_code) != 3 or any(c not in "01" for c in rot_code):
         raise ValueError(f"Invalid /BCS rotational DOF code {rot_code!r} in {ctx}")
-    if rot_code != "000":
-        raise ValueError(f"Unsupported /BCS rotational DOFs ({rot_code}) in {ctx}")
     if skew_id != 0:
         raise ValueError(f"/BCS non-zero skew_id={skew_id} is not supported yet in {ctx}")
     if gid <= 0:
         raise ValueError(f"/BCS requires positive grnod_id in {ctx}")
-    st.bcs_raw.append((tr_code, skew_id, gid))
+    st.bcs_raw.append((tr_code, rot_code, skew_id, gid))
 
 
 def _parse_inivel(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
-    if len(hdr) >= 2 and hdr[1].upper() != "TRA":
-        raise ValueError(f"Unsupported /INIVEL subtype {hdr[1]!r} in {ctx} (only TRA supported)")
+    sub = hdr[1].upper() if len(hdr) >= 2 else "TRA"
+    if sub not in ("TRA", "ROT"):
+        raise ValueError(f"Unsupported /INIVEL subtype {hdr[1]!r} in {ctx} (only TRA/ROT supported)")
     if len(lines) not in (2, 3):
         raise ValueError(f"Incomplete /INIVEL block in {ctx}")
-    vx, vy, vz, gid, skew_id = _parse_mixed_row(
+    v1, v2, v3, gid, skew_id = _parse_mixed_row(
         lines[1], [("f", 20)] * 3 + [("i", 10)] * 2, ctx=ctx,
     )
     if len(lines) == 3:
@@ -235,7 +314,7 @@ def _parse_inivel(st: _RadState, hdr: List[str], lines: List[str], lineno: int) 
         raise ValueError(f"/INIVEL non-zero skew_id={skew_id} is not supported yet in {ctx}")
     if gid <= 0:
         raise ValueError(f"/INIVEL requires positive grnod_id in {ctx}")
-    st.inivel_raw.append((vx, vy, vz, gid))
+    st.inivel_raw.append((sub, v1, v2, v3, gid))
 
 
 def _parse_rwall_plane(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -272,9 +351,12 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "NODE": _parse_node,
     "BRICK": _parse_brick,
     "TETRA4": _parse_tetra4,
+    "SHELL": _parse_shell,
     "PART": _parse_part,
     "PROP/SOLID": _parse_prop_solid,
     "PROP/TYPE14": _parse_prop_solid,
+    "PROP/SHELL": _parse_prop_shell,
+    "PROP/TYPE1": _parse_prop_shell,
     "FUNCT": _parse_funct,
     "MAT/LAW1": _parse_mat_law1,
     "MAT/ELAST": _parse_mat_law1,

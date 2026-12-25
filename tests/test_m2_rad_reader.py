@@ -134,10 +134,10 @@ def test_m2_rad_adversarial_parsing(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unit IDs"):
         load_rad(bad)
 
-    # Reject unsupported /INIVEL/ROT
+    # Reject unsupported /INIVEL/AXIS
     bad_iv = tmp_path / "badiv_0000.rad"
     bad_iv.write_text(
-        "/BEGIN\nbad\n2026 0\nkg m s\nkg m s\n/NODE\n1 0 0 0\n/INIVEL/ROT/1\nr\n0 0 1 1\n/END\n",
+        "/BEGIN\nbad\n2026 0\nkg m s\nkg m s\n/NODE\n1 0 0 0\n/INIVEL/AXIS/1\nr\n0 0 1 1\n/END\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="subtype"):
@@ -247,11 +247,16 @@ def test_m2_rad_strict_prop_bcs_and_engine(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             load_rad(sp)
 
-    # Unsupported /BCS rotational DOFs (whitespace & fixed-width)
+    # /BCS rotational DOFs parse cleanly into IR, fail fast in Solver for solid-only decks; invalid codes rejected at parse time
     for bl in ("   100 001         0         1", "100   001          0         1"):
         sp, _ = _write_deck("        24         2", bcs_line=bl)
-        with pytest.raises(ValueError, match="rotational"):
-            load_rad(sp)
+        m_rot = load_rad(sp)
+        assert m_rot.bcs[0].fix_rz is True
+        with pytest.raises(ValueError, match="Rotational boundary conditions"):
+            Solver(m_rot, SolverConfig(device="cpu"))
+    sp_bad_rot, _ = _write_deck("        24         2", bcs_line="   100 102         0         1")
+    with pytest.raises(ValueError, match="rotational"):
+        load_rad(sp_bad_rot)
 
     # Unsupported Engine keywords, /DT subtypes / trailing fields (M01), malformed headers (M02)
     bad_engines = [

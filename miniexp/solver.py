@@ -133,6 +133,7 @@ class RunResult:
     cell_blocks: List[tuple[str, np.ndarray]] = field(default_factory=list)
     cell_fields: Dict[str, np.ndarray] = field(default_factory=dict)
     rwall_impulses: Dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    omega: Optional[np.ndarray] = None
 
 
 class Solver:
@@ -164,15 +165,24 @@ class Solver:
             )
             if bits:
                 bc_np[bc.node_indices] |= bits
-        if np.any(bc_np & 56):
-            raise ValueError(
-                "Rotational boundary conditions (fix_rx/fix_ry/fix_rz) are not supported "
-                "until M6 6-DOF shell elements."
-            )
-
         # Build element blocks BEFORE device allocation so memory pre-check is exact.
         self.element_blocks: List[ElementBlock] = model.build_element_blocks()
         block_handlers = [get_element_handler(b.elem_type) for b in self.element_blocks]
+        self.has_rotational_dofs: bool = any(h.has_rotational_dofs for h in block_handlers)
+        if not self.has_rotational_dofs:
+            if np.any(bc_np & 56):
+                raise ValueError(
+                    "Rotational boundary conditions (fix_rx/fix_ry/fix_rz) require shell elements "
+                    "with rotational DOFs."
+                )
+            if any(
+                iv.set_rot and (iv.wx != 0.0 or iv.wy != 0.0 or iv.wz != 0.0)
+                for iv in model.initial_velocities
+            ):
+                raise ValueError(
+                    "Non-zero initial rotational velocity (wx/wy/wz) requires shell elements "
+                    "with rotational DOFs."
+                )
 
         def _estimate_block(block: ElementBlock, prec_name: str) -> int:
             h = get_element_handler(block.elem_type)
@@ -196,9 +206,10 @@ class Solver:
         self._x0_host = np.array(model.nodes, dtype=np.float64, copy=True)
         v0_np = np.zeros((self.num_nodes, 3), dtype=np_f)
         for iv in model.initial_velocities:
-            v0_np[iv.node_indices, 0] = np_f(iv.vx)
-            v0_np[iv.node_indices, 1] = np_f(iv.vy)
-            v0_np[iv.node_indices, 2] = np_f(iv.vz)
+            if iv.set_trans:
+                v0_np[iv.node_indices, 0] = np_f(iv.vx)
+                v0_np[iv.node_indices, 1] = np_f(iv.vy)
+                v0_np[iv.node_indices, 2] = np_f(iv.vz)
 
         # Removing a massive element must preserve a small neighbor's contribution.
         mass_np = np.zeros(self.num_nodes, dtype=np.float64)
@@ -215,6 +226,24 @@ class Solver:
         self.base_point_mass = wp.array(mass_np.copy(), dtype=wp.float64, device=self.device)
         self.node_elem_count = wp.zeros(self.num_nodes, dtype=wp.int32, device=self.device)
         self.bc_mask = wp.array(bc_np, dtype=wp.int32, device=self.device)
+
+        # Lazily allocate 6-DOF rotational arrays only when shell/beam elements exist
+        if self.has_rotational_dofs:
+            w0_np = np.zeros((self.num_nodes, 3), dtype=np_f)
+            for iv in model.initial_velocities:
+                if iv.set_rot:
+                    w0_np[iv.node_indices, 0] = np_f(iv.wx)
+                    w0_np[iv.node_indices, 1] = np_f(iv.wy)
+                    w0_np[iv.node_indices, 2] = np_f(iv.wz)
+            self.omega: Optional[wp.array] = wp.array(w0_np, dtype=vec3_t, device=self.device)
+            self.alpha: Optional[wp.array] = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
+            self.moment: Optional[wp.array] = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
+            self.rot_mass: Optional[wp.array] = wp.zeros(self.num_nodes, dtype=wp.float64, device=self.device)
+        else:
+            self.omega = None
+            self.alpha = None
+            self.moment = None
+            self.rot_mass = None
 
         # Scalar buffers on device (diagnostics always float64)
         self.dt_min_buf = wp.zeros(1, dtype=wp_f, device=self.device)
@@ -254,7 +283,9 @@ class Solver:
             x0_f64_dev = wp.array(self._x0_host, dtype=wp.vec3d, device=self.device)
             for block, handler in zip(self.element_blocks, block_handlers):
                 bstate = handler.init_block(block, x0_f64_dev, self.device, self.prec)
-                handler.assemble_mass(bstate, self.mass, self.node_elem_count)
+                handler.assemble_mass(
+                    bstate, self.mass, self.node_elem_count, rot_mass_dev=self.rot_mass
+                )
                 self.block_states.append((handler, bstate))
             del x0_f64_dev
 
@@ -264,6 +295,10 @@ class Solver:
             raise ValueError("Assembled nodal masses contain non-finite or negative values")
         if self.block_states and np.any((self.node_elem_count.numpy() > 0) & (mass_check <= 0.0)):
             raise ValueError("Live nodes must have strictly positive assembled mass")
+        if self.has_rotational_dofs and self.rot_mass is not None:
+            rot_check = self.rot_mass.numpy()
+            if not np.all(np.isfinite(rot_check)) or not np.all(rot_check >= 0.0):
+                raise ValueError("Assembled rotational inertias contain non-finite or negative values")
         if self._n_loads > 0:
             lnodes = np.concatenate(load_nodes_list)
             zero_loaded = lnodes[(mass_check[lnodes] <= 0.0) & (bc_np[lnodes] != 7)]
@@ -277,6 +312,13 @@ class Solver:
             inputs=[self.v, self.bc_mask],
             device=self.device,
         )
+        if self.has_rotational_dofs:
+            wp.launch(
+                self._kernels["project_bc_rot_velocity"],
+                dim=self.num_nodes,
+                inputs=[self.omega, self.bc_mask],
+                device=self.device,
+            )
 
         self.last_status_code: int = STATUS_OK
         # Initialize rigid walls (M1) if present
@@ -309,6 +351,13 @@ class Solver:
             inputs=[self.mass, self.v, self.ke_buf],
             device=self.device,
         )
+        if self.has_rotational_dofs:
+            wp.launch(
+                self._kernels["compute_rot_kinetic_energy_f64"],
+                dim=self.num_nodes,
+                inputs=[self.rot_mass, self.omega, self.ke_buf],
+                device=self.device,
+            )
         return float(self.ke_buf.numpy()[0])
 
     def compute_linear_momentum(self) -> np.ndarray:
@@ -385,6 +434,7 @@ class Solver:
             handler.launch_internal_forces(
                 bstate, self.x, self.v, self.f, dt_old, self.dt_min_buf,
                 self.energy_buf, self.status_buf, cfl,
+                omega=self.omega, moment=self.moment,
             )
 
     def _check_status_or_raise(self, cycle: int, t: float) -> int:
@@ -393,15 +443,26 @@ class Solver:
         if int(st_arr[2]) != 0:
             # Subtracting a deleted heavy element can erase a light neighbor.
             wp.copy(self.mass, self.base_point_mass)
+            if self.has_rotational_dofs:
+                self.rot_mass.zero_()
             self.node_elem_count.zero_()
             for handler, bstate in self.block_states:
-                handler.reassemble_active_mass(bstate, self.mass, self.node_elem_count)
+                handler.reassemble_active_mass(
+                    bstate, self.mass, self.node_elem_count, rot_mass_dev=self.rot_mass
+                )
             wp.launch(
                 self._kernels["clamp_orphaned_mass"],
                 dim=self.num_nodes,
                 inputs=[self.mass, self.base_point_mass, self.node_elem_count, self.status_buf],
                 device=self.device,
             )
+            if self.has_rotational_dofs:
+                wp.launch(
+                    self._kernels["clamp_orphaned_rot_mass"],
+                    dim=self.num_nodes,
+                    inputs=[self.rot_mass, self.node_elem_count],
+                    device=self.device,
+                )
             # CUDA readback above predates the live-node mass check.
             st_arr = self.status_buf.numpy()
         st = int(st_arr[0])
@@ -490,13 +551,20 @@ class Solver:
 
             step_dt_cap = dt_first_cap if cycle == 0 else dt_max
 
-            # 1. Zero nodal forces and reset scalar dt_min_buf
+            # 1. Zero nodal forces (and moments for 6-DOF) and reset scalar dt_min_buf
             wp.launch(
                 z_kern,
                 dim=self.num_nodes,
                 inputs=[self.f, self.dt_min_buf, f_t(step_dt_cap)],
                 device=self.device,
             )
+            if self.has_rotational_dofs:
+                wp.launch(
+                    self._kernels["zero_moments"],
+                    dim=self.num_nodes,
+                    inputs=[self.moment],
+                    device=self.device,
+                )
 
             # 2. External loads (and penalty contact forces in M9+)
             if self._n_loads > 0:
@@ -570,6 +638,13 @@ class Solver:
                 inputs=[self.f, self.mass, self.bc_mask, self.v, self.a],
                 device=self.device,
             )
+            if self.has_rotational_dofs:
+                wp.launch(
+                    self._kernels["compute_rot_acceleration_and_bc"],
+                    dim=self.num_nodes,
+                    inputs=[self.moment, self.rot_mass, self.bc_mask, self.omega, self.alpha],
+                    device=self.device,
+                )
 
             # 6. Kinematic constraints (rigid walls; tied in M11)
             dt_half = 0.5 * (dt_old + dt)
@@ -595,6 +670,13 @@ class Solver:
                 inputs=[self.a, self.v, self.x, self.bc_mask, f_t(dt_half), f_t(dt)],
                 device=self.device,
             )
+            if self.has_rotational_dofs:
+                wp.launch(
+                    self._kernels["leapfrog_rot_step"],
+                    dim=self.num_nodes,
+                    inputs=[self.alpha, self.omega, self.bc_mask, f_t(dt_half)],
+                    device=self.device,
+                )
 
             # 7b. Accumulate external work consistent with actual dx = dt * v_new
             if self._n_loads > 0:
@@ -619,6 +701,13 @@ class Solver:
                 inputs=[self.f, self.dt_min_buf, f_t(dt_max)],
                 device=self.device,
             )
+            if self.has_rotational_dofs:
+                wp.launch(
+                    self._kernels["zero_moments"],
+                    dim=self.num_nodes,
+                    inputs=[self.moment],
+                    device=self.device,
+                )
             self._launch_internal_forces(dt_old, cfl)
             st = self._check_status_or_raise(cycle, t)
             if st != 0:
@@ -674,4 +763,8 @@ class Solver:
             cell_blocks=cell_blocks,
             cell_fields=cell_fields,
             rwall_impulses=rwall_impulses,
+            omega=(
+                np.array(self.omega.numpy(), dtype=np.float64, copy=True)
+                if self.omega is not None else None
+            ),
         )

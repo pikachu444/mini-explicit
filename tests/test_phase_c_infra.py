@@ -382,6 +382,7 @@ def test_warp_module_conventions() -> None:
     host_only = (
         "miniexp/elements/hex8.py",
         "miniexp/elements/tet4.py",
+        "miniexp/elements/shell4.py",
         "miniexp/elements/_common.py",
         "miniexp/solver.py",
     )
@@ -414,7 +415,9 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
         law_type: str,
         failure_type: Optional[str],
     ) -> ElementBlock:
+        from miniexp.model import ShellProperty
         npe = 8 if elem_type == "hex8" else 4
+        prop = ShellProperty(prop_id=1, name="sh", thickness=0.01) if elem_type == "shell4" else SolidProperty(prop_id=1, name="s")
         return ElementBlock(
             elem_type=elem_type,
             law_type=law_type,
@@ -424,12 +427,12 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
             mat_ids=np.ones(2, dtype=np.int32),
             prop_ids=np.ones(2, dtype=np.int32),
             materials={1: ElasticMaterial(mat_id=1, name="el", rho=7800.0, E=2e11, nu=0.3)},
-            properties={1: SolidProperty(prop_id=1, name="s")},
+            properties={1: prop},
             elem_ids=np.array([1, 2], dtype=np.int64),
             failures={},
         )
 
-    for elem_type in ("hex8", "tet4"):
+    for elem_type in ("hex8", "tet4", "shell4"):
         handler = get_element_handler(elem_type)
         for prec_name in ("float64", "float32"):
             prec = get_precision(prec_name)

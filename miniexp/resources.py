@@ -27,7 +27,7 @@ from typing import Callable, List, Optional, Sequence
 import warnings
 
 from miniexp.model.core import Model
-from miniexp.model.entities import ELEM_NODE_COUNTS, ElementBlock
+from miniexp.model.entities import ELEM_NODE_COUNTS, ROTATIONAL_ELEM_TYPES, ElementBlock
 from miniexp.model.materials import estimate_material_table_bytes, resolve_state_cols
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
@@ -100,6 +100,20 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     n_elem = int(block.conn.shape[0])
     npe = ELEM_NODE_COUNTS.get(block.elem_type, int(block.conn.shape[1]) if block.conn.ndim == 2 else 8)
     n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
+    if block.elem_type == "shell4":
+        max_ipts = max((int(getattr(p, "n_ipts", 5)) for p in block.properties.values()), default=5)
+        per_elem = (
+            4 * 4  # conn
+            + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
+            + 8  # area0 (float64)
+            + max_ipts * (9 + max(1, n_state) + max(1, n_fail)) * fsize
+            + 5 * fsize  # hg_state (5 cols)
+        )
+        total = n_elem * per_elem
+        total += len(block.materials) * (32 * fsize + 8)
+        total += len(block.properties) * (6 * fsize + 4)
+        total += estimate_material_table_bytes(block.materials, fsize)
+        return int(total)
     hg_cols = 12 if block.elem_type == "hex8" else 0
     per_elem = (
         npe * 4  # conn
@@ -136,8 +150,12 @@ def estimate_model_memory(
         raise ValueError(f"Unsupported precision {precision_name!r}")
 
     n_nodes = model.num_nodes
+    has_rot = any(b.elem_type in ROTATIONAL_ELEM_TYPES for b in blocks)
     # x0, x, v, a, f (5 * vec3) + mass, base_point_mass (2 * float64) + node_elem_count, bc_mask (2 * int32)
     nodal_bytes = n_nodes * (5 * 3 * fsize + 2 * 8 + 2 * 4)
+    if has_rot:
+        # omega, alpha, moment (3 * vec3) + rot_mass (float64)
+        nodal_bytes += n_nodes * (3 * 3 * fsize + 8)
     # Shared temporary float64 coordinate upload during init_block / assemble_mass
     temp_init_bytes = n_nodes * 24 if blocks else 0
 

@@ -1,0 +1,272 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Derivative work referencing OpenCourant (https://github.com/OpenCourant/OpenCourant).
+# Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
+# Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
+
+"""Host handler for 4-node Belytschko-Tsay shells (ZERO Warp decorators).
+
+Warp kernels live in `miniexp.elements._shell4_kernels` so host edits never
+invalidate the compiled CUDA PTX cache.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Dict
+
+import numpy as np
+import warp as wp
+
+from miniexp.elements._common import (
+    _lookup_sorted_indices,
+    pack_block_materials_and_failures,
+    to_int32_device,
+)
+from miniexp.elements._shell4_kernels import _build_shell4_kernels
+from miniexp.model import ElementBlock, ShellProperty
+from miniexp.model.materials import (
+    LAW_PLASTIC_STATE_COLS,
+    estimate_material_table_bytes,
+    resolve_state_cols,
+)
+from miniexp.precision import Precision
+
+_SHELL4_PROP_FLOAT_FIELDS = ("thickness", "ashear", "hm", "hf", "hr", "vol_min_ratio")
+
+
+def _max_shell_ipts(block: ElementBlock) -> int:
+    if not block.properties:
+        return 5
+    return max(int(getattr(p, "n_ipts", 5)) for p in block.properties.values())
+
+
+@dataclass
+class Shell4BlockState:
+    """Device-resident state arrays for a homogeneous (shell4, law_type, failure_type) block."""
+
+    block: ElementBlock
+    device: str
+    prec: Precision
+    kernels: Dict[str, Any]
+    n_elem: int
+    max_ipts: int
+    conn: Any
+    elem_ids: Any
+    elem_mat_idx: Any
+    elem_prop_idx: Any
+    mat_params_arr: Any
+    aux_f: Any
+    aux_i: Any
+    fail_params_arr: Any
+    prop_params_arr: Any
+    density: Any
+    area0: Any
+    active: Any
+    stress: Any
+    state: Any
+    fail_state: Any
+    hg_state: Any
+    n_state: int
+    n_fail_state: int
+    _x0_init: Any = None
+
+
+class Shell4Handler:
+    """ElementHandler implementation for 4-node Belytschko-Tsay shells (6-DOF)."""
+
+    elem_type = "shell4"
+    nodes_per_elem = 4
+    has_rotational_dofs = True
+
+    def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
+        fsize = np.dtype(prec.np_float).itemsize
+        n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
+        max_ipts = _max_shell_ipts(block)
+        per_elem = (
+            4 * 4  # conn
+            + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
+            + 8  # area0 (float64)
+            + max_ipts * (9 + max(1, n_state) + max(1, n_fail)) * fsize
+            + 5 * fsize  # hg_state (5 cols)
+        )
+        total = int(block.conn.shape[0]) * per_elem
+        total += len(block.materials) * (32 * fsize + 8)
+        total += len(block.properties) * (6 * fsize + 4)
+        total += estimate_material_table_bytes(block.materials, fsize)
+        return int(total)
+
+    def init_block(
+        self, block: ElementBlock, nodes: Any, device: str, prec: Precision
+    ) -> Shell4BlockState:
+        kernels = _build_shell4_kernels(block.law_type, block.failure_type, prec)
+        mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
+        elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density = (
+            pack_block_materials_and_failures(block, mat_spec, fail_spec, device, prec)
+        )
+
+        pids = sorted(block.properties.keys())
+        PropParams = kernels["prop_struct"]
+        packed_props = []
+        max_ipts = 1
+        for pid in pids:
+            pr = block.properties[pid]
+            if not isinstance(pr, ShellProperty) or pr.ishell != 1:
+                raise ValueError(
+                    f"Unsupported Ishell={getattr(pr, 'ishell', None)} (QEPH/other not yet implemented; use Ishell=1)"
+                )
+            if not (1 <= pr.n_ipts <= 9):
+                raise ValueError(f"ShellProperty n_ipts must be in 1..9, got {pr.n_ipts}")
+            max_ipts = max(max_ipts, int(pr.n_ipts))
+            ps = PropParams()
+            ps.n_ipts = int(pr.n_ipts)
+            for name in _SHELL4_PROP_FLOAT_FIELDS:
+                raw = getattr(pr, name)
+                with np.errstate(over="ignore", under="ignore"):
+                    val = prec.np_float(raw)
+                if not math.isfinite(val) or val < 0.0 or (raw != 0.0 and val == 0.0):
+                    raise ValueError(f"Invalid ShellProperty {name}={raw} in {prec.name}")
+                if name in ("thickness", "ashear") and val <= 0.0:
+                    raise ValueError(f"ShellProperty {name} must be > 0, got {raw}")
+                if name == "vol_min_ratio" and val >= 1.0:
+                    raise ValueError(f"ShellProperty vol_min_ratio must be < 1.0 in {prec.name}")
+                setattr(ps, name, float(val))
+            packed_props.append(ps)
+        prop_params_arr = wp.array(packed_props, dtype=PropParams, device=device)
+        elem_prop_idx = to_int32_device(
+            _lookup_sorted_indices(pids, block.prop_ids, "property"), device
+        )
+
+        n_elem = int(block.conn.shape[0])
+        n_ip_total = n_elem * max_ipts
+        n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
+        f_t, m_t = prec.wp_float, prec.wp_mat33
+        return Shell4BlockState(
+            block=block, device=device, prec=prec, kernels=kernels,
+            n_elem=n_elem, max_ipts=max_ipts,
+            conn=to_int32_device(block.conn, device),
+            elem_ids=to_int32_device(block.elem_ids, device),
+            elem_mat_idx=elem_mat_idx, elem_prop_idx=elem_prop_idx,
+            mat_params_arr=mat_params_arr, aux_f=aux_f, aux_i=aux_i,
+            fail_params_arr=fail_params_arr, prop_params_arr=prop_params_arr,
+            density=density,
+            area0=wp.zeros(n_elem, dtype=wp.float64, device=device),
+            active=wp.ones(n_elem, dtype=wp.int32, device=device),
+            stress=wp.zeros(n_ip_total, dtype=m_t, device=device),
+            state=wp.zeros((n_ip_total, max(1, n_state)), dtype=f_t, device=device),
+            fail_state=wp.zeros((n_ip_total, max(1, n_fail)), dtype=f_t, device=device),
+            hg_state=wp.zeros((n_elem, 5), dtype=f_t, device=device),
+            n_state=n_state, n_fail_state=n_fail,
+            _x0_init=(
+                nodes if isinstance(nodes, wp.array)
+                else wp.array(nodes, dtype=wp.vec3d, device=device)
+            ),
+        )
+
+    def assemble_mass(
+        self,
+        block_state: Shell4BlockState,
+        mass_dev: Any,
+        node_elem_count_dev: Any,
+        rot_mass_dev: Any = None,
+    ) -> None:
+        b = block_state
+        if rot_mass_dev is None:
+            raise RuntimeError("Shell4Handler.assemble_mass requires rot_mass_dev")
+        if b._x0_init is None:
+            raise RuntimeError("Shell4BlockState._x0_init already released before assemble_mass")
+        status = wp.array(
+            np.array([0, 2147483647, 0, 2147483647], dtype=np.int32),
+            dtype=wp.int32, device=b.device,
+        )
+        wp.launch(
+            b.kernels["init_geom"], dim=b.n_elem, device=b.device,
+            inputs=[b.conn, b.elem_ids, b.elem_prop_idx, b.prop_params_arr,
+                    b._x0_init, b.area0, b.active, status],
+        )
+        b._x0_init = None
+        st = status.numpy()
+        if int(st[0]) != 0:
+            raise ValueError(
+                f"Shell4 block contains degenerate initial area/frame at element ID {int(st[1])}"
+            )
+        self.reassemble_active_mass(b, mass_dev, node_elem_count_dev, rot_mass_dev=rot_mass_dev)
+
+    def reassemble_active_mass(
+        self,
+        block_state: Shell4BlockState,
+        mass_dev: Any,
+        node_elem_count_dev: Any,
+        rot_mass_dev: Any = None,
+    ) -> None:
+        b = block_state
+        if rot_mass_dev is None:
+            raise RuntimeError("Shell4Handler.reassemble_active_mass requires rot_mass_dev")
+        wp.launch(
+            b.kernels["reassemble_active_mass"], dim=b.n_elem, device=b.device,
+            inputs=[
+                b.conn, b.elem_mat_idx, b.elem_prop_idx, b.density, b.prop_params_arr,
+                b.area0, b.active, mass_dev, rot_mass_dev, node_elem_count_dev,
+            ],
+        )
+
+    def launch_internal_forces(
+        self,
+        block_state: Shell4BlockState,
+        x: Any,
+        v: Any,
+        f: Any,
+        dt_old: float,
+        dt_min_buf: Any,
+        energy_buf: Any,
+        status_buf: Any,
+        cfl: float,
+        omega: Any = None,
+        moment: Any = None,
+    ) -> None:
+        b = block_state
+        if omega is None or moment is None:
+            raise RuntimeError("Shell4Handler.launch_internal_forces requires omega and moment")
+        f_t = b.prec.wp_float
+        wp.launch(
+            b.kernels["internal_forces"], dim=b.n_elem, device=b.device,
+            inputs=[
+                b.conn, b.elem_ids, x, v, omega, f, moment,
+                b.elem_mat_idx, b.elem_prop_idx,
+                b.mat_params_arr, b.aux_f, b.aux_i, b.fail_params_arr, b.prop_params_arr,
+                b.area0, b.active, b.stress, b.state, b.fail_state, b.hg_state,
+                b.max_ipts, f_t(dt_old), f_t(cfl), dt_min_buf, energy_buf, status_buf,
+            ],
+        )
+
+    def extract_cell_fields(self, block_state: Shell4BlockState) -> Dict[str, np.ndarray]:
+        b = block_state
+        sig = np.asarray(b.stress.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, 3, 3)
+        pressure = -np.trace(sig, axis1=2, axis2=3) / 3.0
+        s_dev = sig + pressure[:, :, None, None] * np.eye(3)
+        scale = np.max(np.abs(s_dev), axis=(2, 3))
+        safe = np.where(scale > 0.0, scale, 1.0)
+        s_scaled = s_dev / safe[:, :, None, None]
+        vm_ip = np.where(
+            scale > 0.0,
+            scale * np.sqrt(1.5 * np.sum(s_scaled * s_scaled, axis=(2, 3))),
+            0.0,
+        )
+        elem_n_ipts = np.array(
+            [b.block.properties[int(pid)].n_ipts for pid in b.block.prop_ids],
+            dtype=np.float64,
+        )
+        fields: Dict[str, np.ndarray] = {
+            "von_mises": np.max(vm_ip, axis=1),
+            "pressure": np.sum(pressure, axis=1) / elem_n_ipts,
+            "active": np.asarray(b.active.numpy(), dtype=np.int32),
+        }
+        if LAW_PLASTIC_STATE_COLS.get(b.block.law_type, 0) >= 1:
+            st = np.asarray(b.state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
+            fields["eff_plastic_strain"] = np.max(st[:, :, 0], axis=1)
+        if b.n_fail_state >= 1:
+            fs = np.asarray(b.fail_state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
+            fields["damage"] = np.max(fs[:, :, 0], axis=1)
+        return fields
