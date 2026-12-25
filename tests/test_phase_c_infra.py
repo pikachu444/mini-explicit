@@ -419,8 +419,9 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
         for prec_name in ("float64", "float32"):
             prec = get_precision(prec_name)
             for fail_type in (None, "none", "fail_plastic_strain", "fail_johnson_cook"):
-                blk = _make_block(elem_type, "law01_elastic", fail_type)
-                assert _default_block_bytes(blk, prec_name) == handler.estimate_block_bytes(blk, prec)
+                for law_type in ("law01_elastic", "law34_viscoelastic"):
+                    blk = _make_block(elem_type, law_type, fail_type)
+                    assert _default_block_bytes(blk, prec_name) == handler.estimate_block_bytes(blk, prec)
 
         bad_law = _make_block(elem_type, "law99_unknown", None)
         with pytest.raises(KeyError, match="law99_unknown"):
@@ -439,13 +440,15 @@ def test_state_col_tables_match_registries() -> None:
     """Verify IR state-column tables stay in exact sync with material/failure specs."""
     from miniexp.materials import MATERIAL_FACTORIES, get_material_spec
     from miniexp.materials.failure import FAILURE_FACTORIES, get_failure_spec
-    from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
+    from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS, LAW_STATE_COLS
     from miniexp.precision import get_precision
 
     prec = get_precision("float64")
+    assert set(LAW_STATE_COLS) == set(MATERIAL_FACTORIES)
     assert set(LAW_PLASTIC_STATE_COLS) == set(MATERIAL_FACTORIES)
     for law_type in MATERIAL_FACTORIES:
-        assert get_material_spec(law_type, prec).n_state == LAW_PLASTIC_STATE_COLS[law_type]
+        assert get_material_spec(law_type, prec).n_state == LAW_STATE_COLS[law_type]
+        assert 0 <= LAW_PLASTIC_STATE_COLS[law_type] <= LAW_STATE_COLS[law_type]
 
     assert set(FAILURE_STATE_COLS) == set(FAILURE_FACTORIES)
     for fail_type in FAILURE_FACTORIES:

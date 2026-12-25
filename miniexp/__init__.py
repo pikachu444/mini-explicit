@@ -39,6 +39,7 @@ from miniexp.model import (
     RigidWall,
     SolidProperty,
     TabulatedPlasticMaterial,
+    ViscoelasticMaterial,
     ZerilliArmstrongMaterial,
 )
 from miniexp.model.history import register_output_sink_factory
@@ -118,6 +119,7 @@ __all__ = [
     "Solver",
     "SolverConfig",
     "TabulatedPlasticMaterial",
+    "ViscoelasticMaterial",
     "ZerilliArmstrongMaterial",
     "estimate_model_memory",
     "get_precision",

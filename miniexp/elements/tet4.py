@@ -31,7 +31,7 @@ wp.set_module_options({"fuse_fp": False})
 from miniexp.materials import get_material_spec
 from miniexp.materials.failure import get_failure_spec
 from miniexp.model import ElementBlock, SolidProperty, _validate_failure_state_cols
-from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
+from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS, LAW_STATE_COLS
 from miniexp.precision import Precision, get_precision
 
 
@@ -72,6 +72,38 @@ def _build_tet4_kernels(
     mat_update = mat_spec.update_stress
     mat_cs = mat_spec.sound_speed
     mat_g = mat_spec.tangent_shear
+    needs_kin = mat_spec.needs_kinematics
+
+    if needs_kin:
+        @wp.func
+        def call_mat_update(
+            sig: mat33_t,
+            D_in: mat33_t,
+            L_in: mat33_t,
+            Q_in: mat33_t,
+            dt_in: f_t,
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+            af: wp.array(dtype=f_t),
+            ai: wp.array(dtype=wp.int32),
+        ) -> tuple[mat33_t, f_t, wp.int32]:
+            return mat_update(sig, D_in, L_in, Q_in, dt_in, mp, st, ip, af, ai)
+    else:
+        @wp.func
+        def call_mat_update(
+            sig: mat33_t,
+            D_in: mat33_t,
+            L_in: mat33_t,
+            Q_in: mat33_t,
+            dt_in: f_t,
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+            af: wp.array(dtype=f_t),
+            ai: wp.array(dtype=wp.int32),
+        ) -> tuple[mat33_t, f_t, wp.int32]:
+            return mat_update(sig, D_in, dt_in, mp, st, ip, af, ai)
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
@@ -218,6 +250,7 @@ def _build_tet4_kernels(
         # Subtract the rigid velocity before multiplying by rounded gradients.
         L = wp.outer(v1_e - v0_e, B1) + wp.outer(v2_e - v0_e, B2) + wp.outer(v3_e - v0_e, B3)
         D = f_t(0.5) * (L + wp.transpose(L))
+        Q = wp.identity(n=3, dtype=f_t)
         sig_rot = stress[e]
         if dt_old > f_t(0.0):
             W = f_t(0.5) * (L - wp.transpose(L))
@@ -236,7 +269,7 @@ def _build_tet4_kernels(
             old_state[c] = state[e, c]
         for c in range(wp.static(n_fail)):
             old_damage[c] = fail_state[e, c]
-        sig_new, d_ie_mat, mat_ok = mat_update(sig_rot, D, dt_old, mat_p, state, e, aux_f, aux_i)
+        sig_new, d_ie_mat, mat_ok = call_mat_update(sig_rot, D, L, Q, dt_old, mat_p, state, e, aux_f, aux_i)
         if mat_ok == 0:
             wp.atomic_max(status_buf, 0, 4)  # STATUS_MATERIAL_NONCONVERGENCE
             wp.atomic_min(status_buf, 3, elem_ids[e])
@@ -368,12 +401,12 @@ class Tet4Handler:
 
     def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
         fsize = np.dtype(prec.np_float).itemsize
-        if block.law_type not in LAW_PLASTIC_STATE_COLS:
+        if block.law_type not in LAW_STATE_COLS:
             raise KeyError(
                 f"Unsupported material law {block.law_type!r}. "
-                f"Available: {sorted(LAW_PLASTIC_STATE_COLS)}"
+                f"Available: {sorted(LAW_STATE_COLS)}"
             )
-        n_state = LAW_PLASTIC_STATE_COLS[block.law_type]
+        n_state = LAW_STATE_COLS[block.law_type]
         if block.failure_type is None:
             n_fail = 0
         elif block.failure_type not in FAILURE_STATE_COLS:
@@ -400,7 +433,9 @@ class Tet4Handler:
     ) -> Tet4BlockState:
         kernels = _build_tet4_kernels(block.law_type, block.failure_type, prec)
         mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
-        _validate_failure_state_cols(block.law_type, mat_spec.n_state, fail_spec.fail_type)
+        _validate_failure_state_cols(
+            block.law_type, LAW_PLASTIC_STATE_COLS[block.law_type], fail_spec.fail_type
+        )
         PropParams = kernels["prop_struct"]
 
         n_elem = len(block.conn)
@@ -513,7 +548,7 @@ class Tet4Handler:
         s_scaled = s_dev / safe[:, None, None]
         vm = np.where(scale > 0.0, scale * np.sqrt(1.5 * np.sum(s_scaled * s_scaled, axis=(1, 2))), 0.0)
         fields = {"von_mises": vm, "pressure": pressure, "active": block_state.active.numpy()}
-        if block_state.n_state >= 1:
+        if LAW_PLASTIC_STATE_COLS.get(block_state.block.law_type, 0) >= 1:
             fields["eff_plastic_strain"] = block_state.state.numpy()[:, 0].astype(np.float64)
         if block_state.n_fail_state >= 1:
             fields["damage"] = block_state.fail_state.numpy()[:, 0].astype(np.float64)

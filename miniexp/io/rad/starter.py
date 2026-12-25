@@ -22,15 +22,17 @@ import numpy as np
 from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial, Model, Part,
-    SolidProperty, TabulatedPlasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
+    SolidProperty, TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
+    _check_int32_id,
 )
 from .cards import (
     _parse_id, _parse_id_list_lines, _parse_int, _parse_mixed_row, _parse_node_line,
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
 from .materials import (
-    _PendingLaw36, _parse_fail_johnson, _parse_funct, _parse_mat_law1,
-    _parse_mat_law2, _parse_mat_law36, _parse_mat_law44, _parse_mat_plas_zeril, _reject_zeril_filter,
+    _PendingLaw36, _PendingViscProny, _parse_fail_johnson, _parse_funct, _parse_mat_law1,
+    _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law44, _parse_mat_plas_zeril,
+    _parse_visc_prony, _reject_zeril_filter,
 )
 
 
@@ -52,6 +54,7 @@ class _RadState:
         default_factory=list
     )
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
+    visc_prony_raw: List[_PendingViscProny] = field(default_factory=list)
 
     def _ctx(self, hdr: List[str], lineno: int) -> str:
         return f"{self.source_name}:{lineno} /{'/'.join(hdr)}"
@@ -276,10 +279,13 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "MAT/LAW2": _parse_mat_law2,
     "MAT/PLAS_JOHNS": _parse_mat_law2,
     "MAT/PLAS_ZERIL": _parse_mat_plas_zeril,
+    "MAT/LAW34": _parse_mat_law34,
+    "MAT/BOLTZMAN": _parse_mat_law34,
     "MAT/LAW36": _parse_mat_law36,
     "MAT/PLAS_TAB": _parse_mat_law36,
     "MAT/LAW44": _parse_mat_law44,
     "MAT/COWPER": _parse_mat_law44,
+    "VISC/PRONY": _parse_visc_prony,
     "FAIL/JOHNSON": _parse_fail_johnson,
     "GRNOD": _parse_grnod,
     "BCS": _parse_bcs,
@@ -339,6 +345,11 @@ def _apply_unit_scale(st: _RadState) -> None:
         elif isinstance(mat, TabulatedPlasticMaterial):
             mat.E *= f_sig
             mat.curves = [(r * f_rate, x, y * f_sig) for r, x, y in mat.curves]
+        elif isinstance(mat, ViscoelasticMaterial):
+            mat.K_inf *= f_sig
+            mat.G_inf *= f_sig
+            mat.prony_shear = [(g * f_sig, b * f_rate) for g, b in mat.prony_shear]
+            mat.prony_bulk = [(k * f_sig, b * f_rate) for k, b in mat.prony_bulk]
     for fm in st.model.failures.values():
         if isinstance(fm, JohnsonCookFailure):
             fm.eps0_dot *= f_rate
@@ -355,6 +366,12 @@ def _resolve_starter(st: _RadState) -> Model:
 
     for pending in st.law36_raw:
         pending.resolve(model)
+    seen_visc: set[int] = set()
+    for pending_v in st.visc_prony_raw:
+        if pending_v.mat_id in seen_visc:
+            raise ValueError(f"{pending_v.ctx}: Duplicate /VISC/PRONY for mat_id={pending_v.mat_id}")
+        seen_visc.add(pending_v.mat_id)
+        pending_v.resolve(model)
     _apply_unit_scale(st)
 
     # mmain.F90:2199-2203 supplies the filtered material rate to

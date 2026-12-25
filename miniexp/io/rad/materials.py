@@ -34,7 +34,8 @@ from typing import TYPE_CHECKING, List
 
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial,
-    Model, TabulatedPlasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
+    MAX_PRONY_TERMS, Model, TabulatedPlasticMaterial, ViscoelasticMaterial,
+    ZerilliArmstrongMaterial, _check_int32_id,
 )
 from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
 
@@ -228,6 +229,96 @@ def _parse_mat_plas_zeril(st: _RadState, hdr: List[str], lines: List[str], linen
         temp_ref=temp if temp > 0 else 300.0, sigma_max=sig_max,
         icc=int(icc or 1), eps_max=eps_max,
     ))
+
+
+def _parse_mat_law34(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    _check_cards(lines, 4, 5, ctx)
+    mid, name, rho = _material_header(hdr, lines, ctx)
+    K, = _parse_row_floats(lines[2], 1, ctx=ctx)
+    G0, Gl, beta = _parse_row_floats(lines[3], 3, ctx=ctx)
+    if len(lines) > 4 and lines[4].strip():
+        p0, phi, gamma0 = _parse_row_floats(lines[4], 3, ctx=ctx)
+        if p0 != 0.0 or phi != 0.0 or gamma0 != 0.0:
+            raise ValueError(f"Unsupported foam air pressure P0/Phi/Gamma0 in {ctx}")
+    if rho <= 0.0 or K <= 0.0 or G0 <= 0.0 or Gl < 0.0 or G0 < Gl or beta <= 0.0:
+        raise ValueError(
+            f"Invalid LAW34 parameters (rho={rho}, K={K}, G0={G0}, Gl={Gl}, beta={beta}) in {ctx}"
+        )
+    st.model.add_material(
+        ViscoelasticMaterial.from_boltzmann(
+            mat_id=mid, name=name, rho=rho, K=K, G0=G0, G_inf=Gl, beta=beta
+        )
+    )
+
+
+@dataclass
+class _PendingViscProny:
+    """/VISC/PRONY cards may appear before or after the referenced /MAT/LAW1 card."""
+
+    mat_id: int
+    prony_shear: List[tuple[float, float]]
+    prony_bulk: List[tuple[float, float]]
+    ctx: str
+
+    def resolve(self, model: Model) -> None:
+        if self.mat_id not in model.materials:
+            raise KeyError(f"{self.ctx}: Undefined material ID={self.mat_id}")
+        base = model.materials[self.mat_id]
+        if not isinstance(base, ElasticMaterial):
+            raise ValueError(
+                f"{self.ctx}: /VISC/PRONY only supports /MAT/LAW1 base material, "
+                f"got {base.law_type!r} (mat_id={self.mat_id})"
+            )
+        if not (-1.0 < base.nu < 0.5) or base.E <= 0.0 or base.rho <= 0.0:
+            raise ValueError(f"{self.ctx}: Invalid base elastic properties on mat_id={self.mat_id}")
+        K_inf = base.E / (3.0 * (1.0 - 2.0 * base.nu))
+        G_inf = base.E / (2.0 * (1.0 + base.nu))
+        model.materials[self.mat_id] = ViscoelasticMaterial(
+            mat_id=base.mat_id,
+            name=base.name,
+            rho=base.rho,
+            K_inf=K_inf,
+            G_inf=G_inf,
+            prony_shear=list(self.prony_shear),
+            prony_bulk=list(self.prony_bulk),
+        )
+
+
+def _parse_visc_prony(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 3:
+        raise ValueError(f"Expected /VISC/PRONY/<mat_id> in {ctx}")
+    mid = _parse_id(hdr[2], "mat_id", ctx)
+    if not lines:
+        raise ValueError(f"Incomplete block in {ctx}")
+    m_order, kv, itab, ishape = _parse_mixed_row(
+        lines[0], [_I, _BLANK, _F, _I, _I], ctx=ctx, required=1
+    )
+    if not (1 <= m_order <= MAX_PRONY_TERMS):
+        raise ValueError(
+            f"Unsupported Prony order M={m_order} (supported: 1..{MAX_PRONY_TERMS}) in {ctx}"
+        )
+    if kv != 0.0 or itab != 0 or ishape != 0:
+        raise ValueError(f"Unsupported K_v/Itab/Ishape ({kv}, {itab}, {ishape}) in {ctx}")
+    _check_cards(lines, 1 + m_order, 1 + m_order, ctx)
+    prony_shear: List[tuple[float, float]] = []
+    prony_bulk: List[tuple[float, float]] = []
+    for i in range(m_order):
+        gi, bi, ki, bki = _parse_row_floats(lines[1 + i], 4, ctx=ctx)
+        if gi < 0.0 or ki < 0.0 or bi < 0.0 or bki < 0.0:
+            raise ValueError(f"Negative Prony parameter in {ctx} row {i + 1}")
+        if gi > 0.0 and bi <= 0.0:
+            raise ValueError(f"Expected Beta_i > 0 when G_i > 0 in {ctx} row {i + 1}")
+        if ki > 0.0 and bki <= 0.0:
+            raise ValueError(f"Expected Beta_ki > 0 when K_i > 0 in {ctx} row {i + 1}")
+        if gi == 0.0 and ki == 0.0:
+            raise ValueError(f"Expected at least one of G_i or K_i > 0 in {ctx} row {i + 1}")
+        if gi > 0.0:
+            prony_shear.append((gi, bi))
+        if ki > 0.0:
+            prony_bulk.append((ki, bki))
+    st.visc_prony_raw.append(_PendingViscProny(mid, prony_shear, prony_bulk, ctx))
 
 
 def _parse_fail_johnson(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:

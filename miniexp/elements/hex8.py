@@ -85,6 +85,38 @@ def _build_hex8_kernels(
     mat_update = mat_spec.update_stress
     mat_cs = mat_spec.sound_speed
     mat_g = mat_spec.tangent_shear
+    needs_kin = mat_spec.needs_kinematics
+
+    if needs_kin:
+        @wp.func
+        def call_mat_update(
+            sig: mat33_t,
+            D_in: mat33_t,
+            L_in: mat33_t,
+            Q_in: mat33_t,
+            dt_in: f_t,
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+            af: wp.array(dtype=f_t),
+            ai: wp.array(dtype=wp.int32),
+        ) -> tuple[mat33_t, f_t, wp.int32]:
+            return mat_update(sig, D_in, L_in, Q_in, dt_in, mp, st, ip, af, ai)
+    else:
+        @wp.func
+        def call_mat_update(
+            sig: mat33_t,
+            D_in: mat33_t,
+            L_in: mat33_t,
+            Q_in: mat33_t,
+            dt_in: f_t,
+            mp: MatParams,
+            st: wp.array2d(dtype=f_t),
+            ip: wp.int32,
+            af: wp.array(dtype=f_t),
+            ai: wp.array(dtype=wp.int32),
+        ) -> tuple[mat33_t, f_t, wp.int32]:
+            return mat_update(sig, D_in, dt_in, mp, st, ip, af, ai)
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
@@ -380,7 +412,7 @@ def _build_hex8_kernels(
             old_state[c] = state[e, c]
         for c in range(wp.static(n_fail)):
             old_damage[c] = fail_state[e, c]
-        sig_new, d_ie_mat, mat_ok = mat_update(sig_rot, D, dt_old, mat_p, state, e, aux_f, aux_i)
+        sig_new, d_ie_mat, mat_ok = call_mat_update(sig_rot, D, L, Q, dt_old, mat_p, state, e, aux_f, aux_i)
         if mat_ok == 0:
             wp.atomic_max(status_buf, 0, 4)  # STATUS_MATERIAL_NONCONVERGENCE
             wp.atomic_min(status_buf, 3, elem_ids[e])
@@ -610,14 +642,14 @@ class Hex8Handler:
         """Estimate device buffer bytes for a Hex8 element block before allocation."""
         n_elem = int(block.conn.shape[0])
         fsize = 8 if prec.name == "float64" else 4
-        from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS
+        from miniexp.model.materials import FAILURE_STATE_COLS, LAW_STATE_COLS
 
-        if block.law_type not in LAW_PLASTIC_STATE_COLS:
+        if block.law_type not in LAW_STATE_COLS:
             raise KeyError(
                 f"Unsupported material law {block.law_type!r}. "
-                f"Available: {sorted(LAW_PLASTIC_STATE_COLS)}"
+                f"Available: {sorted(LAW_STATE_COLS)}"
             )
-        n_state = LAW_PLASTIC_STATE_COLS[block.law_type]
+        n_state = LAW_STATE_COLS[block.law_type]
         if block.failure_type is None:
             n_fail = 0
         elif block.failure_type not in FAILURE_STATE_COLS:
@@ -657,7 +689,11 @@ class Hex8Handler:
         kernels = _build_hex8_kernels(block.law_type, block.failure_type, prec)
         mat_spec = kernels["mat_spec"]
         fail_spec = kernels["fail_spec"]
-        _validate_failure_state_cols(block.law_type, mat_spec.n_state, fail_spec.fail_type)
+        from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
+
+        _validate_failure_state_cols(
+            block.law_type, LAW_PLASTIC_STATE_COLS[block.law_type], fail_spec.fail_type
+        )
         PropParams = kernels["prop_struct"]
 
         n_elem = int(block.conn.shape[0])
@@ -832,7 +868,9 @@ class Hex8Handler:
             "pressure": pressure,
             "active": np.asarray(block_state.active.numpy(), dtype=np.int32),
         }
-        if block_state.n_state >= 1:
+        from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
+
+        if LAW_PLASTIC_STATE_COLS.get(block_state.block.law_type, 0) >= 1:
             st = np.asarray(block_state.state.numpy(), dtype=np.float64)
             fields["eff_plastic_strain"] = st[:, 0]
         if block_state.n_fail_state >= 1:

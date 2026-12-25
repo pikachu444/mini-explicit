@@ -1,0 +1,266 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
+#   - engine/source/materials/mat/mat034/sigeps34.F
+#   - starter/source/materials/mat/mat034/hm_read_mat34.F
+#   - starter/source/materials/time_step/dt34law.F
+#   - engine/source/materials/visc/visc_prony.F
+# Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
+# Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
+
+"""LAW34 Boltzmann & multi-term Prony series viscoelastic material.
+
+Governing equations (corotational / Hughes-Winget objective rate):
+  sigma(t) = K_inf * tr(eps(t)) * I + 2 * G_inf * dev(eps(t))
+           + sum_{k=1}^{M} [ h_k(t) + q_k(t) * I ]
+
+  Each Maxwell branch evolves independently via the exact exponential
+  integrator under piecewise-constant midpoint strain rate D:
+    h_k^{rot} = Q * h_k^n * Q^T  (symmetrized)
+    h_k^{n+1} = exp(-beta_k * dt) * h_k^{rot}
+              + 2 * G_k * dt * phi1(beta_k * dt) * dev(D)
+    q_k^{n+1} = exp(-beta_kk * dt) * q_k^n
+              + K_k * dt * phi1(beta_kk * dt) * tr(D)
+  where phi1(x) = (1 - exp(-x)) / x (Taylor-guarded for x < 1e-4).
+
+  Instantaneous moduli used for the Courant bound:
+    G_0 = G_inf + sum G_k,   K_0 = K_inf + sum K_k
+    c_dil = sqrt((K_0 + 4/3 * G_0) / rho)
+
+  Note on OpenCourant LAW34 / /VISC/PRONY correspondence:
+    OpenCourant sigeps34.F stores viscous strain UVAR(1..6) for a single
+    Boltzmann shear branch (G_v = G_0 - G_inf) and optionally adds a foam
+    air-pressure term (P0, Phi, Gamma0). Here we store symmetric deviatoric
+    overstress h_k and volumetric overstress q_k directly so 1-term Boltzmann
+    (/MAT/LAW34) and multi-term shear+bulk Prony (/VISC/PRONY) share one exact,
+    branch-free objective kernel. Note that OpenCourant excludes /VISC/PRONY
+    viscous stress (SV1..SV6) work from INTERNAL ENERGY, whereas miniexp
+    integrates total Cauchy stress work via midpoint_work so KE + IE is conserved.
+
+State variables (n_state = 42 = MAX_PRONY_TERMS(6) * 7):
+  For branch k in [0, 5] with offset off = 7 * k:
+    state[ip, off + 0..5] = h_k (xx, yy, zz, xy, yz, zx) deviatoric overstress
+    state[ip, off + 6]    = q_k volumetric overstress
+
+Parameters (consistent mass-length-time units, e.g. SI):
+  | Name        | Description                                  | SI Unit  |
+  |-------------|----------------------------------------------|----------|
+  | rho         | Initial mass density (> 0)                   | kg/m^3   |
+  | K_inf       | Equilibrium (long-term) bulk modulus (> 0)   | Pa       |
+  | G_inf       | Equilibrium (long-term) shear modulus (>= 0) | Pa       |
+  | prony_shear | Up to 6 (G_k, beta_k) pairs (G_k>=0, beta>0) | Pa, 1/s  |
+  | prony_bulk  | Up to 6 (K_k, beta_kk) pairs (K_k>=0,beta>0) | Pa, 1/s  |
+"""
+
+import functools
+import math
+from typing import Any
+
+import warp as wp
+
+wp.set_module_options({"fuse_fp": False})
+
+from miniexp.materials.base import MaterialLawSpec, midpoint_work
+from miniexp.model import MAX_PRONY_TERMS, PRONY_STATE_PER_TERM, ViscoelasticMaterial
+from miniexp.precision import Precision
+
+
+@functools.lru_cache(maxsize=4)
+def make_law34_spec(prec: Precision) -> MaterialLawSpec:
+    f_t = prec.wp_float
+    m_t = prec.wp_mat33
+    vec6_t = wp.types.vector(length=MAX_PRONY_TERMS, dtype=f_t)
+    n_state = MAX_PRONY_TERMS * PRONY_STATE_PER_TERM
+
+    @wp.struct
+    class Law34Params:
+        rho: f_t
+        K_inf: f_t
+        G_inf: f_t
+        K0: f_t
+        G0: f_t
+        c_dil: f_t
+        n_terms: wp.int32
+        G_k: vec6_t
+        beta_k: vec6_t
+        K_k: vec6_t
+        beta_kk: vec6_t
+
+    phi1_thresh = 1.0e-3 if prec.name == "float64" else 0.1
+
+    @wp.func
+    def phi1(x: f_t) -> f_t:
+        # Use 4th-order Taylor below a precision-aware threshold to avoid
+        # catastrophic cancellation in (1 - exp(-x)) / x (especially in float32).
+        if x < f_t(phi1_thresh):
+            return f_t(1.0) - x * (
+                f_t(0.5)
+                - x * (
+                    f_t(1.0) / f_t(6.0)
+                    - x * (f_t(1.0) / f_t(24.0) - x * (f_t(1.0) / f_t(120.0)))
+                )
+            )
+        return (f_t(1.0) - wp.exp(-x)) / x
+
+    @wp.func
+    def update_stress(
+        sigma: m_t,
+        D: m_t,
+        L: m_t,
+        Q: m_t,
+        dt: f_t,
+        params: Law34Params,
+        state: wp.array2d(dtype=f_t),
+        ip: wp.int32,
+        aux_f: wp.array(dtype=f_t),
+        aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[m_t, f_t, wp.int32]:
+        if dt <= f_t(0.0):
+            return sigma, f_t(0.0), wp.int32(1)
+
+        third = f_t(1.0) / f_t(3.0)
+        eye = wp.identity(n=3, dtype=f_t)
+        trD = wp.trace(D)
+        D_dev = D - (trD * third) * eye
+
+        d_sig = (params.K_inf * trD * dt) * eye + (f_t(2.0) * params.G_inf * dt) * D_dev
+        Qt = wp.transpose(Q)
+
+        for k in range(params.n_terms):
+            off = 7 * k
+            gk = params.G_k[k]
+            if gk > f_t(0.0):
+                h_xx = state[ip, off + 0]
+                h_yy = state[ip, off + 1]
+                h_zz = state[ip, off + 2]
+                h_xy = state[ip, off + 3]
+                h_yz = state[ip, off + 4]
+                h_zx = state[ip, off + 5]
+                h = m_t(
+                    h_xx, h_xy, h_zx,
+                    h_xy, h_yy, h_yz,
+                    h_zx, h_yz, h_zz,
+                )
+                h_rot = Q * h * Qt
+                h_rot = f_t(0.5) * (h_rot + wp.transpose(h_rot))
+                x = params.beta_k[k] * dt
+                decay = wp.exp(-x)
+                fac = f_t(2.0) * gk * dt * phi1(x)
+                h_new = decay * h_rot + fac * D_dev
+                h_new = h_new - (wp.trace(h_new) * third) * eye
+                d_sig = d_sig + (h_new - h_rot)
+                state[ip, off + 0] = h_new[0, 0]
+                state[ip, off + 1] = h_new[1, 1]
+                state[ip, off + 2] = h_new[2, 2]
+                state[ip, off + 3] = h_new[0, 1]
+                state[ip, off + 4] = h_new[1, 2]
+                state[ip, off + 5] = h_new[0, 2]
+
+            kk = params.K_k[k]
+            if kk > f_t(0.0):
+                q_old = state[ip, off + 6]
+                xk = params.beta_kk[k] * dt
+                decay_k = wp.exp(-xk)
+                fack = kk * dt * phi1(xk)
+                q_new = decay_k * q_old + fack * trD
+                d_sig = d_sig + (q_new - q_old) * eye
+                state[ip, off + 6] = q_new
+
+        sig_new = sigma + d_sig
+        sig_new = f_t(0.5) * (sig_new + wp.transpose(sig_new))
+        d_ie = f_t(midpoint_work(sigma, sig_new, D, dt))
+        return sig_new, d_ie, wp.int32(1)
+
+    @wp.func
+    def sound_speed(params: Law34Params) -> f_t:
+        return params.c_dil
+
+    @wp.func
+    def tangent_shear(
+        params: Law34Params,
+        state: wp.array2d(dtype=f_t),
+        ip: wp.int32,
+    ) -> f_t:
+        return params.G0
+
+    def pack_params(mat: ViscoelasticMaterial) -> Any:
+        if not math.isfinite(mat.rho) or mat.rho <= 0.0:
+            raise ValueError(f"ViscoelasticMaterial rho must be > 0, got {mat.rho}")
+        if not math.isfinite(mat.K_inf) or mat.K_inf <= 0.0:
+            raise ValueError(f"ViscoelasticMaterial K_inf must be > 0, got {mat.K_inf}")
+        if not math.isfinite(mat.G_inf) or mat.G_inf < 0.0:
+            raise ValueError(f"ViscoelasticMaterial G_inf must be >= 0, got {mat.G_inf}")
+        if len(mat.prony_shear) > MAX_PRONY_TERMS:
+            raise ValueError(
+                f"ViscoelasticMaterial {mat.mat_id} supports at most {MAX_PRONY_TERMS} "
+                f"shear Prony terms, got {len(mat.prony_shear)}"
+            )
+        if len(mat.prony_bulk) > MAX_PRONY_TERMS:
+            raise ValueError(
+                f"ViscoelasticMaterial {mat.mat_id} supports at most {MAX_PRONY_TERMS} "
+                f"bulk Prony terms, got {len(mat.prony_bulk)}"
+            )
+
+        g_list = [0.0] * MAX_PRONY_TERMS
+        b_list = [0.0] * MAX_PRONY_TERMS
+        k_list = [0.0] * MAX_PRONY_TERMS
+        bk_list = [0.0] * MAX_PRONY_TERMS
+        G0 = float(mat.G_inf)
+        K0 = float(mat.K_inf)
+
+        for i, (gi, bi) in enumerate(mat.prony_shear):
+            if not (math.isfinite(gi) and math.isfinite(bi)):
+                raise ValueError(f"Non-finite shear Prony term {(gi, bi)} in mat {mat.mat_id}")
+            if gi < 0.0:
+                raise ValueError(f"Shear Prony modulus G_k must be >= 0, got {gi}")
+            if gi > 0.0 and bi <= 0.0:
+                raise ValueError(f"Shear Prony decay beta_k must be > 0 when G_k > 0, got {bi}")
+            if bi < 0.0:
+                raise ValueError(f"Shear Prony decay beta_k must be >= 0, got {bi}")
+            g_list[i] = float(gi)
+            b_list[i] = float(bi)
+            G0 += float(gi)
+
+        for i, (ki, bki) in enumerate(mat.prony_bulk):
+            if not (math.isfinite(ki) and math.isfinite(bki)):
+                raise ValueError(f"Non-finite bulk Prony term {(ki, bki)} in mat {mat.mat_id}")
+            if ki < 0.0:
+                raise ValueError(f"Bulk Prony modulus K_k must be >= 0, got {ki}")
+            if ki > 0.0 and bki <= 0.0:
+                raise ValueError(f"Bulk Prony decay beta_kk must be > 0 when K_k > 0, got {bki}")
+            if bki < 0.0:
+                raise ValueError(f"Bulk Prony decay beta_kk must be >= 0, got {bki}")
+            k_list[i] = float(ki)
+            bk_list[i] = float(bki)
+            K0 += float(ki)
+
+        if not (math.isfinite(G0) and G0 > 0.0):
+            raise ValueError(f"ViscoelasticMaterial instantaneous G0 must be > 0, got {G0}")
+        if not (math.isfinite(K0) and K0 > 0.0):
+            raise ValueError(f"ViscoelasticMaterial instantaneous K0 must be > 0, got {K0}")
+
+        p = Law34Params()
+        p.rho = float(mat.rho)
+        p.K_inf = float(mat.K_inf)
+        p.G_inf = float(mat.G_inf)
+        p.K0 = K0
+        p.G0 = G0
+        p.c_dil = math.sqrt((K0 + (4.0 / 3.0) * G0) / float(mat.rho))
+        p.n_terms = max(len(mat.prony_shear), len(mat.prony_bulk))
+        p.G_k = vec6_t(*g_list)
+        p.beta_k = vec6_t(*b_list)
+        p.K_k = vec6_t(*k_list)
+        p.beta_kk = vec6_t(*bk_list)
+        return p
+
+    return MaterialLawSpec(
+        law_type="law34_viscoelastic",
+        n_state=n_state,
+        param_struct=Law34Params,
+        pack_params=pack_params,
+        update_stress=update_stress,
+        sound_speed=sound_speed,
+        tangent_shear=tangent_shear,
+        needs_kinematics=True,
+    )

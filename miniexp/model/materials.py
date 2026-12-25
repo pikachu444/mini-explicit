@@ -14,11 +14,24 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+MAX_PRONY_TERMS: int = 6
+PRONY_STATE_PER_TERM: int = 7
+
 # Keep the IR independent of Warp. Element handlers recheck the actual law spec.
+LAW_STATE_COLS: Dict[str, int] = {
+    "law01_elastic": 0,
+    "law02_johnson_cook": 3,
+    "law02_zerilli_armstrong": 3,
+    "law34_viscoelastic": MAX_PRONY_TERMS * PRONY_STATE_PER_TERM,
+    "law36_plas_tab": 3,
+    "law44_cowper_symonds": 3,
+}
+
 LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
     "law01_elastic": 0,
     "law02_johnson_cook": 3,
     "law02_zerilli_armstrong": 3,
+    "law34_viscoelastic": 0,
     "law36_plas_tab": 3,
     "law44_cowper_symonds": 3,
 }
@@ -180,6 +193,41 @@ class ZerilliArmstrongMaterial(Material):
 
     def __post_init__(self) -> None:
         self.law_type = "law02_zerilli_armstrong"
+
+
+@dataclass
+class ViscoelasticMaterial(Material):
+    """Boltzmann / multi-term Prony series viscoelastic material (OpenCourant LAW34 / /VISC/PRONY)."""
+
+    K_inf: float = 0.0
+    G_inf: float = 0.0
+    prony_shear: List[Tuple[float, float]] = field(default_factory=list)
+    prony_bulk: List[Tuple[float, float]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.law_type = "law34_viscoelastic"
+
+    @classmethod
+    def from_boltzmann(
+        cls,
+        mat_id: int,
+        name: str,
+        rho: float,
+        K: float,
+        G0: float,
+        G_inf: float,
+        beta: float,
+    ) -> "ViscoelasticMaterial":
+        """Construct 1-term Boltzmann viscoelasticity matching OpenCourant /MAT/LAW34."""
+        if G0 < G_inf or G_inf < 0.0:
+            raise ValueError(
+                f"LAW34 mat {mat_id} requires G0 >= G_inf >= 0, got G0={G0}, G_inf={G_inf}"
+            )
+        if beta <= 0.0:
+            raise ValueError(f"LAW34 mat {mat_id} requires beta > 0, got beta={beta}")
+        gv = G0 - G_inf
+        shear = [(gv, beta)] if gv > 0.0 else []
+        return cls(mat_id=mat_id, name=name, rho=rho, K_inf=K, G_inf=G_inf, prony_shear=shear)
 
 
 @dataclass
