@@ -28,7 +28,7 @@ import warnings
 
 from miniexp.model.core import Model
 from miniexp.model.entities import ELEM_NODE_COUNTS, ElementBlock
-from miniexp.model.materials import FAILURE_STATE_COLS, LAW_STATE_COLS
+from miniexp.model.materials import estimate_material_table_bytes, resolve_state_cols
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
 _DATACENTER_GPU_TOKENS = ("a100", "h100", "h200", "v100", "p100", "b100", "b200", "gh200", "tesla")
@@ -99,21 +99,7 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     fsize = 8 if precision_name == "float64" else 4
     n_elem = int(block.conn.shape[0])
     npe = ELEM_NODE_COUNTS.get(block.elem_type, int(block.conn.shape[1]) if block.conn.ndim == 2 else 8)
-    if block.law_type not in LAW_STATE_COLS:
-        raise KeyError(
-            f"Unsupported material law {block.law_type!r}. "
-            f"Available: {sorted(LAW_STATE_COLS)}"
-        )
-    n_state = LAW_STATE_COLS[block.law_type]
-    if block.failure_type is None:
-        n_fail = 0
-    elif block.failure_type not in FAILURE_STATE_COLS:
-        raise KeyError(
-            f"Unsupported failure model {block.failure_type!r}. "
-            f"Available: {sorted(FAILURE_STATE_COLS)}"
-        )
-    else:
-        n_fail = FAILURE_STATE_COLS[block.failure_type]
+    n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
     hg_cols = 12 if block.elem_type == "hex8" else 0
     per_elem = (
         npe * 4  # conn
@@ -128,21 +114,7 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     total += len(block.materials) * (32 * fsize + 8)
     prop_floats = 3 if block.elem_type == "tet4" else 5
     total += len(block.properties) * (prop_floats * fsize)
-    for mat in block.materials.values():
-        curves = getattr(mat, "curves", None)
-        if curves:
-            n_pts = sum(len(c[1]) for c in curves)
-            total += (2 * n_pts + len(curves) * 4) * fsize + len(curves) * 16
-        load_curve = getattr(mat, "load_curve", None)
-        if load_curve is not None:
-            n_pts = len(load_curve[0])
-            unload_curve = getattr(mat, "unload_curve", None)
-            if unload_curve is not None:
-                n_pts += len(unload_curve[0])
-            total += 2 * n_pts * fsize + 4
-        ogden_terms = getattr(mat, "ogden_terms", None)
-        if ogden_terms:
-            total += 2 * len(ogden_terms) * fsize + 4
+    total += estimate_material_table_bytes(block.materials, fsize)
     return int(total)
 
 

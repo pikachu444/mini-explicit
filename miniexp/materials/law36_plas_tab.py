@@ -296,4 +296,5 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
         pack_block_params=pack_block_params,
+        n_plastic_state=3,
     )

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -46,6 +46,44 @@ FAILURE_STATE_COLS: Dict[str, int] = {
     "fail_plastic_strain": 1,
     "fail_johnson_cook": 1,
 }
+
+
+def resolve_state_cols(law_type: str, failure_type: Optional[str]) -> Tuple[int, int]:
+    """Return (n_state, n_fail) from IR tables, failing fast on unknown IDs."""
+    if law_type not in LAW_STATE_COLS:
+        raise KeyError(
+            f"Unsupported material law {law_type!r}. Available: {sorted(LAW_STATE_COLS)}"
+        )
+    if failure_type is None:
+        n_fail = 0
+    elif failure_type not in FAILURE_STATE_COLS:
+        raise KeyError(
+            f"Unsupported failure model {failure_type!r}. "
+            f"Available: {sorted(FAILURE_STATE_COLS)}"
+        )
+    else:
+        n_fail = FAILURE_STATE_COLS[failure_type]
+    return LAW_STATE_COLS[law_type], n_fail
+
+
+def estimate_material_table_bytes(materials: Mapping[int, "Material"], fsize: int) -> int:
+    """Estimate device auxiliary buffer bytes for tabulated/parameterized laws (Warp-free).
+
+    Single source of truth shared by `miniexp.resources` and element block estimators.
+    """
+    total = 0
+    for mat in materials.values():
+        if isinstance(mat, TabulatedPlasticMaterial) and mat.curves:
+            n_pts = sum(len(c[1]) for c in mat.curves)
+            total += (2 * n_pts + len(mat.curves) * 4) * fsize + len(mat.curves) * 16
+        elif isinstance(mat, TabulatedFoamMaterial) and mat.load_curve is not None:
+            n_pts = len(mat.load_curve[0])
+            if mat.unload_curve is not None:
+                n_pts += len(mat.unload_curve[0])
+            total += 2 * n_pts * fsize + 4
+        elif isinstance(mat, HyperelasticMaterial) and mat.ogden_terms:
+            total += 2 * len(mat.ogden_terms) * fsize + 4
+    return int(total)
 
 
 def _rate_mode_code(mode: str) -> int:

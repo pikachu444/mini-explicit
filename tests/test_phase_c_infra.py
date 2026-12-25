@@ -65,6 +65,10 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     assert not any(m.startswith("miniexp.io") for m in solver_imports), (
         f"solver.py must not import miniexp.io: {solver_imports}"
     )
+    solver_kernel_imports = _imports_in_file(REPO_ROOT / "miniexp" / "_solver_kernels.py")
+    assert not any(m.startswith("miniexp.io") for m in solver_kernel_imports), (
+        f"_solver_kernels.py must not import miniexp.io: {solver_kernel_imports}"
+    )
 
     res_imports = _imports_in_file(REPO_ROOT / "miniexp" / "resources.py")
     top_level_tree = ast.parse((REPO_ROOT / "miniexp" / "resources.py").read_text(encoding="utf-8"))
@@ -374,6 +378,17 @@ def test_warp_module_conventions() -> None:
         assert _has_fuse_fp_false(tree), f"{rel} must call wp.set_module_options({{'fuse_fp': False}})"
     assert len(warp_modules) >= 14, f"Expected >= 14 Warp modules, found {len(warp_modules)}"
 
+    # Host-only modules must stay free of @wp.* decorators so host edits never invalidate CUDA PTX cache.
+    host_only = (
+        "miniexp/elements/hex8.py",
+        "miniexp/elements/tet4.py",
+        "miniexp/elements/_common.py",
+        "miniexp/solver.py",
+    )
+    warp_rels = {p.relative_to(REPO_ROOT).as_posix() for p in warp_modules}
+    for rel in host_only:
+        assert rel not in warp_rels, f"Host-only module {rel} must not contain @wp.* decorators"
+
 
 def test_manual_html_in_sync(tmp_path: Path) -> None:
     """Verify committed docs/manual.html matches fresh output of docs/build_manual.py."""
@@ -464,12 +479,50 @@ def test_state_col_tables_match_registries() -> None:
     assert set(LAW_STATE_COLS) == set(MATERIAL_FACTORIES)
     assert set(LAW_PLASTIC_STATE_COLS) == set(MATERIAL_FACTORIES)
     for law_type in MATERIAL_FACTORIES:
-        assert get_material_spec(law_type, prec).n_state == LAW_STATE_COLS[law_type]
+        spec = get_material_spec(law_type, prec)
+        assert spec.n_state == LAW_STATE_COLS[law_type]
+        assert spec.n_plastic_state == LAW_PLASTIC_STATE_COLS[law_type]
         assert 0 <= LAW_PLASTIC_STATE_COLS[law_type] <= LAW_STATE_COLS[law_type]
 
     assert set(FAILURE_STATE_COLS) == set(FAILURE_FACTORIES)
     for fail_type in FAILURE_FACTORIES:
         assert get_failure_spec(fail_type, prec).n_fail_state == FAILURE_STATE_COLS[fail_type]
+
+
+def test_material_aux_bytes_estimate_covers_packed_buffers() -> None:
+    """Verify single-source aux estimator covers actual packed aux_f bytes for LAW36/70/42."""
+    from miniexp.materials import get_material_spec
+    from miniexp.model import HyperelasticMaterial, TabulatedFoamMaterial, TabulatedPlasticMaterial
+    from miniexp.model.materials import estimate_material_table_bytes
+    from miniexp.precision import get_precision
+
+    mats = [
+        TabulatedPlasticMaterial(
+            1, "t36", 7800.0, E=2e11, nu=0.3,
+            curves=[
+                (1.0, np.array([0.0, 0.1, 0.2]), np.array([3e8, 4e8, 5e8])),
+                (10.0, np.array([0.0, 0.15, 0.3]), np.array([3.5e8, 4.5e8, 5.5e8])),
+            ],
+        ),
+        TabulatedFoamMaterial(
+            1, "f70", 100.0, E0=1e6, nu=0.1,
+            load_curve=(np.array([0.0, 0.2, 0.5]), np.array([0.0, 1e5, 3e5])),
+            unload_curve=(np.array([0.0, 0.2, 0.5]), np.array([0.0, 5e4, 2e5])),
+        ),
+        HyperelasticMaterial(
+            1, "h42", 1000.0, nu=0.45,
+            ogden_terms=[(4e5, 2.0), (-1e5, -2.0), (5e4, 4.0)],
+        ),
+    ]
+    for prec_name, fsize in (("float64", 8), ("float32", 4)):
+        prec = get_precision(prec_name)
+        for mat in mats:
+            spec = get_material_spec(mat.law_type, prec)
+            assert spec.pack_block_params is not None
+            _arr, aux_f, _aux_i = spec.pack_block_params([mat], "cpu", prec)
+            est = estimate_material_table_bytes({1: mat}, fsize)
+            actual = int(aux_f.size) * fsize
+            assert est >= actual, f"{mat.law_type}/{prec_name}: est={est} < actual={actual}"
 
 
 def test_element_registry_import_failure_does_not_stick(monkeypatch: pytest.MonkeyPatch) -> None:

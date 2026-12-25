@@ -334,8 +334,15 @@ def make_law42_spec(prec: Precision) -> MaterialLawSpec:
         amax = (f_t(0.81) * f_t(0.5) / params.GMAX) * c_max
         eti = wp.max(f_t(1.0), amax)
         gt_max = params.GMAX * eti
+        d_ie = f_t(midpoint_work(sigma, sig_new, D, dt))
+        if not (
+            wp.isfinite(sig_new)
+            and wp.isfinite(d_ie)
+            and wp.isfinite(gt_max)
+            and wp.isfinite(p_eff)
+        ):
+            return sigma, f_t(0.0), wp.int32(0)
 
-        # Persist H = F - I, gt_max, cutoff_flag
         state[ip, 0] = F_new[0, 0] - f_t(1.0)
         state[ip, 1] = F_new[0, 1]
         state[ip, 2] = F_new[0, 2]
@@ -349,7 +356,6 @@ def make_law42_spec(prec: Precision) -> MaterialLawSpec:
         state[ip, 10] = cutoff
         state[ip, 11] = p_eff
 
-        d_ie = f_t(midpoint_work(sigma, sig_new, D, dt))
         return sig_new, d_ie, wp.int32(1)
 
     @wp.func

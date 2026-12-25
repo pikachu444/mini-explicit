@@ -13,7 +13,11 @@ from typing import Any, Dict, Protocol
 
 
 class ElementHandler(Protocol):
-    """Unified interface required for every element family (hex8, tet4, shell4, bar1d)."""
+    """Unified interface required for every element family (hex8, tet4, shell4, bar1d).
+
+    Optional `rot_mass_dev`, `omega`, and `moment` parameters reserve the M6
+    6-DOF shell contract without adding overhead to pure solid handlers.
+    """
 
     elem_type: str
     nodes_per_elem: int
@@ -24,11 +28,19 @@ class ElementHandler(Protocol):
     def init_block(self, block: Any, nodes: Any, device: str, prec: Any) -> Any: ...
 
     def assemble_mass(
-        self, block_state: Any, mass_dev: Any, node_elem_count_dev: Any
+        self,
+        block_state: Any,
+        mass_dev: Any,
+        node_elem_count_dev: Any,
+        rot_mass_dev: Any = None,
     ) -> None: ...
 
     def reassemble_active_mass(
-        self, block_state: Any, mass_dev: Any, node_elem_count_dev: Any
+        self,
+        block_state: Any,
+        mass_dev: Any,
+        node_elem_count_dev: Any,
+        rot_mass_dev: Any = None,
     ) -> None: ...
 
     def launch_internal_forces(
@@ -42,6 +54,8 @@ class ElementHandler(Protocol):
         energy_buf: Any,
         status_buf: Any,
         cfl: float,
+        omega: Any = None,
+        moment: Any = None,
     ) -> None: ...
 
     def extract_cell_fields(self, block_state: Any) -> Dict[str, Any]: ...

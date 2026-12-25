@@ -191,4 +191,5 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
         update_stress=update_stress,
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
+        n_plastic_state=3,
     )

@@ -41,3 +41,4 @@ class MaterialLawSpec:
     pack_block_params: Optional[Callable[[Any, str, Any], tuple[Any, Any, Any]]] = None
     needs_kinematics: bool = False
     needs_state_sound_speed: bool = False
+    n_plastic_state: int = 0

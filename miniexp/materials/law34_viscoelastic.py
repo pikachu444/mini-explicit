@@ -37,6 +37,9 @@ Governing equations (corotational / Hughes-Winget objective rate):
     branch-free objective kernel. Note that OpenCourant excludes /VISC/PRONY
     viscous stress (SV1..SV6) work from INTERNAL ENERGY, whereas miniexp
     integrates total Cauchy stress work via midpoint_work so KE + IE is conserved.
+    In float32 with G_0 >> G_inf (e.g. Maxwell fluid G_inf = 0), incremental
+    telescoping sigma + (h_new - h_rot) can retain O(eps32 * G_0 * eps_peak)
+    residual stress after long relaxation.
 
 State variables (n_state = 42 = MAX_PRONY_TERMS(6) * 7):
   For branch k in [0, 5] with offset off = 7 * k:
@@ -150,6 +153,8 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
                 h_new = decay * h_rot + fac * D_dev
                 h_new = h_new - (wp.trace(h_new) * third) * eye
                 d_sig = d_sig + (h_new - h_rot)
+                if not (wp.isfinite(h_new) and wp.isfinite(d_sig)):
+                    return sigma, f_t(0.0), wp.int32(0)
                 state[ip, off + 0] = h_new[0, 0]
                 state[ip, off + 1] = h_new[1, 1]
                 state[ip, off + 2] = h_new[2, 2]
@@ -165,11 +170,15 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
                 fack = kk * dt * phi1(xk)
                 q_new = decay_k * q_old + fack * trD
                 d_sig = d_sig + (q_new - q_old) * eye
+                if not (wp.isfinite(q_new) and wp.isfinite(d_sig)):
+                    return sigma, f_t(0.0), wp.int32(0)
                 state[ip, off + 6] = q_new
 
         sig_new = sigma + d_sig
         sig_new = f_t(0.5) * (sig_new + wp.transpose(sig_new))
         d_ie = f_t(midpoint_work(sigma, sig_new, D, dt))
+        if not (wp.isfinite(sig_new) and wp.isfinite(d_ie)):
+            return sigma, f_t(0.0), wp.int32(0)
         return sig_new, d_ie, wp.int32(1)
 
     @wp.func

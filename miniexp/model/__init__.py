@@ -50,6 +50,8 @@ from miniexp.model.materials import (
     _law36_zero_crossing,
     _rate_mode_code,
     _validate_failure_state_cols,
+    estimate_material_table_bytes,
+    resolve_state_cols,
 )
 
 __all__ = [
@@ -92,4 +94,6 @@ __all__ = [
     "_rate_mode_code",
     "_validate_failure_state_cols",
     "_validate_node_indices",
+    "estimate_material_table_bytes",
+    "resolve_state_cols",
 ]

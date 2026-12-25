@@ -32,13 +32,19 @@ from miniexp.model.entities import (
 from miniexp.model.materials import (
     CowperSymondsMaterial,
     Curve,
+    ElasticMaterial,
     FailureModel,
+    HyperelasticMaterial,
     JohnsonCookFailure,
     JohnsonCookMaterial,
     LAW_PLASTIC_STATE_COLS,
+    MAX_OGDEN_TERMS,
+    MAX_PRONY_TERMS,
     Material,
     PlasticStrainFailure,
+    TabulatedFoamMaterial,
     TabulatedPlasticMaterial,
+    ViscoelasticMaterial,
     ZerilliArmstrongMaterial,
     _law36_zero_crossing,
     _rate_mode_code,
@@ -459,6 +465,41 @@ class Model:
                 raise ValueError("ConcentratedLoad components must be finite")
 
         for mid, mat in self.materials.items():
+            if not math.isfinite(mat.rho) or mat.rho <= 0.0:
+                raise ValueError(f"Material {mid} rho must be finite and > 0, got {mat.rho}")
+            if isinstance(mat, ElasticMaterial):
+                if not math.isfinite(mat.E) or mat.E <= 0.0:
+                    raise ValueError(f"ElasticMaterial {mid} E must be finite and > 0, got {mat.E}")
+                if not math.isfinite(mat.nu) or not (-1.0 < mat.nu < 0.5):
+                    raise ValueError(f"ElasticMaterial {mid} nu must be in (-1, 0.5), got {mat.nu}")
+            elif isinstance(mat, ViscoelasticMaterial):
+                if not math.isfinite(mat.K_inf) or mat.K_inf <= 0.0:
+                    raise ValueError(f"ViscoelasticMaterial {mid} K_inf must be > 0, got {mat.K_inf}")
+                if not math.isfinite(mat.G_inf) or mat.G_inf < 0.0:
+                    raise ValueError(f"ViscoelasticMaterial {mid} G_inf must be >= 0, got {mat.G_inf}")
+                if len(mat.prony_shear) > MAX_PRONY_TERMS or len(mat.prony_bulk) > MAX_PRONY_TERMS:
+                    raise ValueError(f"ViscoelasticMaterial {mid} exceeds MAX_PRONY_TERMS={MAX_PRONY_TERMS}")
+            elif isinstance(mat, TabulatedFoamMaterial):
+                if not math.isfinite(mat.E0) or mat.E0 <= 0.0:
+                    raise ValueError(f"TabulatedFoamMaterial {mid} E0 must be > 0, got {mat.E0}")
+                if not math.isfinite(mat.nu) or not (0.0 <= mat.nu < 0.5):
+                    raise ValueError(f"TabulatedFoamMaterial {mid} nu must be in [0, 0.5), got {mat.nu}")
+                if mat.load_curve is None:
+                    raise ValueError(f"LAW70 mat {mid} requires load_curve")
+                if mat.iflag not in (0, 1, 2, 3, 4):
+                    raise ValueError(f"TabulatedFoamMaterial {mid} iflag must be in 0..4, got {mat.iflag}")
+                if mat.iflag in (1, 2) and mat.unload_curve is None:
+                    raise ValueError(f"LAW70 mat {mid} iflag={mat.iflag} requires unload_curve")
+            elif isinstance(mat, HyperelasticMaterial):
+                if not math.isfinite(mat.nu) or not (0.0 <= mat.nu < 0.5):
+                    raise ValueError(f"HyperelasticMaterial mat {mid} nu must be in [0, 0.5), got {mat.nu}")
+                if mat.iform not in (1, 2):
+                    raise ValueError(f"HyperelasticMaterial mat {mid} iform must be 1 or 2, got {mat.iform}")
+                nz_terms = [(float(mu), float(al)) for mu, al in mat.ogden_terms if float(mu) != 0.0]
+                if not (1 <= len(nz_terms) <= MAX_OGDEN_TERMS):
+                    raise ValueError(
+                        f"HyperelasticMaterial mat {mid} requires 1..{MAX_OGDEN_TERMS} non-zero Ogden terms"
+                    )
             if isinstance(mat, (JohnsonCookMaterial, TabulatedPlasticMaterial,
                                 CowperSymondsMaterial, ZerilliArmstrongMaterial)):
                 _rate_mode_code(mat.rate_mode)

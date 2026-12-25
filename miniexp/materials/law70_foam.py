@@ -282,6 +282,9 @@ def make_law70_spec(prec: Precision) -> MaterialLawSpec:
                 sig_new = sig_new * ru
 
         sig_new = f_t(0.5) * (sig_new + wp.transpose(sig_new))
+        d_ie = f_t(midpoint_work(sigma, sig_new, D, dt))
+        if not (wp.isfinite(sig_new) and wp.isfinite(d_ie) and wp.isfinite(E) and wp.isfinite(epst)):
+            return sigma, f_t(0.0), wp.int32(0)
 
         state[ip, 0] = eps_new[0, 0]
         state[ip, 1] = eps_new[1, 1]
@@ -298,7 +301,6 @@ def make_law70_spec(prec: Precision) -> MaterialLawSpec:
         state[ip, 12] = w_cur
         state[ip, 13] = yld_elas
 
-        d_ie = f_t(midpoint_work(sigma, sig_new, D, dt))
         return sig_new, d_ie, wp.int32(1)
 
     @wp.func
