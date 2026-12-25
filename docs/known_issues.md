@@ -211,3 +211,12 @@ m.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
 
   In `float32`: CPU gives `ep=0.002999999793` (`active=1`, `mass=1300 kg`), CUDA gives `ep=0.003000000026` (`active=0`, `mass=0 kg`). Same class affects `hex8` (357/150,000 randomized boundary cases) and `tet4` (369/150,000).
 - **Decision**: Per precision-mode contract, `float32` stays pure single precision for speed rather than mixing `float64` transcendental promotion into constitutive laws. Use the default `float64` mode when maximum numerical precision is required.
+
+---
+
+## M6-N01 — `shell4` iterative plane-stress (`Iplas=1`-equivalent) vs Radioss default `Iplas=0`
+
+- **Severity**: Note (intentional formulation choice, not a defect)
+- **Location**: `miniexp/elements/_shell4_kernels.py` (`eval_plane_stress_ip`)
+- **Description**: `shell4` enforces $\sigma_{zz} = 0$ via scale-invariant secant iterations reusing the 3D `MaterialLawSpec` kernels, which corresponds to Radioss `Iplas=1` (iterative plane stress). OpenCourant's default `Iplas=0` uses a non-iterative radial-return shortcut, which can produce small plastic-path energy differences relative to `miniexp`.
+- **Current limitation**: Only `Ishell=1` (`0->1` default in `.rad`), `Iplas=0` card header mapping to iterative plane stress, `Ismstr=0/2`, `N=1..9` (`0->5`), and `/FAIL/JOHNSON` `FAILIP=0` (all-IP deletion, with per-IP zero-stress latching) are supported on `shell4`. `Ishell=24` (QEPH), degenerate 3-node `/SHELL` (`n3 == n4`), and `FAILIP=1` on multi-IP shells are explicitly rejected with `ValueError`.

@@ -428,3 +428,50 @@ $$d_j = \sum_{i=1}^{N}\mu_i \bar{\lambda}_j^{\alpha_i}, \qquad \sigma_j = \frac{
 - **극한 압축 체적 강화 (`P_FAC`)**: $K > 24 G_{\max}$이고 $\min\lambda_j < 0.2$일 때 $P = P_{\mathrm{fac}} K$ (`sigeps42.F:209-215`).
 - **동적 음속 (`GTMAX`)**: $c_{\mathrm{dil}} = \sqrt{(\frac{2}{3}G_{\mathrm{tmax}} + P)/\rho}$ (`sigeps42.F:242-255, 349`).
 - **인장 컷오프 (`sigma_cut > 0`)**: Biot 주응력 $T_j = J\sigma_j/\lambda_j > \sigma_{\mathrm{cut}}$이면 응력을 0으로 고정(래치)합니다(요소 삭제 자체는 조합 가능 `FailureLawSpec`이 전담).
+
+---
+
+## 11. M6 4절점 쉘 (`shell4`, Belytschko-Tsay / Mindlin-Reissner) 및 6-DOF 솔버
+
+**대응 원본**:
+- `engine/source/elements/shell/coque/shell_geometry_kernel.cu` (`CNVEC3`, `CDERI3`, `CDLEN3`)
+- `engine/source/elements/shell/coque/shell_strain_material_kernel.cu` (`CDEFO3`, `CCURV3`, `CSTRA3`)
+- `engine/source/elements/shell/coque/shell_force_assembly_kernel.cu` (`CHVIS3`, `CFINT3`)
+- `engine/source/elements/shell/coque/cdt3.F`, `starter/source/elements/shell/coque/cinmas.F`
+- `hm_cfg_files/config/CFG/radioss2025/PROP/prop_p1_shell.cfg`, `radioss2025/LOADS/inivel.cfg`
+
+### 11.1 공변 직교 좌표계 및 중간시점 변형률 속도 (`CNVEC3`, `CDERI3`, `CDEFO3`, `CCURV3`)
+
+절점 좌표로부터 대각선 기반 대칭 이등분 직교 삼조 $(\mathbf{e}_1, \mathbf{e}_2, \mathbf{e}_3)$를 매 스텝 구성하여 강체 운동 객관성을 보장합니다. 스태거드 중앙차분에서 속도 $(\mathbf{v}, \boldsymbol{\omega})$는 중간시점 $t - \Delta t_{\mathrm{old}}/2$에 정의되므로, 변형률·곡률·전단 속도는 중간시점 형상 $\mathbf{x}_m = \mathbf{x} - \tfrac{1}{2}\Delta t_{\mathrm{old}}\mathbf{v}$의 프레임 $(\mathbf{e}_1^m, \mathbf{e}_2^m, \mathbf{e}_3^m)$과 1점 형상 미분 $b_{Ix}^m, b_{Iy}^m$에서 계산합니다.
+
+$$\dot{\varepsilon}_{xx} = \sum_I b_{Ix}^m v_{Ix}^m, \quad \dot{\kappa}_{xx} = \sum_I b_{Ix}^m \omega_{Iy}^m, \quad \dot{\kappa}_{yy} = -\sum_I b_{Iy}^m \omega_{Ix}^m, \quad \dot{\kappa}_{xy} = \sum_I (b_{Iy}^m \omega_{Iy}^m - b_{Ix}^m \omega_{Ix}^m)$$
+
+$$\dot{\gamma}_{xz} = \sum_I b_{Ix}^m v_{Iz}^m + \bar{\omega}_y^m, \qquad \dot{\gamma}_{yz} = \sum_I b_{Iy}^m v_{Iz}^m - \bar{\omega}_x^m$$
+
+횡전단 보정 계수 $k_s$ (`ashear`, 기본 $5/6$)는 변형률과 합력에 각각 대칭 $\sqrt{k_s}$로 적용하여 유효 강성 $k_s G$와 정확한 가상일률 쌍대성을 동시에 만족시킵니다.
+
+### 11.2 두께 방향 Gauss-Legendre 적분 및 단위 불변 평면응력 secant
+
+두께 방향 $N \in [1, 9]$ (`n_ipts`, `.rad`에서 `0 -> 5`) Gauss-Legendre 적분점을 평탄 레이아웃 `ip = e * max_ipts + k`로 저장해 기존 3D `MaterialLawSpec`(`needs_kinematics=False`) 커널을 그대로 재사용합니다. 각 적분점에서 $\sigma_{zz} = 0$ 조건을 secant 반복으로 풉니다(응력 기준 `stress_floor = 1e-6 * max(G, 1e-30)`, 변형률 속도 섭동 `d_norm` 기반 상대 척도로 `kg-mm-ms` GPa 등 모든 단위계에서 불변).
+
+이미 파손된 적분점(`fail_state[ip, 0] >= 1.0`)은 즉시 응력 $0$으로 래치되어 이후 스텝의 합력·모멘트·내부에너지에 기여하지 않습니다. 모든 적분점($N$개)이 파손되면 요소 전체를 삭제(`active[e] = 0`)합니다.
+
+> **OpenCourant 차이점**: `miniexp`는 $\sigma_{zz}=0$을 반복 secant로 정확히 만족시켜 Radioss의 `Iplas=1`(반복 평면응력)과 동등하게 동작합니다. 기본 `Iplas=0`(비반복 radial return)과는 소성 경로 차이가 생길 수 있습니다([known_issues.md](known_issues.md) 참조).
+
+### 11.3 직교 hourglass 제어, 회전 관성, 6-DOF 시간적분
+
+- **Hourglass 제어 (`hm`, `hf`, `hr`, 기본 `0.01`)**: 막($q_{xm}, q_{ym}$), 면외 굽힘($q_{zb}$), 회전($q_{xr}, q_{yr}$) 5개 모드에 점성 + 공변 강성 항을 적용합니다. 회전 점성 계수는 `CHVIS3`의 $t^2 A$ 스케일과 일치시켜 `[M L^2 / T]` 차원 정합을 유지합니다.
+- **집중 회전 관성 (`cinmas.F:925, 1380`)**: $I_{\mathrm{node}} = m_{\mathrm{node}}(t^2/12 + A_0/9)$, $m_{\mathrm{node}} = \tfrac{1}{4}\rho A_0 t$.
+- **6-DOF 지연 할당**: `Solver`는 `has_rotational_dofs=True` 요소(현재 `shell4`)가 존재할 때만 `omega`, `alpha`, `moment`, `rot_mass`를 할당합니다. 순수 솔리드 모델에서는 회전 BC(`fix_rx/ry/rz`) 및 비영 회전 초기속도(`wx/wy/wz`)를 명시 거부합니다.
+- **비파괴 초기속도 합성**: `InitialVelocity`의 `set_trans`/`set_rot` 플래그로 `/INIVEL/TRA`와 `/INIVEL/ROT`가 동일 절점 그룹을 공유해도 서로를 덮어쓰지 않습니다.
+
+### 11.4 M6 `shell4` 검증 요약 (`tests/test_m6_shell4.py`, `18/18` PASS)
+
+| 검증 항목 | 결과 | 비고 |
+|---|---|---|
+| 외팔보 동적 처짐 & 1차 고유진동수 (`cpu`/`cuda:0`, `f64`/`f32`) | `w_mean 4.12%`, `w_peak/2 2.26%`, `f1 4.84%` | 4개 조합 모두 5% 이내 일치 |
+| 왜곡 4요소 막 패치 테스트 (`uniaxial`/`shear`, `cpu`/`cuda:0`) | 불변량·$\sigma_{zz}$ `< 1e-11` | `e_mid -> e_cur` 잔류력 `< 1e-6` |
+| `LAW2` 탄소성 굽힘 (`n_ipts=5`) & 부분 IP 파손 래치 | 외곽 파손 IP 응력 `0.0`, 중앙면 유지 | `cpu`/`cuda:0` PASS |
+| 자유비행 회전 에너지 보존 & 1스텝 객관성 | `|dKE|/KE0 < 1e-3`, `|sig| < 1e-4` | 평면/경사 회전 모두 PASS |
+| `.rad` 단위 불변성 (5조합, `kg-mm-ms` GPa 포함) | `< 1e-11` | `/INIVEL/TRA`+`ROT` 동시 보존 확인 |
+| 네이티브 OpenCourant `/SHELL` (`Ishell=1`, `N=5`) | `IE 3.62%`, `KE/E0 2.49%`, `tip_z 0.08%` | 허용치 5% 이내 PASS |

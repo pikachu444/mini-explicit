@@ -28,11 +28,11 @@ precision.py
 
 ## 2. 모듈 맵 및 메모리 설계
 
-- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR + **단일 진실 공급원** `resolve_state_cols()`·`estimate_material_table_bytes()`), `entities.py`(`Property`/`SolidProperty`, `ElementBlock`, BC/하중/강체벽), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
-- **`miniexp/_solver_kernels.py` / `miniexp/solver.py`**: 순수 Warp 절점 커널(`@wp.kernel`)과 호스트 `RESOL` 루프 오케스트레이션을 물리 분리했습니다. `solver.py`는 `@wp.*` 데코레이터 0개를 유지하며 `OutputSink` 프로토콜(`write_frame`, `finalize`)로 `solver -> io` 역방향 의존을 완전히 제거했습니다.
+- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR + **단일 진실 공급원** `resolve_state_cols()`·`estimate_material_table_bytes()`), `entities.py`(`Property`/`SolidProperty`/`ShellProperty`, `ROTATIONAL_ELEM_TYPES`, `ElementBlock`, BC/하중/강체벽, 비파괴 `InitialVelocity.set_trans`/`set_rot`), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
+- **`miniexp/_solver_kernels.py` / `miniexp/solver.py`**: 순수 Warp 절점 커널(`@wp.kernel`, 병진 + M6 6-DOF 회전 6개 커널)과 호스트 `RESOL` 루프 오케스트레이션을 물리 분리했습니다. `solver.py`는 `@wp.*` 데코레이터 0개를 유지하며 `has_rotational_dofs`일 때만 `omega`/`alpha`/`moment`/`rot_mass`를 지연 할당하고, `OutputSink` 프로토콜(`write_frame`, `finalize`)로 `solver -> io` 역방향 의존을 완전히 제거했습니다.
 - **`miniexp/elements/` (커널/호스트 분리)**:
-  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — M6 6-DOF 선택 인자 예약), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`.
-  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`.
+  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — 6-DOF 선택 인자), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`, `shell4.py`.
+  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`, `_shell4_kernels.py`(Belytschko-Tsay / Mindlin-Reissner 4절점 쉘).
   - 호스트 코드 수정 시 CUDA PTX 캐시가 무효화되지 않습니다(AST 테스트로 강제).
 - **`miniexp/resources.py`**: 모델 바이트 추정(`estimate_model_memory`)과 OS 가용 RAM 조회(`query_host_memory`)는 Warp 없이 동작합니다. `_default_block_bytes`와 요소 핸들러는 `model.materials.estimate_material_table_bytes()`를 공유합니다.
   - **정밀도 비타협 원칙**: `device="auto"`에서 VRAM이 부족하면 `float64`를 유지한 채 CPU RAM으로 폴백하며(`ResourceWarning`), 명시적 `device="cuda:0"` 지정 시에는 즉시 `MemoryError`를 발생시킵니다.

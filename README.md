@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M5 + Pre-M6 집정리)
+## 지원 범위 및 한계 (M0–M6)
 
 - **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -60,6 +60,7 @@ $env:MINIEXP_PRECISION="float32"
 - **요소 정식화 (`miniexp/elements/`)**:
   - `hex8` (`/BRICK`): 1점 감차적분 + Hughes-Winget Jaumann + combined FB hourglass (`Isolid=1, 24`)
   - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
+  - `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`): 4절점 Belytschko-Tsay / Mindlin-Reissner 쉘(`Ishell=1`, `0->1`; `Ishell=24` QEPH 및 3절점 축퇴 `/SHELL` 명시 거부), 6-DOF 지연 할당 회전 적분(`cinmas.F` $I = m(t^2/12 + A/9)$), 중간시점 변형률 속도, 두께 방향 Gauss-Legendre $N=1..9$ (`0->5`) 단위 불변 secant 평면응력, 파손 IP 응력 `0` 래치 및 전 IP 파손 삭제, 직교 5모드 hourglass, `/BCS` 회전 자유도 및 `/INIVEL/ROT` 비파괴 합성 지원(`needs_kinematics=False` 물성 한정; `FAILIP=1` 다중 IP 쉘 거부)
 - **결정적 부동소수점 (`fuse_fp: False`)**: 모든 Warp 커널/함수 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
@@ -68,7 +69,7 @@ $env:MINIEXP_PRECISION="float32"
   - `Isolid=14` (HA8 8점 완전적분)는 **지원하지 않으며** 리더에서 명시적으로 거부합니다. 아래 비교표의 `Isolid=14` 수치는 외부 네이티브 OpenCourant 참고 관측치입니다.
   - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
 - **모듈형 `.rad` 리더 (`miniexp/io/rad/`)**: `cards.py`, `starter.py`, `resolve.py`(전역 참조 해결·단위 변환), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `engine.py`로 분리. 엔진 키워드는 엄격 허용 목록(`/RUN`, `/ANIM/DT`, `/TFILE`, `/DT` with `Tmin=0`, `/PRINT`, `/END`)만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
-- **커널/호스트 분리 (PTX 캐시 보호)**: `elements/_hex8_kernels.py`, `elements/_tet4_kernels.py`, `elements/_kernel_common.py`, `_solver_kernels.py`에만 `@wp.kernel`/`@wp.func`를 두고 `hex8.py`, `tet4.py`, `_common.py`, `solver.py`는 호스트 전용(`@wp.*` 0개)으로 분리해 호스트 수정 시 CUDA PTX 재컴파일을 제거했습니다(AST 테스트 강제).
+- **커널/호스트 분리 (PTX 캐시 보호)**: `elements/_hex8_kernels.py`, `elements/_tet4_kernels.py`, `elements/_shell4_kernels.py`, `elements/_kernel_common.py`, `_solver_kernels.py`에만 `@wp.kernel`/`@wp.func`를 두고 `hex8.py`, `tet4.py`, `shell4.py`, `_common.py`, `solver.py`는 호스트 전용(`@wp.*` 0개)으로 분리해 호스트 수정 시 CUDA PTX 재컴파일을 제거했습니다(AST 테스트 강제).
 - **강체벽 (`/RWALL/PLANE`)**: 수직 충격 소산(`rwall_normal_work`), 마찰 소산(`rwall_friction_work`), 벽별 반력 충격량(`rwall_impulses`)을 `float64` `energy_buf`에 별도 기록합니다. 다중 비직교 강체벽이 동일 슬레이브 절점을 공유할 경우 순차 Gauss-Seidel 투영으로 순서 의존성이 있습니다.
 - **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`), 재료 비수렴(`4`, `STATUS_MATERIAL_NONCONVERGENCE`)을 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
 
@@ -83,7 +84,19 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M3**: `LAW36`/`LAW44`/`PLAS_ZERIL`, 조합 가능 파손(`/FAIL/JOHNSON`, `eps_max`), 활성 질량 재조립 삭제, 모듈형 `miniexp/io/rad/` 패키지 (`436/436` pytest 통과, 6개 OpenCourant 교차검증; 합성 변종 잔여 항목은 [docs/known_issues.md](docs/known_issues.md)에 기록)
 - [x] **M4**: `tet4` (`/TETRA4`, `Itetra4=0/1000`, 오른손 `VTK_TETRA` 정규화, 무-hourglass, `fuse_fp: False` CPU/CUDA 결정성), 정합 Taylor bar `tet4` vs `hex8` 잠김 비교, 네이티브 OpenCourant `/TETRA4` 인장(`IE 0.009% / KE 0.183%`)·압축(`IE 0.009% / KE 0.212%`) 대조 (`513 + 36 = 549` pytest 통과)
 - [x] **M5**: `LAW34`/`/VISC/PRONY` 점탄성(`4c01b07`), `LAW70` 테이블형 폼(`98681bf`), `LAW42` Ogden/Mooney-Rivlin 초탄성(`629c28c`) + 네이티브 OpenCourant 교차검증(`< 1%`) + Pre-M6 커널/호스트 분리 및 단일 추정기 집정리(`5e149f3`, `418/418` CPU/인프라 회귀 + CUDA 스모크 PASS)
-- [ ] **M6–M13**: `shell4`(M6) 이후 순차 진행
+- [x] **M6**: `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`, `Ishell=1`) Belytschko-Tsay / Mindlin-Reissner 쉘 + 6-DOF 지연 할당 회전 적분 + `/BCS` 회전 자유도·`/INIVEL/ROT` 비파괴 합성(`495ff5e`, `18/18` M6 tests + `393/393` M3 + `11/11` Phase C infra + `7/7` M2 PASS; 네이티브 OpenCourant `IE 3.62% / KE_E0 2.49% / tip_z 0.08%`)
+- [ ] **M7–M13**: `tri3`/`QEPH`(M7) 이후 순차 진행
+
+### M6 `shell4` 검증 요약 (`float64` / `float32`, CPU + CUDA, `18/18` PASS)
+
+| 검증 항목 | 결과 | 비고 |
+|---|---|---|
+| 외팔보 동적 처짐 & 1차 고유진동수 | `w_mean 4.12%`, `w_peak/2 2.26%`, `f1 4.84%` | `cpu`/`cuda:0`, `f64`/`f32` 모두 5% 이내 |
+| 왜곡 4요소 막 패치 테스트 (`uniaxial`/`shear`) | 불변량·$\sigma_{zz}$ `< 1e-11` | `e_mid -> e_cur` 잔류력 `< 1e-6` |
+| `LAW2` 탄소성 굽힘 & 부분 IP 파손 래치 | 파손 외곽 IP 응력 `0.0`, 중앙면 유지 | `n_ipts=5`, `cpu`/`cuda:0` PASS |
+| 자유비행 회전 에너지 보존 & 1스텝 객관성 | `|dKE|/KE0 < 1e-3`, `|sig| < 1e-4` | 평면/경사 회전 PASS |
+| `.rad` 단위 불변성 (5조합, `kg-mm-ms` GPa 포함) | `< 1e-11` | `/INIVEL/TRA`+`ROT` 동시 보존 확인 |
+| 네이티브 OpenCourant `/SHELL` (`Ishell=1`, `N=5`) | `IE 3.62%`, `KE/E0 2.49%`, `tip_z 0.08%` | 허용치 5% 이내 PASS |
 
 ### M5 비선형 물성 네이티브 OpenCourant 교차검증 요약 (`float64` / `float32`, CPU + CUDA)
 

@@ -110,6 +110,11 @@
 <a class="toc-l3" data-doc="theory" href="#theory-10-1-점탄성-law34-boltzmann-및-visc-prony" onclick="jumpTo('theory', 'theory-10-1-점탄성-law34-boltzmann-및-visc-prony'); return false;">10.1 점탄성: LAW34 (Boltzmann) 및 /VISC/PRONY</a>
 <a class="toc-l3" data-doc="theory" href="#theory-10-2-테이블형-압축성-폼-law70-mat-foamtab" onclick="jumpTo('theory', 'theory-10-2-테이블형-압축성-폼-law70-mat-foamtab'); return false;">10.2 테이블형 압축성 폼: LAW70 (/MAT/FOAM_TAB)</a>
 <a class="toc-l3" data-doc="theory" href="#theory-10-3-초탄성-고무-law42-mat-ogden-mooney-rivlin-neo-hookean" onclick="jumpTo('theory', 'theory-10-3-초탄성-고무-law42-mat-ogden-mooney-rivlin-neo-hookean'); return false;">10.3 초탄성 고무: LAW42 (/MAT/OGDEN, Mooney-Rivlin, Neo-Hookean)</a>
+<a class="toc-l2" data-doc="theory" href="#theory-11-m6-4절점-쉘-shell4-belytschko-tsay-mindlin-reissner-및-6-dof-솔버" onclick="jumpTo('theory', 'theory-11-m6-4절점-쉘-shell4-belytschko-tsay-mindlin-reissner-및-6-dof-솔버'); return false;">11. M6 4절점 쉘 (shell4, Belytschko-Tsay / Mindlin-Reissner) 및 6-DOF 솔버</a>
+<a class="toc-l3" data-doc="theory" href="#theory-11-1-공변-직교-좌표계-및-중간시점-변형률-속도-cnvec3-cderi3-cdefo3-ccurv3" onclick="jumpTo('theory', 'theory-11-1-공변-직교-좌표계-및-중간시점-변형률-속도-cnvec3-cderi3-cdefo3-ccurv3'); return false;">11.1 공변 직교 좌표계 및 중간시점 변형률 속도 (CNVEC3, CDERI3, CDEFO3, CCURV3)</a>
+<a class="toc-l3" data-doc="theory" href="#theory-11-2-두께-방향-gauss-legendre-적분-및-단위-불변-평면응력-secant" onclick="jumpTo('theory', 'theory-11-2-두께-방향-gauss-legendre-적분-및-단위-불변-평면응력-secant'); return false;">11.2 두께 방향 Gauss-Legendre 적분 및 단위 불변 평면응력 secant</a>
+<a class="toc-l3" data-doc="theory" href="#theory-11-3-직교-hourglass-제어-회전-관성-6-dof-시간적분" onclick="jumpTo('theory', 'theory-11-3-직교-hourglass-제어-회전-관성-6-dof-시간적분'); return false;">11.3 직교 hourglass 제어, 회전 관성, 6-DOF 시간적분</a>
+<a class="toc-l3" data-doc="theory" href="#theory-11-4-m6-shell4-검증-요약-tests-testm6shell4-py-18-18-pass" onclick="jumpTo('theory', 'theory-11-4-m6-shell4-검증-요약-tests-testm6shell4-py-18-18-pass'); return false;">11.4 M6 shell4 검증 요약 (tests/test_m6_shell4.py, 18/18 PASS)</a>
   <h2>Architecture Manual</h2>
   <a class="toc-l1" data-doc="arch" href="#arch-mini-explicit-아키텍처-가이드-architecture-manual" onclick="jumpTo('arch', 'arch-mini-explicit-아키텍처-가이드-architecture-manual'); return false;">mini-explicit 아키텍처 가이드 (Architecture Manual)</a>
 <a class="toc-l2" data-doc="arch" href="#arch-1-단방향-계층-구조와-두-가지-성능-불변식" onclick="jumpTo('arch', 'arch-1-단방향-계층-구조와-두-가지-성능-불변식'); return false;">1. 단방향 계층 구조와 두 가지 성능 불변식</a>
@@ -836,7 +841,46 @@ $$</div>
 <li><strong>극한 압축 체적 강화 (<code>P_FAC</code>)</strong>: $K &gt; 24 G_{\max}$이고 $\min\lambda_j &lt; 0.2$일 때 $P = P_{\mathrm{fac}} K$ (<code>sigeps42.F:209-215</code>).</li>
 <li><strong>동적 음속 (<code>GTMAX</code>)</strong>: $c_{\mathrm{dil}} = \sqrt{(\frac{2}{3}G_{\mathrm{tmax}} + P)/\rho}$ (<code>sigeps42.F:242-255, 349</code>).</li>
 <li><strong>인장 컷오프 (<code>sigma_cut &gt; 0</code>)</strong>: Biot 주응력 $T_j = J\sigma_j/\lambda_j &gt; \sigma_{\mathrm{cut}}$이면 응력을 0으로 고정(래치)합니다(요소 삭제 자체는 조합 가능 <code>FailureLawSpec</code>이 전담).</li>
-</ul></section>
+</ul>
+<hr>
+<h2 id="theory-11-m6-4절점-쉘-shell4-belytschko-tsay-mindlin-reissner-및-6-dof-솔버">11. M6 4절점 쉘 (<code>shell4</code>, Belytschko-Tsay / Mindlin-Reissner) 및 6-DOF 솔버</h2>
+<p><strong>대응 원본</strong>:</p>
+<ul>
+<li><code>engine/source/elements/shell/coque/shell_geometry_kernel.cu</code> (<code>CNVEC3</code>, <code>CDERI3</code>, <code>CDLEN3</code>)</li>
+<li><code>engine/source/elements/shell/coque/shell_strain_material_kernel.cu</code> (<code>CDEFO3</code>, <code>CCURV3</code>, <code>CSTRA3</code>)</li>
+<li><code>engine/source/elements/shell/coque/shell_force_assembly_kernel.cu</code> (<code>CHVIS3</code>, <code>CFINT3</code>)</li>
+<li><code>engine/source/elements/shell/coque/cdt3.F</code>, <code>starter/source/elements/shell/coque/cinmas.F</code></li>
+<li><code>hm_cfg_files/config/CFG/radioss2025/PROP/prop_p1_shell.cfg</code>, <code>radioss2025/LOADS/inivel.cfg</code></li>
+</ul>
+<h3 id="theory-11-1-공변-직교-좌표계-및-중간시점-변형률-속도-cnvec3-cderi3-cdefo3-ccurv3">11.1 공변 직교 좌표계 및 중간시점 변형률 속도 (<code>CNVEC3</code>, <code>CDERI3</code>, <code>CDEFO3</code>, <code>CCURV3</code>)</h3>
+<p>절점 좌표로부터 대각선 기반 대칭 이등분 직교 삼조 $(\mathbf{e}_1, \mathbf{e}_2, \mathbf{e}_3)$를 매 스텝 구성하여 강체 운동 객관성을 보장합니다. 스태거드 중앙차분에서 속도 $(\mathbf{v}, \boldsymbol{\omega})$는 중간시점 $t - \Delta t_{\mathrm{old}}/2$에 정의되므로, 변형률·곡률·전단 속도는 중간시점 형상 $\mathbf{x}_m = \mathbf{x} - \tfrac{1}{2}\Delta t_{\mathrm{old}}\mathbf{v}$의 프레임 $(\mathbf{e}_1^m, \mathbf{e}_2^m, \mathbf{e}_3^m)$과 1점 형상 미분 $b_{Ix}^m, b_{Iy}^m$에서 계산합니다.</p>
+<p>$$\dot{\varepsilon}_{xx} = \sum_I b_{Ix}^m v_{Ix}^m, \quad \dot{\kappa}_{xx} = \sum_I b_{Ix}^m \omega_{Iy}^m, \quad \dot{\kappa}_{yy} = -\sum_I b_{Iy}^m \omega_{Ix}^m, \quad \dot{\kappa}_{xy} = \sum_I (b_{Iy}^m \omega_{Iy}^m - b_{Ix}^m \omega_{Ix}^m)$$</p>
+<p>$$\dot{\gamma}_{xz} = \sum_I b_{Ix}^m v_{Iz}^m + \bar{\omega}_y^m, \qquad \dot{\gamma}_{yz} = \sum_I b_{Iy}^m v_{Iz}^m - \bar{\omega}_x^m$$</p>
+<p>횡전단 보정 계수 $k_s$ (<code>ashear</code>, 기본 $5/6$)는 변형률과 합력에 각각 대칭 $\sqrt{k_s}$로 적용하여 유효 강성 $k_s G$와 정확한 가상일률 쌍대성을 동시에 만족시킵니다.</p>
+<h3 id="theory-11-2-두께-방향-gauss-legendre-적분-및-단위-불변-평면응력-secant">11.2 두께 방향 Gauss-Legendre 적분 및 단위 불변 평면응력 secant</h3>
+<p>두께 방향 $N \in [1, 9]$ (<code>n_ipts</code>, <code>.rad</code>에서 <code>0 -&gt; 5</code>) Gauss-Legendre 적분점을 평탄 레이아웃 <code>ip = e * max_ipts + k</code>로 저장해 기존 3D <code>MaterialLawSpec</code>(<code>needs_kinematics=False</code>) 커널을 그대로 재사용합니다. 각 적분점에서 $\sigma_{zz} = 0$ 조건을 secant 반복으로 풉니다(응력 기준 <code>stress_floor = 1e-6 * max(G, 1e-30)</code>, 변형률 속도 섭동 <code>d_norm</code> 기반 상대 척도로 <code>kg-mm-ms</code> GPa 등 모든 단위계에서 불변).</p>
+<p>이미 파손된 적분점(<code>fail_state[ip, 0] &gt;= 1.0</code>)은 즉시 응력 $0$으로 래치되어 이후 스텝의 합력·모멘트·내부에너지에 기여하지 않습니다. 모든 적분점($N$개)이 파손되면 요소 전체를 삭제(<code>active[e] = 0</code>)합니다.</p>
+<blockquote><p><strong>OpenCourant 차이점</strong>: <code>miniexp</code>는 $\sigma_{zz}=0$을 반복 secant로 정확히 만족시켜 Radioss의 <code>Iplas=1</code>(반복 평면응력)과 동등하게 동작합니다. 기본 <code>Iplas=0</code>(비반복 radial return)과는 소성 경로 차이가 생길 수 있습니다(<a href="known_issues.md">known_issues.md</a> 참조).</p></blockquote>
+<h3 id="theory-11-3-직교-hourglass-제어-회전-관성-6-dof-시간적분">11.3 직교 hourglass 제어, 회전 관성, 6-DOF 시간적분</h3>
+<ul>
+<li><strong>Hourglass 제어 (<code>hm</code>, <code>hf</code>, <code>hr</code>, 기본 <code>0.01</code>)</strong>: 막($q_{xm}, q_{ym}$), 면외 굽힘($q_{zb}$), 회전($q_{xr}, q_{yr}$) 5개 모드에 점성 + 공변 강성 항을 적용합니다. 회전 점성 계수는 <code>CHVIS3</code>의 $t^2 A$ 스케일과 일치시켜 <code>[M L^2 / T]</code> 차원 정합을 유지합니다.</li>
+<li><strong>집중 회전 관성 (<code>cinmas.F:925, 1380</code>)</strong>: $I_{\mathrm{node}} = m_{\mathrm{node}}(t^2/12 + A_0/9)$, $m_{\mathrm{node}} = \tfrac{1}{4}\rho A_0 t$.</li>
+<li><strong>6-DOF 지연 할당</strong>: <code>Solver</code>는 <code>has_rotational_dofs=True</code> 요소(현재 <code>shell4</code>)가 존재할 때만 <code>omega</code>, <code>alpha</code>, <code>moment</code>, <code>rot_mass</code>를 할당합니다. 순수 솔리드 모델에서는 회전 BC(<code>fix_rx/ry/rz</code>) 및 비영 회전 초기속도(<code>wx/wy/wz</code>)를 명시 거부합니다.</li>
+<li><strong>비파괴 초기속도 합성</strong>: <code>InitialVelocity</code>의 <code>set_trans</code>/<code>set_rot</code> 플래그로 <code>/INIVEL/TRA</code>와 <code>/INIVEL/ROT</code>가 동일 절점 그룹을 공유해도 서로를 덮어쓰지 않습니다.</li>
+</ul>
+<h3 id="theory-11-4-m6-shell4-검증-요약-tests-testm6shell4-py-18-18-pass">11.4 M6 <code>shell4</code> 검증 요약 (<code>tests/test_m6_shell4.py</code>, <code>18/18</code> PASS)</h3>
+<div class="table-wrap"><table><thead><tr>
+<th>검증 항목</th>
+<th>결과</th>
+<th>비고</th>
+</tr></thead><tbody>
+<tr><td>외팔보 동적 처짐 &amp; 1차 고유진동수 (<code>cpu</code>/<code>cuda:0</code>, <code>f64</code>/<code>f32</code>)</td><td><code>w_mean 4.12%</code>, <code>w_peak/2 2.26%</code>, <code>f1 4.84%</code></td><td>4개 조합 모두 5% 이내 일치</td></tr>
+<tr><td>왜곡 4요소 막 패치 테스트 (<code>uniaxial</code>/<code>shear</code>, <code>cpu</code>/<code>cuda:0</code>)</td><td>불변량·$\sigma_{zz}$ <code>&lt; 1e-11</code></td><td><code>e_mid -&gt; e_cur</code> 잔류력 <code>&lt; 1e-6</code></td></tr>
+<tr><td><code>LAW2</code> 탄소성 굽힘 (<code>n_ipts=5</code>) &amp; 부분 IP 파손 래치</td><td>외곽 파손 IP 응력 <code>0.0</code>, 중앙면 유지</td><td><code>cpu</code>/<code>cuda:0</code> PASS</td></tr>
+<tr><td>자유비행 회전 에너지 보존 &amp; 1스텝 객관성</td><td>`</td><td>dKE</td><td>/KE0 &lt; 1e-3<code>, </code></td><td>sig</td><td>&lt; 1e-4`</td><td>평면/경사 회전 모두 PASS</td></tr>
+<tr><td><code>.rad</code> 단위 불변성 (5조합, <code>kg-mm-ms</code> GPa 포함)</td><td><code>&lt; 1e-11</code></td><td><code>/INIVEL/TRA</code>+<code>ROT</code> 동시 보존 확인</td></tr>
+<tr><td>네이티브 OpenCourant <code>/SHELL</code> (<code>Ishell=1</code>, <code>N=5</code>)</td><td><code>IE 3.62%</code>, <code>KE/E0 2.49%</code>, <code>tip_z 0.08%</code></td><td>허용치 5% 이내 PASS</td></tr>
+</tbody></table></div></section>
   <section id="doc-arch" class="doc"><h1 id="arch-mini-explicit-아키텍처-가이드-architecture-manual"><code>mini-explicit</code> 아키텍처 가이드 (Architecture Manual)</h1>
 <blockquote><p>본 문서는 새로운 구성 방정식·파손 기준·요소 정식화·입력 키워드를 안전하게 확장하려는 개발자 및 LLM 기여자를 위한 설계 지침입니다. 규범적 계약의 원본은 저장소 루트의 <a href="../AGENTS.md">AGENTS.md</a>입니다.</p></blockquote>
 <h2 id="arch-1-단방향-계층-구조와-두-가지-성능-불변식">1. 단방향 계층 구조와 두 가지 성능 불변식</h2>
@@ -923,11 +967,11 @@ $$</div>
 <hr>
 <h2 id="arch-2-모듈-맵-및-메모리-설계">2. 모듈 맵 및 메모리 설계</h2>
 <ul>
-<li><strong><code>miniexp/model/</code></strong>: <code>core.py</code>(<code>Model</code>), <code>materials.py</code>(재료·커브·파손 IR + <strong>단일 진실 공급원</strong> <code>resolve_state_cols()</code>·<code>estimate_material_table_bytes()</code>), <code>entities.py</code>(<code>Property</code>/<code>SolidProperty</code>, <code>ElementBlock</code>, BC/하중/강체벽), <code>history.py</code>(<code>EnergyRecord</code>/<code>EnergyHistory</code>). Warp 없이 임포트 가능.</li>
-<li><strong><code>miniexp/_solver_kernels.py</code> / <code>miniexp/solver.py</code></strong>: 순수 Warp 절점 커널(<code>@wp.kernel</code>)과 호스트 <code>RESOL</code> 루프 오케스트레이션을 물리 분리했습니다. <code>solver.py</code>는 <code>@wp.*</code> 데코레이터 0개를 유지하며 <code>OutputSink</code> 프로토콜(<code>write_frame</code>, <code>finalize</code>)로 <code>solver -&gt; io</code> 역방향 의존을 완전히 제거했습니다.</li>
+<li><strong><code>miniexp/model/</code></strong>: <code>core.py</code>(<code>Model</code>), <code>materials.py</code>(재료·커브·파손 IR + <strong>단일 진실 공급원</strong> <code>resolve_state_cols()</code>·<code>estimate_material_table_bytes()</code>), <code>entities.py</code>(<code>Property</code>/<code>SolidProperty</code>/<code>ShellProperty</code>, <code>ROTATIONAL_ELEM_TYPES</code>, <code>ElementBlock</code>, BC/하중/강체벽, 비파괴 <code>InitialVelocity.set_trans</code>/<code>set_rot</code>), <code>history.py</code>(<code>EnergyRecord</code>/<code>EnergyHistory</code>). Warp 없이 임포트 가능.</li>
+<li><strong><code>miniexp/_solver_kernels.py</code> / <code>miniexp/solver.py</code></strong>: 순수 Warp 절점 커널(<code>@wp.kernel</code>, 병진 + M6 6-DOF 회전 6개 커널)과 호스트 <code>RESOL</code> 루프 오케스트레이션을 물리 분리했습니다. <code>solver.py</code>는 <code>@wp.*</code> 데코레이터 0개를 유지하며 <code>has_rotational_dofs</code>일 때만 <code>omega</code>/<code>alpha</code>/<code>moment</code>/<code>rot_mass</code>를 지연 할당하고, <code>OutputSink</code> 프로토콜(<code>write_frame</code>, <code>finalize</code>)로 <code>solver -&gt; io</code> 역방향 의존을 완전히 제거했습니다.</li>
 <li><strong><code>miniexp/elements/</code> (커널/호스트 분리)</strong>:</li>
-<li>호스트 전용(<code>@wp.*</code> 0개): <code>__init__.py</code>(<code>ElementHandler</code> 프로토콜 — M6 6-DOF 선택 인자 예약), <code>_common.py</code>(공통 패킹·추정·<code>init_geom</code> 런처·응력 추출, <code>searchsorted</code> fail-fast), <code>hex8.py</code>, <code>tet4.py</code>.</li>
-<li>순수 Warp 커널 전용(<code>fuse_fp: False</code>): <code>_kernel_common.py</code>(<code>make_material_dispatch</code>), <code>_hex8_kernels.py</code>, <code>_tet4_kernels.py</code>.</li>
+<li>호스트 전용(<code>@wp.*</code> 0개): <code>__init__.py</code>(<code>ElementHandler</code> 프로토콜 — 6-DOF 선택 인자), <code>_common.py</code>(공통 패킹·추정·<code>init_geom</code> 런처·응력 추출, <code>searchsorted</code> fail-fast), <code>hex8.py</code>, <code>tet4.py</code>, <code>shell4.py</code>.</li>
+<li>순수 Warp 커널 전용(<code>fuse_fp: False</code>): <code>_kernel_common.py</code>(<code>make_material_dispatch</code>), <code>_hex8_kernels.py</code>, <code>_tet4_kernels.py</code>, <code>_shell4_kernels.py</code>(Belytschko-Tsay / Mindlin-Reissner 4절점 쉘).</li>
 <li>호스트 코드 수정 시 CUDA PTX 캐시가 무효화되지 않습니다(AST 테스트로 강제).</li>
 <li><strong><code>miniexp/resources.py</code></strong>: 모델 바이트 추정(<code>estimate_model_memory</code>)과 OS 가용 RAM 조회(<code>query_host_memory</code>)는 Warp 없이 동작합니다. <code>_default_block_bytes</code>와 요소 핸들러는 <code>model.materials.estimate_material_table_bytes()</code>를 공유합니다.</li>
 <li><strong>정밀도 비타협 원칙</strong>: <code>device="auto"</code>에서 VRAM이 부족하면 <code>float64</code>를 유지한 채 CPU RAM으로 폴백하며(<code>ResourceWarning</code>), 명시적 <code>device="cuda:0"</code> 지정 시에는 즉시 <code>MemoryError</code>를 발생시킵니다.</li>
