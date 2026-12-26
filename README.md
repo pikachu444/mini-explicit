@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M6.5)
+## 지원 범위 및 한계 (M0–M7)
 
 - **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -53,8 +53,12 @@ $env:MINIEXP_PRECISION="float32"
   - `LAW34` / `/VISC/PRONY` (`/MAT/LAW34`, `/MAT/BOLTZMAN`, `/VISC/PRONY`): Boltzmann 및 최대 6항 전단+체적 Prony 점탄성 (정확 지수 적분기 + 정밀도별 `phi1` Taylor 가드)
   - `LAW70` (`/MAT/LAW70`, `/MAT/FOAM_TAB`): 테이블형 압축성 폼 (`iflag=0..4` 제하·이력, lock-up, `E` 진화)
   - `LAW42` (`/MAT/LAW42`, `/MAT/OGDEN`): Ogden / Mooney-Rivlin / Neo-Hookean 초탄성 고무 (중간시점 Cayley $\mathbf{F}$, 3×3 대칭 Jacobi 고유분해, `P_FAC`, 동적 `GTMAX` 음속)
+  - `LAW32` (`/MAT/HILL`) · `LAW43` (`/MAT/HILL_TAB`) — Hill 1948 평면응력 연관 유동. LAW32는 속도 비의존 멱경화와 응력 상한, LAW43은 속도별 1–10개 항복 곡선과 연화를 지원합니다. LAW32 덱에는 `Ithick=2`, `Iplas=1`을 명시합니다. LAW43의 이동경화와 속도 필터는 지원하지 않습니다.
+  - `LAW25` (`/MAT/COMPSH`) — 직교이방성 Tsai–Wu 소성, 소성일 경화, 비가역 인장 연화 및 `Ioff=6` 파손을 지원합니다. 속도 의존성, 층간 박리, 층별 서로 다른 재료 ID는 지원하지 않습니다.
 - **조합 가능 파손 및 요소 삭제 (Composable Failure)**:
   - `PlasticStrainFailure` (`eps_max` 및 `LAW36` 정적 커브 영점 교차 자동 유도)
+  - `LAW43`은 `EPSP_max=0`이고 첫 곡선의 마지막 응력이 0이면 해당 변형률을 파손 한계로 사용합니다. `miniexp`는 모든 적분점이 파손되면 요소를 삭제합니다. OpenCourant는 한 점만 한계를 넘어도 요소 전체의 삭제 절차를 시작하므로 굽힘 응답이 달라질 수 있습니다([이론 매뉴얼 §12.1](docs/theory.md)).
+  - `LAW25`의 `CompositeFailure`는 변형률·소성일 한계 또는 방향 연화에 따른 `dmax` 도달을 판정합니다.
   - `/FAIL/JOHNSON` (`D1..D4`, 누적 손상 기반 삭제; `D5=0` 등온 전용)
   - 삭제 시 `float64` 기준 활성 요소 질량 재조립(`reassemble_active_mass`) 및 고립 절점 질량 클램프(`clamp_orphaned_mass`)로 소거 오차 방지
 - **요소 정식화 (`miniexp/elements/`)**:
@@ -62,6 +66,7 @@ $env:MINIEXP_PRECISION="float32"
   - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
   - `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`): 4절점 Belytschko-Tsay (`Ishell=1`, `0->1`) 및 QEPH 물리 안정화 쉘(`Ishell=24`, 무차원 스핀 투영, 12열 물리 `IE` vs 점성 `HG`, `Dn=0.015` 기본 점성, 고정 속도 `H/(H+E)` 소성 안정화, 전역 항복 판정, 음의 포아송비 부호 보존), 6-DOF 지연 할당 회전 적분(`cinmas.F` $I = m(t^2/12 + A/9)$), 두께 방향 Gauss-Legendre $N=1..9$ (`0->5`, `N=1` 막 전용) 원자적 단면 적분 및 정밀도별 평면응력 secant, 파손 IP 응력 `0` 래치 및 전 IP 파손 삭제, `Iplas=0` 경고(`->1`) 및 `Iplas=2`/`Ishell=12`/축퇴 `/SHELL`/`FAILIP=1` 명시 거부
   - `tri3` (`/SH3N`, `Ish3n=1/2`, `0->2`): 3절점 C0 삼각형 쉘(무-hourglass `hg_cols=0`, 투영 횡전단 가상일률 쌍대, 중간시점 극회전 응력 이송으로 순환 노드 번호 불변, 전단–회전 연성 안정시간 상한, `N=1` 막 전용)
+  - **방향성 쉘** — M7 세 법칙은 BT `shell4`와 C0 `tri3` 전용입니다. 솔리드와 QEPH는 거부합니다. Hill은 `/PROP/TYPE9`(`SH_ORTH`) 또는 등두께 `TYPE10`(`SH_COMP`), LAW25는 `TYPE10` 또는 층별 두께를 받는 `TYPE11`(`SH_SANDW`)을 사용합니다. 덱은 층당 중점 1개, Python API는 층당 Gauss 2점도 지원합니다(최대 9층). 전체 1점은 막 전용입니다.
 - **결정적 부동소수점 (`fuse_fp: False`)**: 모든 Warp 커널/함수 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
@@ -69,7 +74,7 @@ $env:MINIEXP_PRECISION="float32"
   - `Isolid=0`은 순수 `/TETRA4` 파트에서만 허용(`/BRICK` 파트는 `Isolid=1, 24` 필수)하며 `Itetra4`는 `0`/`1000`만 허용합니다.
   - `Isolid=14` (HA8 8점 완전적분)는 **지원하지 않으며** 리더에서 명시적으로 거부합니다. 아래 비교표의 `Isolid=14` 수치는 외부 네이티브 OpenCourant 참고 관측치입니다.
   - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
-- **모듈형 `.rad` 리더 (`miniexp/io/rad/`)**: `cards.py`, `starter.py`, `properties.py`(`/PROP/SOLID`, `/PROP/SHELL`), `resolve.py`(전역 참조 해결·단위 변환), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `engine.py`로 분리. 엔진 키워드는 엄격 허용 목록(`/RUN`, `/ANIM/DT`, `/TFILE`, `/DT` with `Tmin=0`, `/PRINT`, `/END`)만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
+- **모듈형 `.rad` 리더 (`miniexp/io/rad/`)** — `cards.py`, `starter.py`, `properties.py`(솔리드·쉘·적층), `resolve.py`(전역 참조 해결·단위 변환), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `materials_shell.py`(Hill·복합재), `engine.py`로 분리했습니다. 엔진은 `/RUN`, `/ANIM/DT`, `/TFILE`, `/DT`(`Tmin=0`), `/PRINT`, `/END`만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
 - **커널/호스트 분리 (PTX 캐시 보호)**: `elements/_hex8_kernels.py`, `elements/_tet4_kernels.py`, `elements/_shell_common.py`, `elements/_shell_section.py`, `elements/_shell4_kernels.py`, `elements/_shell4_qeph_kernels.py`, `elements/_tri3_kernels.py`, `elements/_kernel_common.py`, `_solver_kernels.py`에만 `@wp.kernel`/`@wp.func`를 두고 `hex8.py`, `tet4.py`, `shell4.py`, `tri3.py`, `_common.py`, `solver.py`는 호스트 전용(`@wp.*` 0개)으로 분리해 호스트 수정 시 CUDA PTX 재컴파일을 제거했습니다(AST 테스트 강제).
 - **강체벽 (`/RWALL/PLANE`)**: 수직 충격 소산(`rwall_normal_work`), 마찰 소산(`rwall_friction_work`), 벽별 반력 충격량(`rwall_impulses`)을 `float64` `energy_buf`에 별도 기록합니다. 다중 비직교 강체벽이 동일 슬레이브 절점을 공유할 경우 순차 Gauss-Seidel 투영으로 순서 의존성이 있습니다.
 - **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`), 재료 비수렴(`4`, `STATUS_MATERIAL_NONCONVERGENCE`)을 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
@@ -87,7 +92,38 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M5**: `LAW34`/`/VISC/PRONY` 점탄성(`4c01b07`), `LAW70` 테이블형 폼(`98681bf`), `LAW42` Ogden/Mooney-Rivlin 초탄성(`629c28c`) + 네이티브 OpenCourant 교차검증(`< 1%`) + Pre-M6 커널/호스트 분리 및 단일 추정기 집정리(`5e149f3`, `418/418` CPU/인프라 회귀 + CUDA 스모크 PASS)
 - [x] **M6**: `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`, `Ishell=1`) Belytschko-Tsay / Mindlin-Reissner 쉘 + 6-DOF 지연 할당 회전 적분 + `/BCS` 회전 자유도·`/INIVEL/ROT` 비파괴 합성(`495ff5e`, `18/18` M6 tests + `393/393` M3 + `11/11` Phase C infra + `7/7` M2 PASS; 네이티브 OpenCourant `IE 3.6221% / KE_E0 2.4944% / tip_z 0.4682%`)
 - [x] **M6.5**: `tri3` (`/SH3N`, `Ish3n=1/2`) + `shell4` QEPH (`Ishell=24`, 물리 안정화 `IE`/점성 `HG` 분리, `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부, `N=1` 막 전용) (`c0e337f`; 독립 2차 감사 지적 P0 7+2건·P1 2건 전량 해소, `567/567` 검증 통과; 네이티브 OpenCourant `/SH3N` `IE 0.9296% / tip_z 0.0600%`, QEPH `ν=0.3` `IE 0.3305% / tip_z 0.0040%`)
-- [ ] **M7–M13**: Hill 이방성 소성(`LAW32`/`LAW43`)·복합재(`LAW25`)(M7) 이후 순차 진행
+- [x] **M7**: Hill 이방성 소성(`LAW32`/`LAW43`), 직교이방성 복합재(`LAW25`), 쉘 재료축과 적층 단면(`TYPE9/10/11`), 네이티브 OpenCourant 9건 교차검증
+- [ ] **M8–M13**: 트러스·보·스프링부터 순차 진행
+
+### M7 검증 및 네이티브 OpenCourant 대조
+
+CPU와 CUDA에서 `float64`와 `float32`로 방향별 항복과 Lankford 비, 재료축 회전, 적층판 강성, 단위 환산 및 파손을 검증했습니다. M7 회귀시험 두 묶음에서 **585건 통과, 실패 0건**을 확인했습니다.
+
+| pytest 범위 | 통과 | 소요 시간 | 경고 |
+|---|---:|---:|---|
+| `test_m7_*.py` (네이티브 9건 포함) | 299 | 391.70 s | 0 |
+| `test_m6_shell4.py`, `test_m65_*.py`, `test_phase_c_infra.py` | 286 | 102.68 s | `Iplas=0` 기본값 안내 33건 |
+
+- LAW43 급연화 시험에서 `float64`는 첫 근 Δp ≈ 0.002999133183, 등가응력 ≈ 199.971106095 MPa를 재현했습니다. 장치 정밀도에서 절점이 겹치는 표는 패킹 시 거부합니다. 첫 근을 구별할 수 없거나 저장할 이력과 응력이 일치하지 않으면 상태 코드 4로 단면을 원복합니다.
+- LAW25 활성 경화 시험은 Pa·MPa·GPa에서 전단응력 109 MPa, 소성일 밀도 0.2476 MPa를 재현했습니다. 전 단면 삭제 시험에서 마지막 구성 일은 비삭제 대조군과 일치했습니다(BT 316.8 J, 절반 면적의 `tri3` 158.4 J).
+
+[`test_m7_native.py`](tests/test_m7_native.py)의 단일 BT 쉘은 왼쪽 변을 고정하고 오른쪽 변에 x방향 초기속도 50 m/s를 줍니다. 두 솔버가 동일한 Starter·Engine 덱을 읽습니다. 표는 마지막 표본에서 OpenCourant 대비 `miniexp`(CPU, `float64`)의 부호 있는 상대 차이(%)입니다. 사이클 수는 OpenCourant / `miniexp` 순서이며, σxx는 Hill의 막 응력 또는 LAW25의 첫 층 응력입니다.
+
+| 법칙 · 방향/적층 | 사이클 | IE (%) | KE (%) | ux (%) | σxx (%) |
+|---|---:|---:|---:|---:|---:|
+| LAW32 0° | 21 / 34 | +0.0093 | +1.1354 | −0.0126 | +0.0193 |
+| LAW32 45° | 21 / 34 | +0.0019 | +1.1759 | −0.0127 | +0.0056 |
+| LAW32 90° | 21 / 34 | +0.0391 | +1.0683 | −0.0157 | +0.0178 |
+| LAW43 0° | 22 / 34 | +0.0285 | +1.1961 | −0.0130 | +0.0195 |
+| LAW43 45° | 22 / 34 | +0.0232 | +1.2370 | −0.0126 | +0.0078 |
+| LAW43 90° | 22 / 34 | +0.0135 | +1.1581 | −0.0108 | +0.0217 |
+| LAW25 단층 0° | 22 / 30 | +0.0594 | +1.6323 | −0.0539 | −0.0436 |
+| LAW25 [0/90/90/0] | 22 / 30 | +0.1326 | +0.9429 | −0.0518 | −0.0408 |
+| LAW25 [0/90/90/0] 파단 | 22 / 30 | −3.8165 | +1.4456 | +0.1814 | −75.3041 |
+
+비파단 8건은 IE·변위·응력을 각각 1% 이내로 확인합니다. KE는 스태거드 반스텝 속도 때문에 $O(\Delta t)$ 차이가 있어 참고값으로 제시합니다. 파단 사례는 바깥 두 층의 파단과 잔류응력 감소를 확인하며, 안쪽 층 응력과 변위에만 1% 기준을 적용합니다.
+
+**LAW25 파단 시간 증분 연구** — 동일한 `failure` 덱에서 종료 시간 9.742236 µs를 유지하고 `/DT` 계수를 0.025 → 0.0125 → 0.00625 → 0.003125로 줄였습니다. IE 차이는 −3.8165% → −1.2359% → −0.2607% → −0.2704%였습니다. 파단 후 매 사이클 응력에 0.8을 곱하므로 사이클 수가 다른 두 해석의 잔류응력은 직접 일치하지 않습니다. 마지막 두 단계에서 IE 차이도 단조 감소하지 않았습니다. [이론 매뉴얼 §12](docs/theory.md)에서 적분법과 파손 규약을 설명합니다.
 
 ### M6 / M6.5 쉘 검증 요약 (`float64` / `float32`, CPU + CUDA)
 

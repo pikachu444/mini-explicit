@@ -40,14 +40,21 @@ precision.py
 - **`miniexp/io/rad/`**: `cards.py`, `starter.py`(카드 파서), `properties.py`(`/PROP/SOLID`, `/PROP/SHELL` 분리 파서 — `Ishell=1/24`, `Ish3n=1/2`, QEPH `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부), `resolve.py`(전역 참조 해결 & 단위 변환 — 모든 `Pending`은 스케일 전 해결 불변식), `materials.py`(탄성·금속 J2 소성), `materials_nonlinear.py`(M5 `LAW34`/`PRONY`/`LAW70`/`LAW42`/`FAIL/JOHNSON`), `engine.py`.
 - **`miniexp/io/units.py`**: 상용 OpenRadioss/LS-DYNA 단위계 환산표(`unit_code.F` 접두사 + `t`/`tonne`/`in`/`ft`). 모호한 토큰(`ton`, `KG`)은 `ValueError`로 명시 거부합니다.
 
+### 2.1 M7 쉘 전용 물성과 적층 데이터 흐름
+
+1. **입력과 단위** — `model/material_base.py`가 `Material`과 `FailureModel`을 정의하고, `model/shell_materials.py`가 Hill·복합재 입력을 검증합니다. `io/rad/materials_shell.py`에서 읽은 LAW43의 함수 ID는 `resolve.py`에서 모든 `/FUNCT`를 읽은 뒤 해소합니다. 이후 강도·일 밀도·속도·층 두께와 위치를 작업 단위로 한 번 환산합니다. `Model`은 Python 입력에도 같은 파손 한계와 요소 호환성 검사를 적용합니다.
+2. **단면 패킹** — `properties.py`가 TYPE9의 기준 벡터와 각도, TYPE10/11의 아래쪽부터 정렬한 `ShellPly`를 `ShellProperty`에 저장합니다. `entities.py`의 `section_points()`가 물리 좌표와 가중치, 각도의 cos/sin을 만들고 `elements/shell4.py`가 BT와 C0에 공통으로 패킹합니다. 블록의 최대 적분점 수를 기준으로 이력을 할당하며, 요소별 방향 벡터와 LAW25 막 점성 이력은 `resources.py`의 메모리 추정에도 포함됩니다.
+3. **재료 호출** — `MaterialLawSpec.is_plane_stress=True`이면 `_shell_section.py`가 재료축에서 직접 평면응력 업데이트를 호출합니다. `law32_hill.py`의 멱법칙과 `law43_hill_tab.py`의 가변 길이 표는 `_hill.py`의 연관 유동 복귀 사상과 상태 3열을 공유합니다. `law25_composite.py`는 소성일·변형률·손상 6열과 별도 `CompositeFailure` 파단 이력 1열을 사용합니다. 3D 재료의 secant 반복은 기존 경로를 따릅니다.
+4. **결과 반영** — `integrate()`는 비수렴 시 단면 이력을 복원하고 상태 코드 4를 기록합니다(`ok=0`). 정상 단면은 합력과 모멘트를 조립합니다(`ok=1`). 전 단면 파손 시(`ok=2`) BT·C0·QEPH는 유한한 구성 일만 내부에너지에 한 번 더하고 힘·점성·hourglass 계산을 종료합니다. 삭제 플래그가 활성 질량 재조립을 요청합니다.
+
 ---
 
 ## 3. 30줄 확장 레시피 (Extension Recipes)
 
 ### 3.1 새 구성 방정식 추가
-1. `miniexp/model/materials.py`에 `@dataclass class MyMaterial(Material)` 추가 (`law_type = "lawXX_name"`), `LAW_STATE_COLS`·`LAW_PLASTIC_STATE_COLS`(소성 시 `3`, 비소성 `0`) 등록 및 보조 테이블이 있으면 `estimate_material_table_bytes()`에 추가.
+1. `miniexp/model/`에 `@dataclass class MyMaterial(Material)`을 추가합니다. `LAW_STATE_COLS`에 전체 이력 열 수, `LAW_PLASTIC_STATE_COLS`에 공통 소성 파손 기준에 제공하는 열 수(Hill은 3, LAW25는 0)를 등록합니다. 보조 테이블이 있으면 `estimate_material_table_bytes()`에도 반영합니다.
 2. `miniexp/materials/lawXX_name.py`에 `make_lawXX_spec(prec: Precision) -> MaterialLawSpec` 구현 (`@functools.lru_cache(maxsize=4)`). J2 탄소성이라면 `make_j2_update(prec, Params, eval_yield)`를 재사용하고 `n_plastic_state=3`을 명시합니다.
-3. `miniexp/materials/__init__.py`의 레지스트리에 등록하면 모든 기존 요소 핸들러·파손 기준과 자동 조합됩니다. (`_common.py` / `resources.py` / `hex8.py` / `tet4.py` 수정 불필요!)
+3. `miniexp/materials/__init__.py`의 레지스트리에 등록하고 `Model`의 요소·파손 호환성을 검증합니다. 쉘 전용 법칙은 §2.1의 계약을 따르며 현재 솔리드와 QEPH 조합을 거부합니다.
 
 ### 3.2 새 파손 기준 추가
 1. `miniexp/model/materials.py`에 `FailureModel` 하위 데이터클래스 추가, `_validate_failure_state_cols`에 필요 상태 열 수 등록.
@@ -63,7 +70,7 @@ precision.py
 ### 3.4 새 Radioss `.rad` 키워드 추가
 1. 모든 행 파싱은 반드시 `miniexp/io/rad/cards.py`의 `_parse_row_floats`, `_parse_row_ints`, `_parse_mixed_row`만 사용합니다.
 2. 미지원 옵션·플래그는 침묵 무시하지 말고 즉시 `ValueError`로 거부합니다.
-3. 단위 환산이 필요한 물성/하중은 `miniexp/io/rad/starter.py`의 `_apply_unit_scale()`에 추가합니다.
+3. 단위 환산이 필요한 물성/하중은 `miniexp/io/rad/resolve.py`의 `_apply_unit_scale()`에 추가합니다.
 
 ---
 

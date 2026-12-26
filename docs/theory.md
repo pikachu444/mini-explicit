@@ -454,7 +454,7 @@ $$\dot{\gamma}_{xz} = \sum_I b_{Ix}^m v_{Iz}^m + \bar{\omega}_y^m, \qquad \dot{\
 
 두께 방향 $N \in [1, 9]$ (`n_ipts`, `.rad`에서 `0 -> 5`) Gauss-Legendre 적분점을 평탄 레이아웃 `ip = e * max_ipts + k`로 저장해 기존 3D `MaterialLawSpec`(`needs_kinematics=False`) 커널을 그대로 재사용합니다. 각 적분점에서 $\sigma_{zz} = 0$ 조건을 secant 반복으로 풉니다(응력 기준 `stress_floor = 1e-6 * max(G, 1e-30)`, 변형률 속도 섭동 `d_norm` 기반 상대 척도로 `kg-mm-ms` GPa 등 모든 단위계에서 불변).
 
-이미 파손된 적분점(`fail_state[ip, 0] >= 1.0`)은 즉시 응력 $0$으로 래치되어 이후 스텝의 합력·모멘트·내부에너지에 기여하지 않습니다. 모든 적분점($N$개)이 파손되면 요소 전체를 삭제(`active[e] = 0`)합니다.
+등방성 쉘의 파손 적분점(`fail_state[ip, 0] >= 1.0`)은 응력을 0으로 고정해 이후 스텝의 합력·모멘트·내부에너지에 기여하지 않습니다. 모든 적분점이 파손되면 마지막 증분의 구성 일을 보존하고 요소 전체를 삭제합니다(`active[e] = 0`). LAW25의 점진적 파단은 §12.2를 참조하세요.
 
 > **OpenCourant 차이점**: `miniexp`는 $\sigma_{zz}=0$을 반복 secant로 정확히 만족시켜 Radioss의 `Iplas=1`(반복 평면응력)과 동등하게 동작합니다. 기본 `Iplas=0`(비반복 radial return)과는 소성 경로 차이가 생길 수 있습니다([known_issues.md](known_issues.md) 참조).
 
@@ -519,3 +519,71 @@ QEPH는 12열 이력(`hg_state`)을 가지는 물리적 hourglass 안정화 쉘�
 | `tri3` 자유 정삼각형 기본 `cfl=0.9` 안정성 | `dt=12.5634 µs`, `E_final/E0=1.0075` | 60개 무작위 고유치 검증 |
 | `tri3` 순환 노드 번호 불변성 & QEPH 단위 불변성 (`f64`) | `σxy=-1.91e-7 Pa`, `tri3 4.57e-13`, `qeph 1.89e-13` | `ZA` 4단위계 `0.00247005633 J` 동일 |
 | QEPH 완전소성 전역 항복 (`B=0`, `±0.3 mm`) | `0.04615385 J` (`f64`) | 해석해 `czfintn.F` 일치 |
+
+## 12. M7 이방성 금속과 적층 복합재 쉘
+
+### 12.1 Hill 1948 평면응력 항복면 (LAW32 · LAW43)
+
+재료축 응력 $\mathbf s=(\sigma_{11},\sigma_{22},\tau_{12})^T$에 대응하는 변형률 벡터의 세 번째 성분은 공학전단변형률 $\gamma_{12}$입니다. 인장 시 폭과 두께의 소성변형률 비 $r_0,r_{45},r_{90}$로부터 다음 계수를 얻습니다.
+
+$$
+\bar r=\frac{r_0+2r_{45}+r_{90}}4,\quad h=\frac{\bar r}{1+\bar r},\quad
+a=h(1+1/r_0),\quad b=h(1+1/r_{90}),\quad c=h(2r_{45}+1)(1/r_0+1/r_{90}).
+$$
+
+$$
+q^2=\mathbf s^T M\mathbf s=a\sigma_{11}^2+b\sigma_{22}^2-2h\sigma_{11}\sigma_{22}+c\tau_{12}^2.
+$$
+
+위 식은 `Iyield=0`의 평균 정규화입니다. `Iyield=1`은 $M$ 전체를 $a$로 나누어 압연 방향 인장 항복응력을 기준으로 삼습니다. 세 $r$이 모두 1이면 평면응력 von Mises 식이 됩니다. $\sigma_{33}=0$이며 두 횡전단 성분은 탄성으로 갱신합니다.
+
+- **LAW32**는 누적 등가소성변형률 $p$에 대해 $Y=A(\varepsilon_0+p)^n$을 사용합니다. 양의 `sigma_max`를 주면 그 값으로 제한합니다.
+- **LAW43**은 각 표에서 $p$에 대해 구간 선형 보간하고, 면내 주변형률 속도의 절댓값 중 큰 값으로 속도 곡선 사이를 선형 보간합니다. 첫 속도 아래에서는 첫 곡선을 사용하고 마지막 속도 또는 변형률을 넘으면 마지막 구간을 연장합니다. 복귀 시 항복응력의 하한은 0입니다.
+
+**연관 유동과 상한.** 평면응력 탄성행렬을 $C$, 전단계수를 $G$라 하면 $\Delta\boldsymbol\varepsilon^p=\Delta p\,M\mathbf s/q$이고 $\mathbf s=\mathbf s^{tr}-C\Delta\boldsymbol\varepsilon^p$입니다. 호스트에서 $T^TT=M$, $TCT^T=3G\,\mathrm{diag}(w_i)$가 되도록 분해합니다. $\mathbf z=T\mathbf s^{tr}$, $0\le t\le1$일 때 복귀식을 다음과 같이 쓸 수 있습니다.
+
+$$
+v_i(t)=\frac{z_i}{1-t+t w_i},\quad T\mathbf s=(1-t)\mathbf v,\quad
+q=(1-t)\|\mathbf v\|,\quad \Delta p=\frac{t\|\mathbf v\|}{3G}.
+$$
+
+$t=1$에서 $q=0$이므로 $\Delta p_{\rm hi}=\|(z_i/w_i)_i\|/(3G)$는 연화에도 유효합니다. $w_i<1$인 모드에서는 등방성 상한 $\|\mathbf z\|/(3G)$가 부족할 수 있습니다. LAW43은 $q-Y(p+\Delta p)$의 첫 근을 찾기 위해 변형률 구간을 순서대로 조사하고 연화 구간 안의 잔차 최솟값도 확인합니다. 경계에서는 표의 절점 응력을 직접 사용합니다. 잔차가 양수로 남으면 다음 구간을 조사합니다. 잔차의 부호가 바뀌거나 정확히 0이 되는 것을 확인한 뒤에만 반복 계산의 수렴 허용오차를 적용합니다. `float32`는 저장할 변형률과 속도로 잔차를 다시 확인합니다. 첫 근을 구분하거나 저장할 수 없으면 단면을 원복하고 상태 코드 4로 종료합니다. 장치 정밀도에서 서로 겹치는 표의 절점은 패킹 시 거부합니다.
+
+**LAW43 파손 한계.** `EPSP_max`(`HillTabMaterial.eps_max`)가 0이고 첫 곡선의 **마지막 응력**이 0일 때만 그 점의 변형률을 한계로 사용합니다. 중간 영점이나 외삽 영점은 대상에서 제외합니다(`engine/source/materials/mat/mat043/sigeps43c.F:119–126`).
+
+OpenCourant는 **적분점 하나라도** $p>p_{\max}$가 되면 활성 요소 전체의 `OFF`를 1에서 0.8로 바꿔 삭제 절차를 시작합니다. `engine/source/materials/mat_share/mulawc.F90:1304–1316`은 적분점별 `lbuf%pla`와 요소 공통 `off`를 전달하고, `engine/source/materials/mat/mat043/sigeps43c.F:385`에서 `PLA(I)>EPSMAX`를 판정합니다.
+
+`miniexp`의 `PlasticStrainFailure`는 $p\ge p_{\max}$에 도달한 적분점의 응력만 0으로 고정하고 **모든 적분점이 파손되면** 요소를 삭제합니다. 따라서 굽힘으로 표면 쪽 적분점이 먼저 한계를 넘으면 OpenCourant는 요소 전체의 삭제 절차를 시작하지만, `miniexp`에서는 중립면 부근의 미파손 적분점이 계속 하중을 지지할 수 있습니다. 두 해석의 잔류 굽힘 모멘트와 요소 삭제 시점이 달라질 수 있습니다.
+
+### 12.2 LAW25 직교이방성 Tsai–Wu 소성과 파손
+
+비손상 층의 $\nu_{21}=\nu_{12}E_{22}/E_{11}$, $Q_{ii}=E_{ii}/(1-\nu_{12}\nu_{21})$, $Q_{12}=\nu_{12}Q_{22}$이며 $\tau_{ij}=G_{ij}\gamma_{ij}$입니다. 양의 인장·압축 강도 $T_i,C_i$에 대해 $x_i=\sigma_{ii}/\sqrt{T_i C_i}$, $z=\tau_{12}/\sqrt{T_{12}C_{12}}$로 놓습니다.
+
+$$
+F=\sum_{i=1}^{2}\left[(1/T_i-1/C_i)\sigma_{ii}+x_i^2\right]-\alpha x_1x_2+z^2,\qquad
+L=\min\left(f_{\max},1+b(W_p/W_{\rm ref})^n\right).
+$$
+
+시험응력에서 $F>L$이면 이전 응력에서 구한 유동 방향으로 한 번 명시적 접선 보정을 합니다. 큰 증분에서는 항복면을 넘어설 수 있습니다. 소성일 밀도 $W_p$에는 중점 응력으로 계산한 양의 소성일만 누적합니다.
+
+**경화 접선의 단위.** OpenCourant `engine/source/materials/mat/mat025/mat25_tsaiwu_c.F90:539–543`은 `WPLA`에 $W_p/W_{\rm ref}$를 저장하며, 같은 파일 493–494행과 522–523행의 접선 항은 $nb\,\mathrm{WPLA}^{n-1}$입니다. 여기서는 $W_p$를 압력 단위로 저장하므로 활성 경화 구간의 미분에 다음과 같이 연쇄법칙을 적용합니다.
+
+$$
+\frac{\partial L}{\partial W_p}=\frac{nb}{W_{\rm ref}}(W_p/W_{\rm ref})^{n-1}
+$$
+
+$G_{12}=5$ GPa, $T_{12}=C_{12}=100$ MPa, 각 축의 인장·압축 강도가 같은 경우를 살펴봅니다. $b=2$, $n=1$, $f_{\max}=4$, $W_{\rm ref}=2$ MPa에서 $\Delta\gamma_{12}=(0.0198,0.0004,0.004)$를 순차 적용하면 Pa·MPa·GPa 단위계 모두 $\tau_{12}=109$ MPa, $W_p=0.2476$ MPa를 얻습니다(`tests/test_m7_composite.py`).
+
+**방향 손상과 파단.** 인장 변형률이 $\varepsilon_t$를 넘으면 $d=\max(d_{\rm old},\min(d_{\max},\varepsilon_m(\varepsilon-\varepsilon_t)/[\varepsilon(\varepsilon_m-\varepsilon_t)]))$로 손상을 누적합니다. 첫 손상은 응력 계산 뒤에 초기화하고 이후에는 균열 개구를 추적합니다. 제하해도 손상은 줄지 않으며 균열이 닫히면 압축 강성을 회복합니다.
+
+- `Ioff=6`에서 한 방향이라도 유효 손상이 `dmax`에 도달하면 해당 적분점을 파손 수에 포함합니다(`mat25_tsaiwu_c.F90:557–559`). 방향 연화가 활성화되면 별도 파단 변형률이나 소성일 한계 없이도 이 조건을 쓸 수 있습니다.
+- 양의 `eps_f1`, `eps_f2` 또는 `wp_max` 한계에 도달하면 파단 상태를 고정합니다. 파단 순간에는 응력을 유지하고, 단면이 활성 상태인 동안 다음 사이클부터 매번 0.8배로 줄입니다. 방향 손상 상한만으로는 이 감쇠를 시작하지 않습니다. 같은 물리 시간에도 파단 후 사이클 수에 따라 잔류응력이 달라집니다.
+- 전 적분점이 파손되면 즉시 요소를 삭제합니다. 마지막으로 수락한 구성 일 $\Delta E_{\rm int}=A\sum_k w_k\,\boldsymbol\sigma_{k,\rm mid}:\Delta\boldsymbol\varepsilon_k$는 보존합니다. 이때 새 점성 일이나 hourglass 일은 더하지 않습니다. 비수렴으로 단면을 원복한 경우에는 해당 증분의 일도 버립니다.
+
+### 12.3 재료축과 적층판 두께 적분
+
+초기 기준 벡터를 쉘 면에 투영하고 양의 법선 주위로 기준각과 층 각도의 합만큼 회전합니다. BT는 요소와 함께 회전하는 좌표계를 쓰고 C0 삼각형은 응력과 같은 증분 극회전으로 축을 이송합니다. 요소축에서 재료축으로 가는 행렬 $R$을 사용해 $D'=RDR^T$, $\sigma'=R\sigma R^T$로 변환하고 $\Delta\sigma=R^T\Delta\sigma' R$로 복귀합니다. 횡전단 쌍도 함께 회전시킵니다.
+
+`TYPE9`는 균질 단면에 Gauss–Legendre 적분을 사용합니다. `TYPE10`은 등두께 층, `TYPE11`은 층별 두께와 선택적 중심 좌표를 받습니다. 아래에서 위로 빈틈없이 쌓고 총 두께의 중심을 $z=0$에 둡니다. 네이티브 적층 카드에서는 층당 중점 1개를 사용합니다. 총 적분점이 1개면 막 응답만 계산합니다.
+
+고전 적층판 이론(CLT)에서 층별 변환 강성 $\bar Q$가 일정하면 $(A,B,D)=\int(1,z,z^2)\bar Q\,dz$입니다. 층 두께 $h_k$, 중심 $z_k$에 대해 중점법은 굽힘 강성에서 $\bar Q_k h_k^3/12$를 누락합니다. Python API에서 `n_ipts=2*len(plies)`를 지정하면 $z_k\pm h_k/(2\sqrt3)$에 가중치 $h_k/2$를 두어 세 탄성 강성을 정확히 적분합니다. 최대 9층, 18점이며 비선형 응답은 적분점 수에 따라 달라질 수 있습니다.
