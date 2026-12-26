@@ -379,6 +379,17 @@ def test_m6_free_flight_energy_and_objectivity(device: str, omega_vec: tuple[flo
         assert float(np.max(np.abs(m_obj_mom))) < 1.0e-8
 
 
+def _split_triangles(quads: np.ndarray) -> np.ndarray:
+    return np.vstack((quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]))
+
+
+def _shell_records(quads: np.ndarray, triangles: bool) -> list[str]:
+    rows = _split_triangles(quads) if triangles else quads
+    return ["/SH3N/1" if triangles else "/SHELL/1"] + [
+        "".join(f"{int(v):10d}" for v in (eid, *row)) for eid, row in enumerate(rows, 1)
+    ]
+
+
 def _write_shell_rad_deck(
     tmp_path: Path,
     name: str,
@@ -387,6 +398,9 @@ def _write_shell_rad_deck(
     *,
     prop_kw: str = "PROP/SHELL",
     ishell: int = 1,
+    ish3n: int = 0,
+    iplas: int = 0,
+    triangles: bool = False,
     t_end_si: float = 2.0e-5,
 ) -> tuple[Path, Path]:
     si_to_in = resolve_unit_scale(("kg", "m", "s"), in_units)
@@ -417,9 +431,9 @@ def _write_shell_rad_deck(
         "         1         1",
         f"/{prop_kw}/1",
         "shell_prop",
-        f"{ishell:10d}{2:10d}{0:10d}{0:10d}{0:10d}{'':10s}{0.0:20.6f}",
+        f"{ishell:10d}{2:10d}{ish3n:10d}{0:10d}{0:10d}{'':10s}{0.0:20.6f}",
         f"{0.01:20.6f}{0.01:20.6f}{0.01:20.6f}{0.0:20.6f}{0.0:20.6f}",
-        f"{5:10d}{'':10s}{thk:20.12e}{5.0/6.0:20.12e}{'':10s}{0:10d}{0:10d}{0:10d}",
+        f"{5:10d}{'':10s}{thk:20.12e}{5.0/6.0:20.12e}{'':10s}{0:10d}{iplas:10d}{0:10d}",
         "/MAT/LAW1/1",
         "al",
         f"{rho:20.12e}",
@@ -428,10 +442,9 @@ def _write_shell_rad_deck(
     ]
     for i, (x, y, z) in enumerate(nodes, start=1):
         lines.append(f"{i:10d}{x:20.12e}{y:20.12e}{z:20.12e}")
+    quads = np.array([[1, 2, 5, 4], [2, 3, 6, 5]])
+    lines.extend(_shell_records(quads, triangles))
     lines += [
-        "/SHELL/1",
-        f"{1:10d}{1:10d}{2:10d}{5:10d}{4:10d}",
-        f"{2:10d}{2:10d}{3:10d}{6:10d}{5:10d}",
         "/GRNOD/NODE/1",
         "clamp",
         "         1         4",
@@ -492,10 +505,10 @@ def test_m6_rad_unit_invariance_and_fail_fast(tmp_path: Path) -> None:
             assert abs(cur[3] - ref[3]) <= 1e-11 * max(1.0, abs(ref[3]))
             assert abs(cur[4] - ref[4]) <= 1e-11 * max(1.0, abs(ref[4]))
 
-    # Fail-fast: Ishell=24 rejected in .rad and Python API
-    sp24, _ = _write_shell_rad_deck(tmp_path, "bad24", ("kg", "m", "s"), ("kg", "m", "s"), ishell=24)
-    with pytest.raises(ValueError, match="Ishell=24"):
-        load_rad(sp24)
+    # Fail-fast: Ishell=12 rejected in .rad and Python API
+    sp12, _ = _write_shell_rad_deck(tmp_path, "bad12", ("kg", "m", "s"), ("kg", "m", "s"), ishell=12)
+    with pytest.raises(ValueError, match="Ishell=12"):
+        load_rad(sp12)
 
     # Fail-fast: degenerate 3-node /SHELL (n3 == n4) rejected at parse time
     sp_tri, _ = _write_shell_rad_deck(tmp_path, "bad_tri", ("kg", "m", "s"), ("kg", "m", "s"))
@@ -582,11 +595,18 @@ def test_m6_rad_unit_invariance_and_fail_fast(tmp_path: Path) -> None:
 )
 def test_m6_shell4_opencourant_crosscheck(tmp_path: Path) -> None:
     """Compare identical /SHELL + /PROP/SHELL (Ishell=1) drop-shock cantilever against OpenCourant (< 5%)."""
+    _native_shell_comparison(tmp_path)
+
+
+def _native_shell_comparison(tmp_path: Path, *, ishell: int = 1, triangles: bool = False,
+                             device: str = "cpu", precision: str = "float64",
+                             cylindrical: bool = False) -> None:
     L, W, t = 0.20, 0.04, 0.01
     nx, ny = 10, 2
     t_end = 1.5e-3
     coords, conn, clamped, tip = _build_plate_mesh(L, W, nx, ny)
     free_nodes = [i for i in range(len(coords)) if i not in set(int(c) for c in clamped)]
+    nu = 0.0 if cylindrical else 0.3  # Poisson-free cylindrical bending has no transverse coupling.
     lines = [
         "#RADIOSS STARTER",
         "/BEGIN",
@@ -598,21 +618,19 @@ def test_m6_shell4_opencourant_crosscheck(tmp_path: Path) -> None:
         "plate",
         "         1         1",
         "/PROP/SHELL/1",
-        "bt_shell",
-        "         1         2         0         0         0          0.0",
+        "shell",
+        f"{ishell:10d}{2:10d}{2 if triangles else 0:10d}{0:10d}{0:10d}{'':10s}{0.0:20.6f}",
         f"{0.01:20.6f}{0.01:20.6f}{0.01:20.6f}{0.0:20.6f}{0.0:20.6f}",
         f"{5:10d}{'':10s}{t:20.12e}{5.0/6.0:20.12e}{'':10s}{0:10d}{0:10d}{0:10d}",
         "/MAT/LAW1/1",
         "al",
         f"{2700.0:20.12e}",
-        f"{70.0e9:20.12e}{0.3:20.12e}",
+        f"{70.0e9:20.12e}{nu:20.12e}",
         "/NODE",
     ]
     for i, (x, y, z) in enumerate(coords, start=1):
         lines.append(f"{i:10d}{x:20.12e}{y:20.12e}{z:20.12e}")
-    lines.append("/SHELL/1")
-    for eid, row in enumerate(conn, start=1):
-        lines.append(f"{eid:10d}{row[0]+1:10d}{row[1]+1:10d}{row[2]+1:10d}{row[3]+1:10d}")
+    lines.extend(_shell_records(conn + 1, triangles))
     lines += ["/GRNOD/NODE/1", "clamp"]
     for n in clamped:
         lines.append(f"{int(n)+1:10d}")
@@ -652,6 +670,17 @@ def test_m6_shell4_opencourant_crosscheck(tmp_path: Path) -> None:
     ])
     r1 = subprocess.run([str(exec_dir / "starter_win64.exe"), "-i", sp.name], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r1.returncode == 0, f"OC starter failed:\n{r1.stdout[-1000:]}"
+    # Confirm the effective formulation in the native Starter diagnostics.
+    report = (tmp_path / "shell_oc_0000.out").read_text(errors="replace").splitlines()
+    flag = "3NODE SHELL FORMULATION FLAG" if triangles else "SHELL FORMULATION FLAG"
+    formulation = 2 if triangles else ishell
+    for label, value in ((flag, formulation), ("NUMBER OF INTEGRATION POINTS", 5)):
+        line = next(row for row in report if row.strip().startswith(label) and "=" in row)
+        assert int(line.split("=")[-1]) == value
+    if ishell == 24:
+        line = next(row for row in report if row.strip().startswith("SHELL NUMERICAL DAMPING"))
+        native_dn = float(line.split("=")[-1])
+        assert native_dn == pytest.approx(0.015)
     r2 = subprocess.run([str(exec_dir / "engine_win64.exe"), "-i", ep.name], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r2.returncode == 0, f"OC engine failed:\n{r2.stdout[-1000:]}"
     assert "NORMAL TERMINATION" in (tmp_path / "shell_oc_0001.out").read_text(errors="replace")
@@ -666,10 +695,11 @@ def test_m6_shell4_opencourant_crosscheck(tmp_path: Path) -> None:
     oc_ie = float(rows[-1]["INTERNAL ENERGY"])
     oc_ke_tot = float(rows[-1]["KINETIC ENERGY"]) + float(rows[-1]["ROTATION ENERGY"])
 
-    def _read_anim_points(anim_path: Path) -> np.ndarray:
+    def _read_anim_points(anim_path: Path) -> tuple[float, np.ndarray]:
         rr = subprocess.run([str(exec_dir / "anim_to_vtk_win64.exe"), anim_path.name], cwd=tmp_path, env=env, capture_output=True, text=True)
         assert rr.returncode == 0
         vlines = rr.stdout.splitlines()
+        anim_time = next(float(vlines[j + 1]) for j, line in enumerate(vlines) if line.startswith("TIME "))
         for i, ln in enumerate(vlines):
             if ln.startswith("POINTS"):
                 npts = int(ln.split()[1])
@@ -678,33 +708,53 @@ def test_m6_shell4_opencourant_crosscheck(tmp_path: Path) -> None:
                 while len(vals) < 3 * npts and j < len(vlines):
                     vals.extend(float(x) for x in vlines[j].split())
                     j += 1
-                return np.array(vals[: 3 * npts]).reshape(npts, 3)
+                return anim_time, np.array(vals[: 3 * npts]).reshape(npts, 3)
         raise RuntimeError(f"No POINTS block found in {anim_path.name}")
 
     # anim_to_vtk reorders nodes relative to starter IDs, so match tip/clamp by reference x-coord.
-    p0 = _read_anim_points(tmp_path / "shell_ocA001")
-    p1 = _read_anim_points(max(tmp_path.glob("shell_ocA*"), key=lambda p: int(p.name.rsplit("A", 1)[-1])))
+    _, p0 = _read_anim_points(tmp_path / "shell_ocA001")
+    anim_t, p1 = _read_anim_points(max(tmp_path.glob("shell_ocA*"), key=lambda p: int(p.name.rsplit("A", 1)[-1])))
     oc_clamp_z = float(np.mean(p1[np.abs(p0[:, 0]) < 1e-6, 2]))
     oc_tip_z = float(np.mean(p1[np.abs(p0[:, 0] - L) < 1e-6, 2]))
     assert abs(oc_clamp_z) < 1e-12
 
     m_me = load_rad(sp, ep)
+    if ishell == 24:
+        prop = m_me.properties[1]
+        assert (prop.hm, prop.hf, prop.hr) == pytest.approx((native_dn,)*3)
     assert m_me.output is not None
     m_me.output.t_end = oc_t
-    r_me = Solver(m_me, SolverConfig(device="cpu", precision="float64")).run()
+    r_me = Solver(m_me, SolverConfig(device=device, precision=precision)).run()
     assert r_me.status_code == STATUS_OK
     me_rec = r_me.energy_history.records[-1]
-    me_tip_z = float(np.mean(r_me.x[tip, 2]))
+    # T01 sampling stops before the last animation frame. Compare like times.
+    assert abs(anim_t - t_end) < 2 * float(rows[-1]["TIME STEP"])
+    m_me.output.t_end = anim_t
+    r_tip = Solver(m_me, SolverConfig(device=device, precision=precision)).run()
+    assert r_tip.status_code == STATUS_OK
+    me_tip_z = float(np.mean(r_tip.x[tip, 2]))
 
     ie_rel = abs(me_rec.internal_energy - oc_ie) / max(abs(oc_ie), 1e-12)
     ke_e0_rel = abs(me_rec.kinetic_energy - oc_ke_tot) / max(abs(oc_e0), 1e-12)
     z_rel = abs(me_tip_z - oc_tip_z) / max(abs(oc_tip_z), 1e-12)
+    oc_hg = float(rows[-1]["HOURGLASS ENERGY"])
     print(
-        f"[M6 OpenCourant vs miniexp] t={oc_t:.4e} "
+        f"[OpenCourant {'SH3N' if triangles else 'SHELL'} {formulation} {device}/{precision} nu={nu}] t={oc_t:.8e} anim={anim_t:.8e} "
+        f"HG(OC,ME)=({oc_hg:.8e},{me_rec.hourglass_energy:.8e}) "
         f"OC: IE={oc_ie:.6f} KE_tot={oc_ke_tot:.6f} tip_z={oc_tip_z:.6e} | "
         f"ME: IE={me_rec.internal_energy:.6f} KE_tot={me_rec.kinetic_energy:.6f} tip_z={me_tip_z:.6e} | "
-        f"rel: IE={ie_rel*100:.2f}% KE/E0={ke_e0_rel*100:.2f}% z={z_rel*100:.2f}%"
+        f"rel: IE={ie_rel*100:.6f}% KE/E0={ke_e0_rel*100:.6f}% z={z_rel*100:.6f}%"
     )
     assert ie_rel < 0.05
     assert ke_e0_rel < 0.05
     assert z_rel < 0.05
+    if ishell == 24:
+        assert abs(oc_hg) < 0.01 * oc_ie
+        if cylindrical:
+            assert abs(me_rec.hourglass_energy) < 0.01 * me_rec.internal_energy
+        else:
+            # CZFINTN writes TESY into EVIS(8,part). Native global HG is zero
+            # on this shock deck even though mechanical energy is dissipated.
+            native_loss = oc_e0 - oc_ie - oc_ke_tot
+            assert 0 < native_loss < 0.05 * oc_e0
+            assert abs(me_rec.hourglass_energy - native_loss) < 0.01 * oc_e0

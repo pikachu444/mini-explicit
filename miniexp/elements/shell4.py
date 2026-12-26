@@ -5,10 +5,9 @@
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
-"""Host handler for 4-node Belytschko-Tsay shells (ZERO Warp decorators).
+"""Host handler for BT and QEPH shells (ZERO Warp decorators).
 
-Warp kernels live in `miniexp.elements._shell4_kernels` so host edits never
-invalidate the compiled CUDA PTX cache.
+BT and QEPH share the flattened integration-point layout with C0 triangles.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ from miniexp.elements._common import (
 )
 from miniexp.elements._shell4_kernels import _build_shell4_kernels
 from miniexp.model import ElementBlock, ShellProperty
+from miniexp.model.entities import shell_hourglass_columns
 from miniexp.model.materials import (
     LAW_PLASTIC_STATE_COLS,
     estimate_material_table_bytes,
@@ -34,18 +34,12 @@ from miniexp.model.materials import (
 )
 from miniexp.precision import Precision
 
-_SHELL4_PROP_FLOAT_FIELDS = ("thickness", "ashear", "hm", "hf", "hr", "vol_min_ratio")
-
-
-def _max_shell_ipts(block: ElementBlock) -> int:
-    if not block.properties:
-        return 5
-    return max(int(getattr(p, "n_ipts", 5)) for p in block.properties.values())
+_SHELL_PROP_FLOAT_FIELDS = ("thickness", "ashear", "hm", "hf", "hr", "vol_min_ratio")
 
 
 @dataclass
 class Shell4BlockState:
-    """Device-resident state arrays for a homogeneous (shell4, law_type, failure_type) block."""
+    """Device-resident state arrays for a homogeneous shell block."""
 
     block: ElementBlock
     device: str
@@ -74,23 +68,29 @@ class Shell4BlockState:
     _x0_init: Any = None
 
 
-class Shell4Handler:
-    """ElementHandler implementation for 4-node Belytschko-Tsay shells (6-DOF)."""
+class _ShellHandler:
+    """Shared device storage and launch protocol for layered shell elements."""
 
-    elem_type = "shell4"
-    nodes_per_elem = 4
+    elem_type: str
+    nodes_per_elem: int
+    state_type = Shell4BlockState
+    formulation_field = "ishell"
     has_rotational_dofs = True
+
+    @classmethod
+    def _hg_cols(cls, block: ElementBlock) -> int:
+        return shell_hourglass_columns(cls.elem_type, block.formulation)
 
     def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
         fsize = np.dtype(prec.np_float).itemsize
         n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
-        max_ipts = _max_shell_ipts(block)
+        max_ipts = block.max_shell_ipts()
         per_elem = (
-            4 * 4  # conn
+            self.nodes_per_elem * 4  # conn
             + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
             + 8  # area0 (float64)
             + max_ipts * (9 + max(1, n_state) + max(1, n_fail)) * fsize
-            + 5 * fsize  # hg_state (5 cols)
+            + self._hg_cols(block) * fsize
         )
         total = int(block.conn.shape[0]) * per_elem
         total += len(block.materials) * (32 * fsize + 8)
@@ -101,7 +101,7 @@ class Shell4Handler:
     def init_block(
         self, block: ElementBlock, nodes: Any, device: str, prec: Precision
     ) -> Shell4BlockState:
-        kernels = _build_shell4_kernels(block.law_type, block.failure_type, prec)
+        kernels = self._kernels(block, prec)
         mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
         elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density = (
             pack_block_materials_and_failures(block, mat_spec, fail_spec, device, prec)
@@ -113,16 +113,14 @@ class Shell4Handler:
         max_ipts = 1
         for pid in pids:
             pr = block.properties[pid]
-            if not isinstance(pr, ShellProperty) or pr.ishell != 1:
-                raise ValueError(
-                    f"Unsupported Ishell={getattr(pr, 'ishell', None)} (QEPH/other not yet implemented; use Ishell=1)"
-                )
-            if not (1 <= pr.n_ipts <= 9):
-                raise ValueError(f"ShellProperty n_ipts must be in 1..9, got {pr.n_ipts}")
-            max_ipts = max(max_ipts, int(pr.n_ipts))
+            if not isinstance(pr, ShellProperty) or getattr(pr, self.formulation_field) != block.formulation:
+                raise ValueError(f"Inconsistent {self.elem_type} formulation for property {pid}")
+            if pr.iplas != 1:
+                raise ValueError(f"Unsupported Iplas={pr.iplas}")
             ps = PropParams()
-            ps.n_ipts = int(pr.n_ipts)
-            for name in _SHELL4_PROP_FLOAT_FIELDS:
+            ps.n_ipts = pr.integration_points()
+            max_ipts = max(max_ipts, ps.n_ipts)
+            for name in _SHELL_PROP_FLOAT_FIELDS:
                 raw = getattr(pr, name)
                 with np.errstate(over="ignore", under="ignore"):
                     val = prec.np_float(raw)
@@ -143,7 +141,7 @@ class Shell4Handler:
         n_ip_total = n_elem * max_ipts
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
         f_t, m_t = prec.wp_float, prec.wp_mat33
-        return Shell4BlockState(
+        return self.state_type(
             block=block, device=device, prec=prec, kernels=kernels,
             n_elem=n_elem, max_ipts=max_ipts,
             conn=to_int32_device(block.conn, device),
@@ -157,7 +155,7 @@ class Shell4Handler:
             stress=wp.zeros(n_ip_total, dtype=m_t, device=device),
             state=wp.zeros((n_ip_total, max(1, n_state)), dtype=f_t, device=device),
             fail_state=wp.zeros((n_ip_total, max(1, n_fail)), dtype=f_t, device=device),
-            hg_state=wp.zeros((n_elem, 5), dtype=f_t, device=device),
+            hg_state=wp.zeros((n_elem, self._hg_cols(block)), dtype=f_t, device=device),
             n_state=n_state, n_fail_state=n_fail,
             _x0_init=(
                 nodes if isinstance(nodes, wp.array)
@@ -174,9 +172,9 @@ class Shell4Handler:
     ) -> None:
         b = block_state
         if rot_mass_dev is None:
-            raise RuntimeError("Shell4Handler.assemble_mass requires rot_mass_dev")
+            raise RuntimeError(f"{self.elem_type}.assemble_mass requires rot_mass_dev")
         if b._x0_init is None:
-            raise RuntimeError("Shell4BlockState._x0_init already released before assemble_mass")
+            raise RuntimeError(f"{self.elem_type}._x0_init already released before assemble_mass")
         status = wp.array(
             np.array([0, 2147483647, 0, 2147483647], dtype=np.int32),
             dtype=wp.int32, device=b.device,
@@ -190,7 +188,7 @@ class Shell4Handler:
         st = status.numpy()
         if int(st[0]) != 0:
             raise ValueError(
-                f"Shell4 block contains degenerate initial area/frame at element ID {int(st[1])}"
+                f"{self.elem_type} block contains degenerate initial area/frame at element ID {int(st[1])}"
             )
         self.reassemble_active_mass(b, mass_dev, node_elem_count_dev, rot_mass_dev=rot_mass_dev)
 
@@ -203,7 +201,7 @@ class Shell4Handler:
     ) -> None:
         b = block_state
         if rot_mass_dev is None:
-            raise RuntimeError("Shell4Handler.reassemble_active_mass requires rot_mass_dev")
+            raise RuntimeError(f"{self.elem_type}.reassemble_active_mass requires rot_mass_dev")
         wp.launch(
             b.kernels["reassemble_active_mass"], dim=b.n_elem, device=b.device,
             inputs=[
@@ -228,7 +226,7 @@ class Shell4Handler:
     ) -> None:
         b = block_state
         if omega is None or moment is None:
-            raise RuntimeError("Shell4Handler.launch_internal_forces requires omega and moment")
+            raise RuntimeError(f"{self.elem_type}.launch_internal_forces requires omega and moment")
         f_t = b.prec.wp_float
         wp.launch(
             b.kernels["internal_forces"], dim=b.n_elem, device=b.device,
@@ -270,3 +268,20 @@ class Shell4Handler:
             fs = np.asarray(b.fail_state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
             fields["damage"] = np.max(fs[:, :, 0], axis=1)
         return fields
+
+
+class Shell4Handler(_ShellHandler):
+    """Dispatch once per homogeneous block, before entering the solver loop."""
+
+    elem_type = "shell4"
+    nodes_per_elem = 4
+
+    @staticmethod
+    def _kernels(block: ElementBlock, prec: Precision) -> Dict[str, Any]:
+        if block.formulation == 1:
+            return _build_shell4_kernels(block.law_type, block.failure_type, prec)
+        if block.formulation == 24:
+            from ._shell4_qeph_kernels import _build_shell4_qeph_kernels
+
+            return _build_shell4_qeph_kernels(block.law_type, block.failure_type, prec)
+        raise ValueError(f"Unsupported Ishell={block.formulation}")

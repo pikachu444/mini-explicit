@@ -46,7 +46,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False})
 
-from miniexp.materials.base import MaterialLawSpec
+from miniexp.materials.base import MaterialLawSpec, make_j2_hardening, make_j2_yield_stress
 from miniexp.materials.law36_bracket import log_ratio_64, make_first_interval, two_prod_64, two_sum_64
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, TabulatedPlasticMaterial
@@ -297,4 +297,6 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
         tangent_shear=tangent_shear,
         pack_block_params=pack_block_params,
         n_plastic_state=3,
+        yield_stress=make_j2_yield_stress(prec, Law36Params, eval_yield),
+        hardening_modulus=make_j2_hardening(prec, Law36Params, eval_yield),
     )

@@ -383,6 +383,7 @@ def test_warp_module_conventions() -> None:
         "miniexp/elements/hex8.py",
         "miniexp/elements/tet4.py",
         "miniexp/elements/shell4.py",
+        "miniexp/elements/tri3.py",
         "miniexp/elements/_common.py",
         "miniexp/solver.py",
     )
@@ -416,10 +417,14 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
         failure_type: Optional[str],
     ) -> ElementBlock:
         from miniexp.model import ShellProperty
-        npe = 8 if elem_type == "hex8" else 4
-        prop = ShellProperty(prop_id=1, name="sh", thickness=0.01) if elem_type == "shell4" else SolidProperty(prop_id=1, name="s")
+        from miniexp.model.entities import ELEM_NODE_COUNTS
+        npe = ELEM_NODE_COUNTS[elem_type]
+        prop = SolidProperty(prop_id=1, name="s")
+        if elem_type in ("shell4", "tri3"):
+            prop = ShellProperty(1, thickness=0.01, n_ipts=7,
+                                 ishell=formulation if elem_type == "shell4" else 1)
         return ElementBlock(
-            elem_type=elem_type,
+            elem_type=elem_type, formulation=formulation,
             law_type=law_type,
             failure_type=failure_type,
             conn=np.zeros((2, npe), dtype=np.int32),
@@ -432,7 +437,22 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
             failures={},
         )
 
-    for elem_type in ("hex8", "tet4", "shell4"):
+    for elem_type, formulation in (("shell4", 2), ("tri3", 24)):
+        block = _make_block(elem_type, "law01_elastic", None)
+        with pytest.raises(ValueError, match="formulation"):
+            _default_block_bytes(block, "float64")
+        with pytest.raises(ValueError, match="formulation"):
+            get_element_handler(elem_type).estimate_block_bytes(block, get_precision("float64"))
+
+    for elem_type, formulation in (("shell4", 24), ("tri3", 1)):
+        block = _make_block(elem_type, "law01_elastic", None)
+        block.properties[1].n_ipts = 1.9
+        with pytest.raises(ValueError, match="n_ipts"):
+            _default_block_bytes(block, "float64")
+        with pytest.raises(ValueError, match="n_ipts"):
+            get_element_handler(elem_type).estimate_block_bytes(block, get_precision("float64"))
+
+    for elem_type, formulation in (("hex8", 0), ("tet4", 0), ("shell4", 1), ("shell4", 24), ("tri3", 2)):
         handler = get_element_handler(elem_type)
         for prec_name in ("float64", "float32"):
             prec = get_precision(prec_name)

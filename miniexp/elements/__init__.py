@@ -97,5 +97,8 @@ def _load_default_handlers() -> None:
 
     from miniexp.elements.shell4 import Shell4Handler
 
+    from miniexp.elements.tri3 import Tri3Handler
+
     register_element_handler(Shell4Handler())
+    register_element_handler(Tri3Handler())
     _LOADED_DEFAULTS = True

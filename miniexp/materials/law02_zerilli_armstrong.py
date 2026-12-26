@@ -11,7 +11,7 @@
 
 Governing equations (exact OpenCourant m2law.F:250-290 isothermal BCC form):
   sigma_trial = sigma^{rot} + lam * tr(D) * dt * I + 2G * D * dt
-  s_rate(mat_rate) = C1 * exp((-C3 + C4 * ln(max(mat_rate, 1e-15) / eps0_dot)) * T_r)
+  s_rate(mat_rate) = C1 * exp((-C3 + C4 * ln(max(mat_rate / eps0_dot, 1e-15))) * T_r)
   sigma_y(ep, mat_rate) = C0 + s_rate(mat_rate) + C5 * ep^n
   If sigma_max > 0:
     icc == 1 -> capped at sigma_max + s_rate(mat_rate)
@@ -51,7 +51,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False})
 
-from miniexp.materials.base import MaterialLawSpec
+from miniexp.materials.base import MaterialLawSpec, make_j2_hardening, make_j2_yield_stress
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, ZerilliArmstrongMaterial
 from miniexp.precision import Precision
@@ -93,12 +93,13 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
         s_rate = f_t(0.0)
         ds_rate = f_t(0.0)
         if p.C1 != f_t(0.0) and p.eps0_dot > f_t(0.0):
-            ed_eff = wp.max(ep_dot, f_t(1e-15))
-            ln_r = wp.log(ed_eff / p.eps0_dot)
+            rate_ratio = ep_dot / p.eps0_dot
+            ratio_eff = wp.max(rate_ratio, f_t(1e-15))
+            ln_r = wp.log(ratio_eff)
             arg = (-p.C3 + p.C4 * ln_r) * p.temp_ref
             arg_clamped = wp.max(f_t(-50.0), wp.min(f_t(50.0), arg))
             s_rate = p.C1 * wp.exp(arg_clamped)
-            if ep_dot > f_t(1e-15) and arg > f_t(-50.0) and arg < f_t(50.0):
+            if rate_ratio > f_t(1e-15) and arg > f_t(-50.0) and arg < f_t(50.0):
                 ds_rate = s_rate * (p.C4 * p.temp_ref) / ep_dot
 
         hard = f_t(0.0)
@@ -192,4 +193,6 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
         n_plastic_state=3,
+        yield_stress=make_j2_yield_stress(prec, Law02ZAParams, eval_yield),
+        hardening_modulus=make_j2_hardening(prec, Law02ZAParams, eval_yield),
     )

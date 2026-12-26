@@ -18,23 +18,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-import numpy as np
-
 from miniexp.io.units import UnitScale, resolve_unit_scale
-from miniexp.model import (
-    CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
-    JohnsonCookMaterial, Model, Part, ShellProperty, SolidProperty, TabulatedFoamMaterial,
-    TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
-)
+from miniexp.model import Model, Part, _check_int32_id
+
 from .cards import (
-    _parse_id, _parse_id_list_lines, _parse_int, _parse_mixed_row, _parse_node_line,
+    _parse_id, _parse_int, _parse_mixed_row, _parse_node_line,
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
+from .properties import _parse_prop_shell, _parse_prop_solid
 from .materials import (
     _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct,
     _parse_mat_law1, _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law42,
     _parse_mat_law44, _parse_mat_law70, _parse_mat_plas_zeril, _parse_visc_prony,
-    _reject_zeril_filter,
 )
 
 
@@ -49,6 +44,7 @@ class _RadState:
     nodes: List[Tuple[int, float, float, float]] = field(default_factory=list)
     bricks: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     tetras: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    sh3ns: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     shells: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     groups: Dict[int, Tuple[str, List[str], str]] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
@@ -153,6 +149,23 @@ def _parse_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -
         st.shells.append((part_id, vals[0], vals[1:]))
 
 
+def _parse_sh3n(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 2:
+        raise ValueError(f"Expected /SH3N/<part_id> in {ctx}")
+    part_id = _parse_id(hdr[1], "part_id", ctx)
+    for ln in lines:
+        if not ln.strip():
+            continue
+        vals = _parse_row_ints(ln, count=4, width=10, ctx=ctx)
+        if vals[0] <= 0 or any(nid <= 0 for nid in vals[1:]):
+            raise ValueError(f"Incomplete/non-positive /SH3N record in {ctx}: {ln!r}")
+        if len(set(vals[1:])) < 3:
+            raise ValueError(f"Degenerate /SH3N record in {ctx}: {ln!r}")
+        _check_int32_id(vals[0], "elem_id", ctx)
+        st.sh3ns.append((part_id, vals[0], vals[1:]))
+
+
 def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(hdr) != 2:
@@ -167,99 +180,6 @@ def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) ->
     _check_int32_id(ids[0], "prop_id", ctx)
     _check_int32_id(ids[1], "mat_id", ctx)
     st.model.add_part(Part(part_id=part_id, name=name, property_id=ids[0], material_id=ids[1]))
-
-
-def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
-    ctx = st._ctx(hdr, lineno)
-    if len(hdr) != 3:
-        raise ValueError(f"Expected /PROP/SOLID/<prop_id> (unit IDs not yet supported) in {ctx}")
-    prop_id = _parse_id(hdr[2], "prop_id", ctx)
-    if len(lines) < 2:
-        raise ValueError(f"Incomplete /PROP/SOLID card in {ctx}")
-    name = lines[0].strip() or f"prop_{prop_id}"
-    isolid, ismstr, *flags, dn = _parse_mixed_row(
-        lines[1], [("i", 10)] * 8 + [("f", 20)], ctx=ctx,
-    )
-    if isolid not in (0, 1, 24):
-        raise ValueError(f"Unsupported Isolid={isolid} in {ctx}")
-    if ismstr not in (0, 2):
-        raise ValueError(f"Unsupported Ismstr={ismstr} in {ctx}")
-    iale, icpre, itetra10, inpts, itetra4, iframe = flags
-    if itetra4 not in (0, 1000):
-        raise ValueError(f"Unsupported Itetra4={itetra4} in {ctx}")
-    for key, value in (("Iale", iale), ("Icpre", icpre), ("Itetra10", itetra10),
-                       ("Inpts", inpts), ("Iframe", iframe)):
-        if value:
-            raise ValueError(f"Unsupported {key}={value} in {ctx}")
-    if dn:
-        raise ValueError(f"Unsupported Dn={dn} in {ctx}")
-    qa, qb, h, lam, mu = _parse_row_floats(lines[2] if len(lines) > 2 else "", 5, ctx=ctx)
-    if min(qa, qb, h) < 0 or lam or mu or any(line.strip() for line in lines[3:]):
-        raise ValueError(f"Unsupported viscosity or extra card in {ctx}")
-    st.model.add_property(SolidProperty(
-        prop_id=prop_id, name=name, hg_visc=h or 0.05, hg_stiff=0.0 if isolid == 1 else 0.15,
-        q1_quad=qa or 1.5, q2_lin=qb or 0.06, isolid=int(isolid), itetra4=int(itetra4),
-    ))
-
-
-def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
-    ctx = st._ctx(hdr, lineno)
-    if len(hdr) != 3:
-        raise ValueError(f"Expected /PROP/SHELL/<prop_id> (unit IDs not yet supported) in {ctx}")
-    prop_id = _parse_id(hdr[2], "prop_id", ctx)
-    if len(lines) < 4:
-        raise ValueError(f"Incomplete /PROP/SHELL card in {ctx} (expected 4 cards)")
-    if any(line.strip() for line in lines[4:]):
-        raise ValueError(f"Unexpected extra card in {ctx}")
-    name = lines[0].strip() or f"prop_{prop_id}"
-    ishell, ismstr, ish3, idrill, ipinch, p_thick_fail = _parse_mixed_row(
-        lines[1], [("i", 10)] * 5 + [("blank", 10), ("f", 20)], ctx=ctx,
-    )
-    if ishell not in (0, 1):
-        raise ValueError(
-            f"Unsupported Ishell={ishell} in {ctx} (QEPH/other not yet implemented; use Ishell=1 or 0->1)"
-        )
-    if ismstr not in (0, 2):
-        raise ValueError(f"Unsupported Ismstr={ismstr} in {ctx} (supported: 0/2)")
-    for key, value in (("Ish3", ish3), ("Idrill", idrill), ("Ipinch", ipinch)):
-        if value:
-            raise ValueError(f"Unsupported {key}={value} in {ctx}")
-    if p_thick_fail:
-        raise ValueError(f"Unsupported P_Thick_Fail={p_thick_fail} in {ctx}")
-    hm, hf, hr, dm, dn = _parse_row_floats(lines[2], count=5, width=20, ctx=ctx)
-    if min(hm, hf, hr) < 0.0:
-        raise ValueError(f"Shell hourglass coefficients must be >= 0 in {ctx}")
-    if dm or dn:
-        raise ValueError(f"Unsupported shell damping Dm={dm}, Dn={dn} in {ctx}")
-    n_ipts, istrain, thick, ashear, ithick, iplas, ipos = _parse_mixed_row(
-        lines[3],
-        [("i", 10), ("i", 10), ("f", 20), ("f", 20), ("blank", 10), ("i", 10), ("i", 10), ("i", 10)],
-        ctx=ctx,
-    )
-    if n_ipts == 0:
-        n_ipts = 5
-    if not (1 <= int(n_ipts) <= 9):
-        raise ValueError(f"Unsupported shell N={n_ipts} in {ctx} (supported: 1..9 or 0->5)")
-    if istrain:
-        raise ValueError(f"Unsupported Istrain={istrain} in {ctx}")
-    if thick <= 0.0:
-        raise ValueError(f"Shell Thick must be > 0 in {ctx}, got {thick}")
-    if ashear < 0.0:
-        raise ValueError(f"Shell Ashear must be >= 0 in {ctx}, got {ashear}")
-    for key, value in (("Ithick", ithick), ("Iplas", iplas), ("Ipos", ipos)):
-        if value:
-            raise ValueError(f"Unsupported {key}={value} in {ctx}")
-    # OpenRadioss defaults (prop_p1_shell.cfg): Hm=Hf=Hr=0.01 when zero/blank, Ashear=5/6.
-    eff_ishell = 1 if int(ishell) == 0 else int(ishell)
-    eff_ashear = (5.0 / 6.0) if ashear == 0.0 else float(ashear)
-    st.model.add_property(ShellProperty(
-        prop_id=prop_id, name=name, thickness=float(thick), n_ipts=int(n_ipts),
-        ishell=eff_ishell, ismstr=2 if int(ismstr) == 0 else int(ismstr),
-        ashear=eff_ashear,
-        hm=0.01 if hm == 0.0 else float(hm),
-        hf=0.01 if hf == 0.0 else float(hf),
-        hr=0.01 if hr == 0.0 else float(hr),
-    ))
 
 
 def _parse_grnod(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -352,6 +272,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "BRICK": _parse_brick,
     "TETRA4": _parse_tetra4,
     "SHELL": _parse_shell,
+    "SH3N": _parse_sh3n,
     "PART": _parse_part,
     "PROP/SOLID": _parse_prop_solid,
     "PROP/TYPE14": _parse_prop_solid,
@@ -393,7 +314,6 @@ def _match_starter_parser(parts: List[str]) -> Optional[StarterParser]:
     if key == "INIVEL" and len(parts) > 3:
         return None
     return STARTER_PARSERS.get(key) or STARTER_PARSERS.get("/".join(parts[:2]).upper())
-
 
 
 from .resolve import _apply_unit_scale, _resolve_starter

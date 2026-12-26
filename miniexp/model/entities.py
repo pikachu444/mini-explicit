@@ -36,7 +36,16 @@ ELEM_NODE_COUNTS: Dict[str, int] = {
     "spring": 2,
 }
 
-ROTATIONAL_ELEM_TYPES = frozenset({"shell4"})
+ROTATIONAL_ELEM_TYPES = frozenset({"shell4", "tri3"})
+
+
+def shell_hourglass_columns(elem_type: str, formulation: int) -> int:
+    """Use the same validated history width for planning and allocation."""
+    if elem_type == "shell4" and formulation in (1, 24):
+        return 12 if formulation == 24 else 5
+    if elem_type == "tri3" and formulation in (1, 2):
+        return 0
+    raise ValueError(f"Unsupported {elem_type} formulation={formulation}")
 
 
 def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
@@ -92,9 +101,12 @@ class SolidProperty(Property):
 class ShellProperty(Property):
     """Shell element property card (OpenCourant /PROP/SHELL, /PROP/TYPE1).
 
-    Implemented shell4 formulation is 4-node Belytschko-Tsay / Mindlin-Reissner
-    with through-thickness Gauss-Legendre integration (1..9 IPs) and viscous +
-    corotated stiffness hourglass stabilization (Ishell=1 or 24 approximation).
+    BT (1), QEPH (24), and C0 triangles (1/2) share 1..9 Gauss points.
+    For QEPH, hm, hf and hr weight membrane, transverse and rotational
+    viscosity respectively. Zero coefficients leave the physical stiffness
+    intact. Imported QEPH cards set all three to Dn (default 0.015).
+    Stabilization limits Poisson's ratio to [-0.999, 0.499] and retains
+    the sign of the off-diagonal elastic stiffness.
     """
 
     thickness: float = 0.0
@@ -106,9 +118,17 @@ class ShellProperty(Property):
     hf: float = 0.01
     hr: float = 0.01
     vol_min_ratio: float = 1.0e-3
+    ish3n: int = 2
+    iplas: int = 1
 
     def __post_init__(self) -> None:
         self.prop_type = "shell"
+
+    def integration_points(self) -> int:
+        """Validate before narrowing to the device integer. N=1 disables bending."""
+        if isinstance(self.n_ipts, bool) or self.n_ipts not in range(1, 10):
+            raise ValueError(f"ShellProperty {self.prop_id} n_ipts must be an integer in 1..9, got {self.n_ipts}")
+        return int(self.n_ipts)
 
 
 @dataclass
@@ -133,7 +153,7 @@ class ElementMesh:
 
 @dataclass
 class ElementBlock:
-    """Elements grouped by (elem_type, material_law_type, failure_type) for zero-branch kernels."""
+    """Elements grouped by (elem_type, material_law_type, failure_type, formulation) for zero-branch kernels."""
 
     elem_type: str
     law_type: str
@@ -146,6 +166,16 @@ class ElementBlock:
     properties: Dict[int, Property]
     elem_ids: np.ndarray  # (N_block,), int64
     failures: Dict[int, FailureModel] = field(default_factory=dict)
+    formulation: int = 0
+
+    def max_shell_ipts(self) -> int:
+        """The per-element history stride must agree in both memory estimators."""
+        count = 0
+        for prop in self.properties.values():
+            if not isinstance(prop, ShellProperty):
+                raise ValueError(f"{self.elem_type} requires a ShellProperty")
+            count = max(count, prop.integration_points())
+        return count or 5
 
 
 # ---------------------------------------------------------------------------

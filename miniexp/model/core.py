@@ -26,6 +26,7 @@ from miniexp.model.entities import (
     PointMass,
     Property,
     RigidWall,
+    ROTATIONAL_ELEM_TYPES,
     ShellProperty,
     _check_int32_id,
     _validate_node_indices,
@@ -326,8 +327,8 @@ class Model:
         )
 
     def build_element_blocks(self) -> List[ElementBlock]:
-        """Group element meshes by (elem_type, material_law_type, failure_type)."""
-        groups: Dict[Tuple[str, str, Optional[str]], List[ElementMesh]] = {}
+        """Group element meshes by (elem_type, material_law_type, failure_type, formulation)."""
+        groups: Dict[Tuple[str, str, Optional[str], int], List[ElementMesh]] = {}
         max_explicit_id = 0
         for mesh in self.element_meshes:
             if mesh.elem_ids is not None and mesh.elem_ids.size > 0:
@@ -337,12 +338,18 @@ class Model:
             part = self.parts[mesh.part_id]
             mat = self.materials[part.material_id]
             fail_obj = self._resolve_material_failure(mat)
-            key = (mesh.elem_type, mat.law_type, fail_obj.fail_type if fail_obj is not None else None)
+            formulation = 0
+            if mesh.elem_type in ROTATIONAL_ELEM_TYPES:
+                prop = self.properties[part.property_id]
+                if not isinstance(prop, ShellProperty):
+                    raise ValueError(f"{mesh.elem_type} requires a ShellProperty")
+                formulation = int(prop.ishell if mesh.elem_type == "shell4" else prop.ish3n)
+            key = (mesh.elem_type, mat.law_type, fail_obj.fail_type if fail_obj else None, formulation)
             groups.setdefault(key, []).append(mesh)
 
         blocks: List[ElementBlock] = []
         next_eid = max_explicit_id + 1
-        for (elem_type, law_type, fail_type), meshes in groups.items():
+        for (elem_type, law_type, fail_type, formulation), meshes in groups.items():
             conns = []
             pids = []
             mids = []
@@ -375,6 +382,7 @@ class Model:
                     elem_type=elem_type,
                     law_type=law_type,
                     failure_type=fail_type,
+                    formulation=formulation,
                     conn=np.ascontiguousarray(np.vstack(conns), dtype=np.int32),
                     part_ids=np.concatenate(pids),
                     mat_ids=np.concatenate(mids),
@@ -427,6 +435,11 @@ class Model:
                 raise ValueError(
                     f"Part {part.part_id} references unknown property_id={part.property_id}"
                 )
+            prop = self.properties[part.property_id]
+            if mesh.elem_type in ROTATIONAL_ELEM_TYPES and not isinstance(prop, ShellProperty):
+                raise ValueError(f"{mesh.elem_type} requires a ShellProperty")
+            if mesh.elem_type in ("hex8", "tet4") and isinstance(prop, ShellProperty):
+                raise ValueError(f"{mesh.elem_type} requires a solid property")
             if mesh.elem_type in ELEM_NODE_COUNTS:
                 expected_npe = ELEM_NODE_COUNTS[mesh.elem_type]
                 if mesh.conn.shape[1] != expected_npe:
@@ -469,13 +482,13 @@ class Model:
             if isinstance(prop, ShellProperty):
                 if not math.isfinite(prop.thickness) or prop.thickness <= 0.0:
                     raise ValueError(f"ShellProperty {prop_id} thickness must be finite and > 0")
-                if not (1 <= prop.n_ipts <= 9):
-                    raise ValueError(f"ShellProperty {prop_id} n_ipts must be in 1..9, got {prop.n_ipts}")
-                if prop.ishell != 1:
-                    raise ValueError(
-                        f"ShellProperty {prop_id} unsupported ishell={prop.ishell} "
-                        "(QEPH/other not yet implemented; use ishell=1)"
-                    )
+                prop.integration_points()
+                if prop.ishell not in (1, 24):
+                    raise ValueError(f"ShellProperty {prop_id} unsupported ishell={prop.ishell}")
+                if prop.ish3n not in (1, 2):
+                    raise ValueError(f"ShellProperty {prop_id} unsupported ish3n={prop.ish3n}")
+                if prop.iplas != 1:
+                    raise ValueError(f"ShellProperty {prop_id} unsupported iplas={prop.iplas}")
                 if not math.isfinite(prop.ashear) or prop.ashear <= 0.0:
                     raise ValueError(f"ShellProperty {prop_id} ashear must be finite and > 0")
                 for hname, hval in (("hm", prop.hm), ("hf", prop.hf), ("hr", prop.hr)):

@@ -12,6 +12,8 @@ from typing import Any, Callable, Optional
 
 import warp as wp
 
+from miniexp.precision import Precision
+
 wp.set_module_options({"fuse_fp": False})
 
 
@@ -20,6 +22,38 @@ def midpoint_work(sigma: Any, sigma_new: Any, D: Any, dt: Any) -> wp.float64:
     # The stress power can overflow float32 even when its time integral fits.
     stress_sum = wp.mat33d(sigma) + wp.mat33d(sigma_new)
     return wp.float64(0.5) * wp.ddot(stress_sum, wp.mat33d(D)) * wp.float64(dt)
+
+
+def make_j2_yield_stress(prec: Precision, Params: Any, eval_yield: Any) -> Any:
+    """Read the flow stress at the state committed by make_j2_update."""
+    f_t = prec.wp_float
+
+    @wp.func
+    def yield_stress(
+        mat_p: Params, state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> f_t:
+        # Column 2 stores the selected material rate even during elastic loading.
+        # Column 1 is the plastic rate and can be zero at a nonzero material rate.
+        sy, _hard, _dr = eval_yield(state[ip, 0], state[ip, 2], mat_p, aux_f, aux_i)
+        return sy
+
+    return yield_stress
+
+
+def make_j2_hardening(prec: Precision, Params: Any, eval_yield: Any) -> Any:
+    """Read the isotropic hardening modulus d(sigy)/d(ep) at fixed current material rate."""
+    f_t = prec.wp_float
+
+    @wp.func
+    def hardening_modulus(
+        mat_p: Params, state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> f_t:
+        _sy, hard, _dr = eval_yield(state[ip, 0], state[ip, 2], mat_p, aux_f, aux_i)
+        return hard
+
+    return hardening_modulus
 
 
 @dataclass(frozen=True)
@@ -42,3 +76,5 @@ class MaterialLawSpec:
     needs_kinematics: bool = False
     needs_state_sound_speed: bool = False
     n_plastic_state: int = 0
+    yield_stress: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t
+    hardening_modulus: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t

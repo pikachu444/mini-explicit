@@ -136,36 +136,37 @@ def _resolve_starter(st: _RadState) -> Model:
     model.add_nodes(coords, node_ids=n_ids)
     nid_to_idx = {int(nid): i for i, nid in enumerate(n_ids)}
 
-    brick_parts = {pid for pid, _, _ in st.bricks}
-    tetra_parts = {pid for pid, _, _ in st.tetras}
-    shell_parts = {pid for pid, _, _ in st.shells}
+    families = (
+        ("BRICK", "hex8", st.bricks),
+        ("TETRA4", "tet4", st.tetras),
+        ("SHELL", "shell4", st.shells),
+        ("SH3N", "tri3", st.sh3ns),
+    )
     used_props = set()
-    for pid in sorted(brick_parts | tetra_parts | shell_parts):
-        keyword = "SHELL" if pid in shell_parts else ("BRICK" if pid in brick_parts else "TETRA4")
+    for pid, keyword in sorted({(pid, kw) for kw, _, rows in families for pid, _, _ in rows}):
         if pid not in model.parts:
             raise ValueError(f"{st.source_name}: /{keyword}/{pid} references undefined part_id={pid}")
         prop_id = model.parts[pid].property_id
         prop = model.properties.get(prop_id)
-        if pid in shell_parts:
+        if keyword in ("SHELL", "SH3N"):
             if not isinstance(prop, ShellProperty):
-                raise ValueError(f"/SHELL/{pid} requires a shell property, got property_id={prop_id}")
-            if prop.ishell != 1:
-                raise ValueError(
-                    f"Unsupported Ishell={prop.ishell} for /SHELL/{pid} "
-                    "(QEPH/other not yet implemented; use Ishell=1)"
-                )
+                raise ValueError(f"/{keyword}/{pid} requires a shell property, got property_id={prop_id}")
+            if keyword == "SHELL" and prop.ishell not in (1, 24):
+                raise ValueError(f"Unsupported Ishell={prop.ishell} for /SHELL/{pid}")
+            if keyword == "SH3N" and prop.ish3n not in (1, 2):
+                raise ValueError(f"Unsupported Ish3n={prop.ish3n} for /SH3N/{pid}")
             mid = model.parts[pid].material_id
             if st.fail_johnson_failip.get(mid, 0) != 0:
                 raise ValueError(
-                    f"Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /SHELL/{pid} "
+                    f"Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /{keyword}/{pid} "
                     "(only FAILIP=0 all-IP deletion is supported)"
                 )
         else:
             if not isinstance(prop, SolidProperty):
                 raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
-            if pid in brick_parts and prop.isolid not in (1, 24):
+            if keyword == "BRICK" and prop.isolid not in (1, 24):
                 raise ValueError(f"Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
-            if pid in tetra_parts and prop.itetra4 not in (0, 1000):
+            if keyword == "TETRA4" and prop.itetra4 not in (0, 1000):
                 raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
         used_props.add(prop_id)
     for prop_id, prop in model.properties.items():
@@ -174,11 +175,7 @@ def _resolve_starter(st: _RadState) -> Model:
                 raise ValueError(f"Unsupported Isolid=0 for unreferenced /PROP/SOLID/{prop_id}")
 
     part_to_nodes: Dict[int, np.ndarray] = {}
-    for keyword, family, records in (
-        ("BRICK", "hex8", st.bricks),
-        ("TETRA4", "tet4", st.tetras),
-        ("SHELL", "shell4", st.shells),
-    ):
+    for keyword, family, records in families:
         by_part: Dict[int, Tuple[List[int], List[List[int]]]] = {}
         for pid, eid, nlist in records:
             try:

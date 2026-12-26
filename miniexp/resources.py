@@ -27,7 +27,9 @@ from typing import Callable, List, Optional, Sequence
 import warnings
 
 from miniexp.model.core import Model
-from miniexp.model.entities import ELEM_NODE_COUNTS, ROTATIONAL_ELEM_TYPES, ElementBlock
+from miniexp.model.entities import (
+    ELEM_NODE_COUNTS, ROTATIONAL_ELEM_TYPES, ElementBlock, shell_hourglass_columns,
+)
 from miniexp.model.materials import estimate_material_table_bytes, resolve_state_cols
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
@@ -100,14 +102,15 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     n_elem = int(block.conn.shape[0])
     npe = ELEM_NODE_COUNTS.get(block.elem_type, int(block.conn.shape[1]) if block.conn.ndim == 2 else 8)
     n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
-    if block.elem_type == "shell4":
-        max_ipts = max((int(getattr(p, "n_ipts", 5)) for p in block.properties.values()), default=5)
+    if block.elem_type in ROTATIONAL_ELEM_TYPES:
+        hg_cols = shell_hourglass_columns(block.elem_type, block.formulation)
+        max_ipts = block.max_shell_ipts()
         per_elem = (
-            4 * 4  # conn
+            npe * 4  # conn
             + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
             + 8  # area0 (float64)
             + max_ipts * (9 + max(1, n_state) + max(1, n_fail)) * fsize
-            + 5 * fsize  # hg_state (5 cols)
+            + hg_cols * fsize
         )
         total = n_elem * per_elem
         total += len(block.materials) * (32 * fsize + 8)

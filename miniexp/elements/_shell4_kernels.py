@@ -32,52 +32,14 @@ wp.set_module_options({"fuse_fp": False})
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
+from miniexp.elements._shell_common import _get_prop_struct
+from miniexp.elements._shell_section import make_section
 
 
 @functools.lru_cache(maxsize=4)
-def _get_prop_struct(prec: Precision) -> Any:
-    f_t = prec.wp_float
-
-    @wp.struct
-    class Shell4PropParams:
-        thickness: f_t
-        n_ipts: wp.int32
-        ashear: f_t
-        hm: f_t
-        hf: f_t
-        hr: f_t
-        vol_min_ratio: f_t
-
-    return Shell4PropParams
-
-
-@functools.lru_cache(maxsize=32)
-def _build_shell4_kernels(
-    law_type: str, failure_type: Optional[str], prec: Precision
-) -> Dict[str, Any]:
-    f_t = prec.wp_float
-    vec3_t = prec.wp_vec3
-    mat33_t = prec.wp_mat33
-
-    mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
-    if mat_spec.needs_kinematics:
-        raise ValueError(
-            f"shell4 currently requires isotropic laws with needs_kinematics=False; "
-            f"{law_type!r} is not yet supported on shell4"
-        )
-    MatParams = mat_spec.param_struct
-    mat_g = mat_spec.tangent_shear
-
-    fail_spec = get_failure_spec(failure_type, prec)
-    FailParams = fail_spec.param_struct
-    fail_check = fail_spec.check_failure
-    n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
-    State = wp.types.vector(length=max(1, n_state), dtype=f_t)
-    Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
-
+def make_quad_geometry(prec: Precision, inertia_divisor: float):
+    f_t, vec3_t = prec.wp_float, prec.wp_vec3
     PropParams = _get_prop_struct(prec)
-    # Tight plane-stress residual tolerance normalized by stress scale
-    ps_rel_tol = 1.0e-11 if prec.name == "float64" else 1.0e-5
 
     @wp.func
     def local_frame(
@@ -86,21 +48,28 @@ def _build_shell4_kernels(
         """Convected orthonormal triad (e1, e2, e3) per CNVEC3 (shell_geometry_kernel.cu)."""
         e1_raw = (x1 - x0) + (x2 - x3)
         e2_raw = (x2 - x1) + (x3 - x0)
+        # CNVEC3 bisects directions, so independent positive rescaling cancels
+        # in the length ratio. Avoid squaring an area in physical units.
+        peak1, peak2 = wp.max(wp.abs(e1_raw)), wp.max(wp.abs(e2_raw))
+        if not (wp.isfinite(peak1) and wp.isfinite(peak2) and peak1 > f_t(0.0) and peak2 > f_t(0.0)):
+            return vec3_t(), vec3_t(), vec3_t(), wp.int32(0)
+        e1_raw = e1_raw / peak1
+        e2_raw = e2_raw / peak2
         e3_raw = wp.cross(e1_raw, e2_raw)
         n3 = wp.length(e3_raw)
-        if not (wp.isfinite(n3) and n3 > f_t(1.0e-20)):
-            return vec3_t(f_t(1.0), f_t(0.0), f_t(0.0)), vec3_t(f_t(0.0), f_t(1.0), f_t(0.0)), vec3_t(f_t(0.0), f_t(0.0), f_t(1.0)), wp.int32(0)
+        if not (wp.isfinite(n3) and n3 > f_t(0.0)):
+            return vec3_t(), vec3_t(), vec3_t(), wp.int32(0)
         e3 = e3_raw / n3
 
         s1 = wp.dot(e1_raw, e1_raw)
         s2 = wp.dot(e2_raw, e2_raw)
-        if not (s1 > f_t(0.0) and s2 > f_t(0.0)):
-            return vec3_t(f_t(1.0), f_t(0.0), f_t(0.0)), vec3_t(f_t(0.0), f_t(1.0), f_t(0.0)), vec3_t(f_t(0.0), f_t(0.0), f_t(1.0)), wp.int32(0)
+        if not (wp.isfinite(s1) and wp.isfinite(s2) and s1 > f_t(0.0) and s2 > f_t(0.0)):
+            return vec3_t(), vec3_t(), vec3_t(), wp.int32(0)
         ratio = wp.sqrt(s1 / s2)
         e1_sym = e1_raw + wp.cross(e2_raw, e3) * ratio
         n1 = wp.length(e1_sym)
-        if not (wp.isfinite(n1) and n1 > f_t(1.0e-20)):
-            return vec3_t(f_t(1.0), f_t(0.0), f_t(0.0)), vec3_t(f_t(0.0), f_t(1.0), f_t(0.0)), vec3_t(f_t(0.0), f_t(0.0), f_t(1.0)), wp.int32(0)
+        if not (wp.isfinite(n1) and n1 > f_t(0.0)):
+            return vec3_t(), vec3_t(), vec3_t(), wp.int32(0)
         e1 = e1_sym / n1
         e2 = wp.cross(e3, e1)
         return e1, e2, e3, wp.int32(1)
@@ -127,238 +96,6 @@ def _build_shell4_kernels(
         py2 = f_t(-0.5) * xl2
         area = f_t(2.0) * (py2 * px1 - py1 * px2)
         return area, px1, py1, px2, py2, xl1, yl1, xl2, yl2, xl3, yl3
-
-    @wp.func
-    def gauss_pt(n: wp.int32, k: wp.int32) -> tuple[f_t, f_t]:
-        """Gauss-Legendre abscissa zeta in [-1, 1] and weight w for n in 1..9 (cinmas.F)."""
-        if n == 1:
-            return f_t(0.0), f_t(2.0)
-        if n == 2:
-            a = f_t(0.5773502691896258)
-            return (-a if k == 0 else a), f_t(1.0)
-        if n == 3:
-            a = f_t(0.7745966692414834)
-            if k == 0:
-                return -a, f_t(5.0) / f_t(9.0)
-            if k == 1:
-                return f_t(0.0), f_t(8.0) / f_t(9.0)
-            return a, f_t(5.0) / f_t(9.0)
-        if n == 4:
-            a1 = f_t(0.8611363115940526)
-            a2 = f_t(0.3399810435848563)
-            w1 = f_t(0.3478548451374538)
-            w2 = f_t(0.6521451548625461)
-            if k == 0:
-                return -a1, w1
-            if k == 1:
-                return -a2, w2
-            if k == 2:
-                return a2, w2
-            return a1, w1
-        if n == 5:
-            a1 = f_t(0.9061798459386640)
-            a2 = f_t(0.5384693101056831)
-            w1 = f_t(0.2369268850561891)
-            w2 = f_t(0.4786286704993665)
-            w3 = f_t(0.5688888888888889)
-            if k == 0:
-                return -a1, w1
-            if k == 1:
-                return -a2, w2
-            if k == 2:
-                return f_t(0.0), w3
-            if k == 3:
-                return a2, w2
-            return a1, w1
-        if n == 6:
-            a1 = f_t(0.9324695142031521)
-            a2 = f_t(0.6612093864662645)
-            a3 = f_t(0.2386191860831969)
-            w1 = f_t(0.1713244923791704)
-            w2 = f_t(0.3607615730481386)
-            w3 = f_t(0.4679139345726910)
-            if k == 0:
-                return -a1, w1
-            if k == 1:
-                return -a2, w2
-            if k == 2:
-                return -a3, w3
-            if k == 3:
-                return a3, w3
-            if k == 4:
-                return a2, w2
-            return a1, w1
-        if n == 7:
-            a1 = f_t(0.9491079123427585)
-            a2 = f_t(0.7415311855993945)
-            a3 = f_t(0.4058451513773972)
-            w1 = f_t(0.1294849661688697)
-            w2 = f_t(0.2797053914892766)
-            w3 = f_t(0.3818300505051189)
-            w4 = f_t(0.4179591836734694)
-            if k == 0:
-                return -a1, w1
-            if k == 1:
-                return -a2, w2
-            if k == 2:
-                return -a3, w3
-            if k == 3:
-                return f_t(0.0), w4
-            if k == 4:
-                return a3, w3
-            if k == 5:
-                return a2, w2
-            return a1, w1
-        if n == 8:
-            a1 = f_t(0.9602898564975363)
-            a2 = f_t(0.7966664774136267)
-            a3 = f_t(0.5255324099163290)
-            a4 = f_t(0.1834346424956498)
-            w1 = f_t(0.1012285362903763)
-            w2 = f_t(0.2223810344533745)
-            w3 = f_t(0.3137066458778873)
-            w4 = f_t(0.3626837833783620)
-            if k == 0:
-                return -a1, w1
-            if k == 1:
-                return -a2, w2
-            if k == 2:
-                return -a3, w3
-            if k == 3:
-                return -a4, w4
-            if k == 4:
-                return a4, w4
-            if k == 5:
-                return a3, w3
-            if k == 6:
-                return a2, w2
-            return a1, w1
-        # n == 9
-        a1 = f_t(0.9681602395076261)
-        a2 = f_t(0.8360311073266358)
-        a3 = f_t(0.6133714327005904)
-        a4 = f_t(0.3242534234038089)
-        w1 = f_t(0.0812743883615744)
-        w2 = f_t(0.1806481606948574)
-        w3 = f_t(0.2606106964029354)
-        w4 = f_t(0.3123470770400029)
-        w5 = f_t(0.3302393550012598)
-        if k == 0:
-            return -a1, w1
-        if k == 1:
-            return -a2, w2
-        if k == 2:
-            return -a3, w3
-        if k == 3:
-            return -a4, w4
-        if k == 4:
-            return f_t(0.0), w5
-        if k == 5:
-            return a4, w4
-        if k == 6:
-            return a3, w3
-        if k == 7:
-            return a2, w2
-        return a1, w1
-
-    @wp.func
-    def eval_plane_stress_ip(
-        sig_old: mat33_t,
-        d_xx: f_t,
-        d_yy: f_t,
-        d_xy: f_t,
-        d_xz: f_t,
-        d_yz: f_t,
-        dt: f_t,
-        g_ref: f_t,
-        mat_p: MatParams,
-        state: wp.array2d(dtype=f_t),
-        ip: wp.int32,
-        aux_f: wp.array(dtype=f_t),
-        aux_i: wp.array(dtype=wp.int32),
-        old_st: State,
-    ) -> tuple[mat33_t, f_t, wp.int32]:
-        """Solve sigma_zz = 0 via scale-invariant secant with local state backup/restore."""
-        eye = wp.identity(n=3, dtype=f_t)
-        zero_m = mat33_t(f_t(0.0))
-        # Scale stress and strain-rate tolerances by material modulus / active D norm (unit-invariant).
-        stress_floor = f_t(1.0e-6) * wp.max(g_ref, f_t(1.0e-30))
-        d_norm = wp.abs(d_xx) + wp.abs(d_yy) + wp.abs(d_xy) + wp.abs(d_xz) + wp.abs(d_yz)
-        if d_norm <= f_t(0.0):
-            old_scale = wp.max(stress_floor, wp.sqrt(wp.ddot(sig_old, sig_old)))
-            if wp.abs(sig_old[2, 2]) <= f_t(ps_rel_tol) * old_scale:
-                return sig_old, f_t(0.0), wp.int32(1)
-
-        # Trial 0: initial Poisson-like guess d_zz_0 = -0.45 * (d_xx + d_yy)
-        d_sum = d_xx + d_yy
-        d_zz_0 = f_t(-0.45) * d_sum
-        D0 = mat33_t(
-            d_xx, d_xy, d_xz,
-            d_xy, d_yy, d_yz,
-            d_xz, d_yz, d_zz_0,
-        )
-        sig0, ie0, ok0 = call_mat_update(sig_old, D0, zero_m, eye, dt, mat_p, state, ip, aux_f, aux_i)
-        if ok0 == 0 or not (wp.isfinite(sig0) and wp.isfinite(ie0)):
-            return sig_old, f_t(0.0), wp.int32(0)
-
-        r0 = sig0[2, 2]
-        scale0 = wp.max(stress_floor, wp.sqrt(wp.ddot(sig0, sig0)))
-        if wp.abs(r0) <= f_t(ps_rel_tol) * scale0:
-            return sig0, ie0, wp.int32(1)
-
-        # Trial 1: scale-invariant perturbed guess
-        d_zz_1 = f_t(-0.9) * d_sum
-        if wp.abs(d_zz_1 - d_zz_0) <= f_t(1.0e-12) * wp.max(d_norm, f_t(1.0e-30)):
-            d_step = f_t(1.0e-3) * wp.max(d_norm, f_t(1.0e-6) / wp.max(dt, f_t(1.0e-30)))
-            d_zz_1 = d_zz_0 + d_step
-
-        for c in range(wp.static(n_state)):
-            state[ip, c] = old_st[c]
-        D1 = mat33_t(
-            d_xx, d_xy, d_xz,
-            d_xy, d_yy, d_yz,
-            d_xz, d_yz, d_zz_1,
-        )
-        sig1, ie1, ok1 = call_mat_update(sig_old, D1, zero_m, eye, dt, mat_p, state, ip, aux_f, aux_i)
-        if ok1 == 0 or not (wp.isfinite(sig1) and wp.isfinite(ie1)):
-            return sig_old, f_t(0.0), wp.int32(0)
-
-        r1 = sig1[2, 2]
-        scale1 = wp.max(stress_floor, wp.sqrt(wp.ddot(sig1, sig1)))
-        if wp.abs(r1) <= f_t(ps_rel_tol) * scale1:
-            return sig1, ie1, wp.int32(1)
-
-        # Secant iterations (linear elastic converges in 1 iteration to machine precision)
-        for _it in range(6):
-            denom = r1 - r0
-            if wp.abs(denom) <= f_t(1.0e-20) * wp.max(scale1, stress_floor):
-                break
-            d_zz_2 = d_zz_1 - r1 * (d_zz_1 - d_zz_0) / denom
-            if not wp.isfinite(d_zz_2):
-                break
-            for c in range(wp.static(n_state)):
-                state[ip, c] = old_st[c]
-            D2 = mat33_t(
-                d_xx, d_xy, d_xz,
-                d_xy, d_yy, d_yz,
-                d_xz, d_yz, d_zz_2,
-            )
-            sig2, ie2, ok2 = call_mat_update(sig_old, D2, zero_m, eye, dt, mat_p, state, ip, aux_f, aux_i)
-            if ok2 == 0 or not (wp.isfinite(sig2) and wp.isfinite(ie2)):
-                return sig_old, f_t(0.0), wp.int32(0)
-            d_zz_0 = d_zz_1
-            r0 = r1
-            d_zz_1 = d_zz_2
-            r1 = sig2[2, 2]
-            sig1 = sig2
-            ie1 = ie2
-            scale1 = wp.max(stress_floor, wp.sqrt(wp.ddot(sig1, sig1)))
-            if wp.abs(r1) <= f_t(ps_rel_tol) * scale1:
-                return sig1, ie1, wp.int32(1)
-
-        if wp.abs(r1) <= f_t(1.0e-3) * scale1:
-            return sig1, ie1, wp.int32(1)
-        return sig_old, f_t(0.0), wp.int32(0)
 
     @wp.kernel
     def init_shell4_geom(
@@ -419,12 +156,41 @@ def _build_shell4_kernels(
         a0 = area0[e]
         m_node = wp.float64(0.25) * rho * a0 * thk
         # Isotropic lumped rotational inertia (cinmas.F / shell_force_assembly_kernel.cu:364)
-        i_node = m_node * (thk * thk / wp.float64(12.0) + a0 / wp.float64(9.0))
+        i_node = m_node * (thk * thk / wp.float64(12.0) + a0 / wp.float64(inertia_divisor))
         for a in range(4):
             nid = conn[e, a]
             wp.atomic_add(mass, nid, m_node)
             wp.atomic_add(rot_mass, nid, i_node)
             wp.atomic_add(node_elem_count, nid, 1)
+
+    return local_frame, shape_derivs_and_area, init_shell4_geom, shell4_reassemble_active_mass
+
+
+@functools.lru_cache(maxsize=32)
+def _build_shell4_kernels(
+    law_type: str, failure_type: Optional[str], prec: Precision
+) -> Dict[str, Any]:
+    f_t = prec.wp_float
+    vec3_t = prec.wp_vec3
+    mat33_t = prec.wp_mat33
+
+    mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
+    if mat_spec.needs_kinematics:
+        raise ValueError(
+            f"shell4 currently requires isotropic laws with needs_kinematics=False; "
+            f"{law_type!r} is not yet supported on shell4"
+        )
+    MatParams = mat_spec.param_struct
+    mat_g = mat_spec.tangent_shear
+
+    fail_spec = get_failure_spec(failure_type, prec)
+    FailParams = fail_spec.param_struct
+    PropParams = _get_prop_struct(prec)
+    Result = wp.types.vector(length=8, dtype=f_t)
+    integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 5)
+    local_frame, shape_derivs_and_area, init_shell4_geom, shell4_reassemble_active_mass = (
+        make_quad_geometry(prec, 9.0)
+    )
 
     @wp.kernel
     def shell4_internal_forces(
@@ -545,85 +311,17 @@ def _build_shell4_kernels(
         d_gxz = (b0xm * vzm0 + b1xm * vzm1 + b2xm * vzm2 + b3xm * vzm3) + ry_av
         d_gyz = (b0ym * vzm0 + b1ym * vzm1 + b2ym * vzm2 + b3ym * vzm3) - rx_av
 
-        # 4. Through-thickness Gauss-Legendre plane-stress integration
-        s_sh = wp.sqrt(prop_p.ashear)
-        d_xz_in = s_sh * f_t(0.5) * d_gxz
-        d_yz_in = s_sh * f_t(0.5) * d_gyz
-
-        n_xx = f_t(0.0)
-        n_yy = f_t(0.0)
-        n_xy = f_t(0.0)
-        q_xz = f_t(0.0)
-        q_yz = f_t(0.0)
-        m_xx = f_t(0.0)
-        m_yy = f_t(0.0)
-        m_xy = f_t(0.0)
-        dE_int = wp.float64(0.0)
-        n_failed = wp.int32(0)
-
-        for k in range(n_ipts):
-            ip = e * max_ipts + k
-            # Latch already-failed fibers so they never carry stress or accumulate work.
-            if wp.static(n_fail) >= 1 and fail_state[ip, 0] >= f_t(1.0):
-                stress[ip] = mat33_t(f_t(0.0))
-                n_failed = n_failed + 1
-                continue
-            zeta, wt_gl = gauss_pt(n_ipts, k)
-            z_k = f_t(0.5) * thk * zeta
-            wt_k = f_t(0.5) * thk * wt_gl
-
-            sig_old = stress[ip]
-            if dt_old > f_t(0.0):
-                old_st = State()
-                for c in range(wp.static(n_state)):
-                    old_st[c] = state[ip, c]
-
-                d_xx_k = d_exx + z_k * d_kxx
-                d_yy_k = d_eyy + z_k * d_kyy
-                d_xy_k = f_t(0.5) * (d_gxy + z_k * d_kxy)
-                g_ref_ip = mat_g(mat_p, state, ip)
-
-                sig_new, d_ie_ip, ok_ip = eval_plane_stress_ip(
-                    sig_old, d_xx_k, d_yy_k, d_xy_k, d_xz_in, d_yz_in,
-                    dt_old, g_ref_ip, mat_p, state, ip, aux_f, aux_i, old_st,
-                )
-                if ok_ip == 0:
-                    for c in range(wp.static(n_state)):
-                        state[ip, c] = old_st[c]
-                    wp.atomic_max(status_buf, 0, 4)
-                    wp.atomic_min(status_buf, 3, elem_ids[e])
-                    return
-
-                dE_int = dE_int + wp.float64(area) * wp.float64(wt_k) * wp.float64(d_ie_ip)
-                if fail_check(sig_new, state, fail_state, ip, dt_old, fail_p) != 0:
-                    sig_new = mat33_t(f_t(0.0))
-                    stress[ip] = sig_new
-                    if wp.static(n_fail) >= 1:
-                        fail_state[ip, 0] = f_t(1.0)
-                    n_failed = n_failed + 1
-                    continue
-                stress[ip] = sig_new
-            else:
-                sig_new = sig_old
-
-            n_xx = n_xx + wt_k * sig_new[0, 0]
-            n_yy = n_yy + wt_k * sig_new[1, 1]
-            n_xy = n_xy + wt_k * sig_new[0, 1]
-            q_xz = q_xz + wt_k * s_sh * sig_new[0, 2]
-            q_yz = q_yz + wt_k * s_sh * sig_new[1, 2]
-            m_xx = m_xx + wt_k * z_k * sig_new[0, 0]
-            m_yy = m_yy + wt_k * z_k * sig_new[1, 1]
-            m_xy = m_xy + wt_k * z_k * sig_new[0, 1]
-
-        # Delete element once all through-thickness integration points have failed
-        if dt_old > f_t(0.0) and n_failed >= n_ipts:
-            active[e] = 0
-            for k in range(n_ipts):
-                stress[e * max_ipts + k] = mat33_t(f_t(0.0))
-            for hc in range(5):
-                hg_state[e, hc] = f_t(0.0)
-            wp.atomic_max(status_buf, 2, 1)
+        rate = Result(d_exx, d_eyy, d_gxy, d_kxx, d_kyy, d_kxy, d_gxz, d_gyz)
+        res, dE_int, _factor, ok = integrate(
+            e, elem_ids, rate, area, dt_old, max_ipts, prop_p, mat_p, fail_p,
+            aux_f, aux_i, active, stress, state, fail_state, hg_state, status_buf,
+            wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
+        )
+        if ok == 0:
             return
+        n_xx, n_yy, n_xy = res[0], res[1], res[2]
+        m_xx, m_yy, m_xy = res[3], res[4], res[5]
+        q_xz, q_yz = res[6], res[7]
 
         # 5. Internal nodal forces and moments in local frame (CFINT3)
         fx0 = -area * (n_xx * b0x + n_xy * b0y)
@@ -689,6 +387,9 @@ def _build_shell4_kernels(
             kr = prop_p.hr * (f_t(2.0) * g_eff * thk3 / f_t(12.0))
             # Match OpenCourant CHVIS3 t2a = thk^2 * area so cr * q_xr has exact [M L^2 / T] Moment units.
             cr = prop_p.hr * f_t(0.25) * f_t(0.072169) * rho_cur * c_sound * thk2 * area
+            # A single midsurface point carries membrane modes only.
+            if n_ipts == 1:
+                kb, cb, kr, cr = f_t(0.0), f_t(0.0), f_t(0.0), f_t(0.0)
 
             s0_o, s1_o, s2_o, s3_o, s4_o = (
                 hg_state[e, 0], hg_state[e, 1], hg_state[e, 2], hg_state[e, 3], hg_state[e, 4]
@@ -744,7 +445,11 @@ def _build_shell4_kernels(
         d2_sq = wp.dot(x3 - x1, x3 - x1)
         diag_max = wp.sqrt(wp.max(d1_sq, d2_sq))
         l_min = wp.sqrt(wp.min(wp.min(al1, al2), wp.min(al3, al4)))
-        l_dyn = area / wp.max(diag_max, f_t(1.0e-20))
+        if not (wp.isfinite(diag_max) and diag_max > f_t(0.0)):
+            wp.atomic_max(status_buf, 0, 1)
+            wp.atomic_min(status_buf, 1, elem_ids[e])
+            return
+        l_dyn = area / diag_max
         l_char = wp.min(l_dyn, l_min)
         # Uses conservative 3D dilatational wave speed (c_3D >= c_shell).
         dt_e = cfl * l_char / c_sound

@@ -80,7 +80,8 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
         three_G = f_t(3.0) * params.G
         d_ep_lo = f_t(0.0)
         d_ep_hi = s_eq / three_G
-        tol = f_t(nr_tol) * wp.max(s_eq, f_t(1.0))
+        # Here s_eq > sy0 >= 0. A fixed stress floor would depend on the work units.
+        tol = f_t(nr_tol) * s_eq
         d_ep = f_t(0.5) * d_ep_hi
         if wp.static(segmented):
             # LAW36 may have several roots. Restrict the solve to the first.
