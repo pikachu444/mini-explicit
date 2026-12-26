@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
+from numbers import Integral
 from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-from miniexp.model.materials import FailureModel, Material
+from miniexp.model.materials import FailureModel, Material, PLANE_STRESS_LAWS
 
 
 def _check_int32_id(val: int, label: str, ctx: str = "") -> int:
@@ -97,11 +99,38 @@ class SolidProperty(Property):
         self.prop_type = "solid"
 
 
+@dataclass(frozen=True)
+class ShellPly:
+    """One bottom-to-top layer, angle in degrees and optional physical centroid z.
+
+    OpenCourant starter/source/properties/shell/hm_read_prop11.F.
+    """
+
+    angle: float
+    thickness: float
+    z: Optional[float] = None
+    material_id: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.angle) or not 0 < self.thickness < math.inf:
+            raise ValueError("Shell ply requires a finite angle and positive finite thickness")
+        if self.z is not None and not math.isfinite(self.z):
+            raise ValueError("Shell ply z must be finite")
+        mid = self.material_id
+        if mid is not None and (not isinstance(mid, Integral) or isinstance(mid, bool)
+                                or not 0 < mid <= 2147483647):
+            raise ValueError("Shell ply material_id must be a positive int32")
+
+
 @dataclass
 class ShellProperty(Property):
     """Shell element property card (OpenCourant /PROP/SHELL, /PROP/TYPE1).
 
     BT (1), QEPH (24), and C0 triangles (1/2) share 1..9 Gauss points.
+    Oriented BT and C0 laminates use one midpoint per ply on native cards,
+    or two Gauss points per ply for exact elastic bending in the Python API.
+    The initial global reference projects onto the shell. Angles are degrees
+    about its positive normal. A missing Python reference uses local axis 1.
     For QEPH, hm, hf and hr weight membrane, transverse and rotational
     viscosity respectively. Zero coefficients leave the physical stiffness
     intact. Imported QEPH cards set all three to Dn (default 0.015).
@@ -120,15 +149,87 @@ class ShellProperty(Property):
     vol_min_ratio: float = 1.0e-3
     ish3n: int = 2
     iplas: int = 1
+    reference: Optional[Tuple[float, float, float]] = None
+    phi_ref: float = 0.0
+    plies: Tuple[ShellPly, ...] = ()
+    oriented: bool = False
+    dm: float = 0.0
 
     def __post_init__(self) -> None:
         self.prop_type = "shell"
+        if self.has_orientation:
+            self.integration_points()
+
+    @property
+    def has_orientation(self) -> bool:
+        return bool(self.oriented or self.reference is not None or self.phi_ref or self.plies or self.dm)
+
+    def unit_reference(self) -> np.ndarray:
+        """Normalize without squaring coordinates in the supplied length units."""
+        if self.reference is None:
+            return np.zeros(3)  # Sentinel for the convected local first axis.
+        ref = np.asarray(self.reference, dtype=float)
+        if ref.shape != (3,) or not np.all(np.isfinite(ref)) or not np.any(ref):
+            raise ValueError("Shell reference vector must have three finite components and be nonzero")
+        ref = ref / np.max(np.abs(ref))
+        return ref / np.linalg.norm(ref)
 
     def integration_points(self) -> int:
         """Validate before narrowing to the device integer. N=1 disables bending."""
-        if isinstance(self.n_ipts, bool) or self.n_ipts not in range(1, 10):
+        if self.has_orientation:
+            self.unit_reference()
+            if not math.isfinite(self.phi_ref) or self.dm not in (0.0, 0.05):
+                raise ValueError("Shell phi_ref must be finite and Dm must be 0 or 0.05")
+        if isinstance(self.n_ipts, bool) or not isinstance(self.n_ipts, Integral):
+            raise ValueError("Shell n_ipts must be an integer")
+        if self.plies:
+            if len(self.plies) > 9 or self.n_ipts not in (len(self.plies), 2 * len(self.plies)):
+                raise ValueError("Laminate requires 1..9 plies and 1 or 2 points per ply")
+            if not 0 < self.thickness < math.inf:
+                raise ValueError("Laminate thickness must be finite and positive")
+            bottom = -0.5 * self.thickness
+            for ply in self.plies:
+                if not isinstance(ply, ShellPly):
+                    raise ValueError("Laminate layers must be ShellPly instances")
+                center = bottom + 0.5 * ply.thickness
+                if ply.z is not None and not math.isclose(
+                        ply.z, center, abs_tol=1e-12*self.thickness, rel_tol=0):
+                    raise ValueError("Ply z offsets must describe contiguous, centered layers")
+                bottom += ply.thickness
+            if not math.isclose(bottom, 0.5 * self.thickness, rel_tol=1e-12):
+                raise ValueError("Sum of ply thicknesses must equal shell thickness")
+        elif self.n_ipts not in range(1, 10):
             raise ValueError(f"ShellProperty {self.prop_id} n_ipts must be an integer in 1..9, got {self.n_ipts}")
         return int(self.n_ipts)
+
+    def section_points(self) -> np.ndarray:
+        """Return physical z, weight and material-axis cos/sin for each fiber.
+
+        One point reproduces the default midpoint of OpenCourant TYPE10/11.
+        Two Gauss points per ply integrate z^2 exactly for elastic CLT.
+        Positive angles follow starter/source/elements/shell/coque/corthini.F.
+        """
+        count = self.integration_points()
+        points = np.empty((count, 4))
+        if self.plies:
+            per_ply = count // len(self.plies)
+            bottom = -0.5 * self.thickness
+            for i, ply in enumerate(self.plies):
+                half = 0.5 * ply.thickness
+                center = bottom + half
+                angle = math.radians(self.phi_ref % 360 + ply.angle % 360)
+                for j, sign in enumerate((0,) if per_ply == 1 else (-1, 1)):
+                    points[per_ply*i+j] = (center + sign*half/math.sqrt(3),
+                                           ply.thickness / per_ply,
+                                           math.cos(angle), math.sin(angle))
+                bottom += ply.thickness
+        else:
+            z, w = np.polynomial.legendre.leggauss(count)
+            angle = math.radians(self.phi_ref % 360)
+            points[:, 0] = z * (0.5 * self.thickness)
+            points[:, 1] = w * (0.5 * self.thickness)
+            points[:, 2:] = math.cos(angle), math.sin(angle)
+        return points
 
 
 @dataclass
@@ -167,6 +268,17 @@ class ElementBlock:
     elem_ids: np.ndarray  # (N_block,), int64
     failures: Dict[int, FailureModel] = field(default_factory=dict)
     formulation: int = 0
+
+    def shell_orientation_bytes(self, fsize: int) -> int:
+        """One convected axis per element and a fixed-capacity quadrature per property."""
+        if self.law_type not in PLANE_STRESS_LAWS:
+            return 0
+        vectors = 2 if self.law_type == "law25_composite" else 1
+        # Count the two integer fields without a pad, auxiliary sentinels and
+        # a separate failure struct (up to six Johnson-Cook scalars).
+        return (vectors * 3 * len(self.conn) * fsize
+                + (76 * fsize + 4) * len(self.properties)
+                + (7 * fsize + 4) * len(self.materials))
 
     def max_shell_ipts(self) -> int:
         """The per-element history stride must agree in both memory estimators."""

@@ -17,6 +17,7 @@ closure capture so there is zero runtime branching inside element kernels.
 
 Supported failure models:
   - `none`: no failure check (`n_fail_state = 0`)
+  - `fail_composite`: LAW25 rupture latch or directional damage cap (`n_fail_state = 1`)
   - `fail_plastic_strain`: deletes element when `eps_p >= eps_p_max` (`n_fail_state = 1`: damage)
   - `fail_johnson_cook`: OpenCourant `/FAIL/JOHNSON` cumulative damage (`n_fail_state = 1`: damage)
       eps_f = max(eps_f_min, (D1 + D2 * exp(D3 * p_mean / sigma_vm)) * (1 + D4 * ln(max(1, mat_rate / eps0_dot))))
@@ -28,10 +29,12 @@ import functools
 import math
 from typing import Any, Callable, Dict, Optional
 
+import numpy as np
 import warp as wp
 
 wp.set_module_options({"fuse_fp": False})
 
+from miniexp.materials.law25_composite import make_composite_failure_spec
 from miniexp.model import FailureModel, JohnsonCookFailure, PlasticStrainFailure
 from miniexp.precision import Precision
 
@@ -44,7 +47,7 @@ class FailureLawSpec:
     n_fail_state: int
     param_struct: Any
     pack_params: Callable[[Optional[FailureModel]], Any]
-    # @wp.func(sigma, state, fail_state, ip, dt, fp) -> wp.int32 (1=delete, 0=keep)
+    # 0 keeps the point, 1 latches rupture, 2 counts a LAW25 damage cap only.
     check_failure: Any
 
 
@@ -118,7 +121,12 @@ def make_plastic_strain_failure_spec(prec: Precision) -> FailureLawSpec:
                 raise ValueError(
                     f"PlasticStrainFailure eps_p_max must be finite and > 0, got {fail.eps_p_max}"
                 )
-            p.eps_p_max = float(fail.eps_p_max)
+            # A positive threshold rounded to zero silently disables deletion.
+            with np.errstate(over="ignore", under="ignore"):
+                limit = prec.np_float(fail.eps_p_max)
+            if not 0 < limit < math.inf:
+                raise ValueError(f"PlasticStrainFailure eps_p_max not representable in {prec.name}")
+            p.eps_p_max = float(limit)
         return p
 
     return FailureLawSpec(
@@ -225,6 +233,7 @@ def make_johnson_cook_failure_spec(prec: Precision) -> FailureLawSpec:
 
 FAILURE_FACTORIES: Dict[str, Callable[[Precision], FailureLawSpec]] = {
     "none": make_no_failure_spec,
+    "fail_composite": make_composite_failure_spec,
     "fail_plastic_strain": make_plastic_strain_failure_spec,
     "fail_johnson_cook": make_johnson_cook_failure_spec,
 }

@@ -19,6 +19,7 @@ from typing import Any, Dict, Sequence, Tuple
 import numpy as np
 import warp as wp
 
+from miniexp.materials.law25_composite import check_rupture_precision
 from miniexp.model import ElementBlock, SolidProperty
 from miniexp.model.materials import (
     LAW_PLASTIC_STATE_COLS,
@@ -83,6 +84,8 @@ def pack_block_materials_and_failures(
 
     Returns (elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density).
     """
+    if mat_spec.is_plane_stress and block.elem_type not in ("shell4", "tri3"):
+        raise ValueError(f"{mat_spec.law_type} is a shell-only plane-stress law")
     _validate_failure_state_cols(
         block.law_type, LAW_PLASTIC_STATE_COLS[block.law_type], fail_spec.fail_type
     )
@@ -93,6 +96,12 @@ def pack_block_materials_and_failures(
 
     mids = sorted(block.materials.keys())
     materials = [block.materials[mid] for mid in mids]
+    if fail_spec.fail_type == "fail_composite":
+        # The law packer only sees embedded limits. Model.add_failure keeps
+        # separately registered limits in the resolved block.
+        for mat in materials:
+            if mat.failure is None:
+                check_rupture_precision(mat, block.failures[mat.mat_id], prec)
     if mat_spec.pack_block_params is not None:
         mat_params_arr, aux_f, aux_i = mat_spec.pack_block_params(materials, device, prec)
     else:

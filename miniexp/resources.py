@@ -115,6 +115,7 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
         total = n_elem * per_elem
         total += len(block.materials) * (32 * fsize + 8)
         total += len(block.properties) * (6 * fsize + 4)
+        total += block.shell_orientation_bytes(fsize)
         total += estimate_material_table_bytes(block.materials, fsize)
         return int(total)
     hg_cols = 12 if block.elem_type == "hex8" else 0

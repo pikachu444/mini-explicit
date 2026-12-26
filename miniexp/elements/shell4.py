@@ -66,6 +66,8 @@ class Shell4BlockState:
     n_state: int
     n_fail_state: int
     _x0_init: Any = None
+    orientation: Any = None
+    viscous: Any = None
 
 
 class _ShellHandler:
@@ -95,6 +97,7 @@ class _ShellHandler:
         total = int(block.conn.shape[0]) * per_elem
         total += len(block.materials) * (32 * fsize + 8)
         total += len(block.properties) * (6 * fsize + 4)
+        total += block.shell_orientation_bytes(fsize)
         total += estimate_material_table_bytes(block.materials, fsize)
         return int(total)
 
@@ -131,6 +134,22 @@ class _ShellHandler:
                 if name == "vol_min_ratio" and val >= 1.0:
                     raise ValueError(f"ShellProperty vol_min_ratio must be < 1.0 in {prec.name}")
                 setattr(ps, name, float(val))
+            if mat_spec.is_plane_stress:
+                ps.reference = prec.wp_vec3(*pr.unit_reference())
+                ps.dm = pr.dm
+                # TYPE11 builds a global material even with identical plies.
+                ps.layered_ssp = int(bool(pr.plies) and pr.plies[0].material_id is not None)
+                points = pr.section_points()
+                with np.errstate(over="ignore", under="ignore"):
+                    cast = points.astype(prec.np_float)
+                if (not np.isfinite(cast).all() or np.any(cast[:, 1] <= 0)
+                        or np.any(np.diff(cast[:, 0]) <= 0)):
+                    raise ValueError(f"Shell section points collapse in {prec.name}")
+                for k, row in enumerate(cast):
+                    for col, value in enumerate(row):
+                        ps.points[k, col] = float(value)
+            elif pr.has_orientation:
+                raise ValueError("Oriented shell properties require a plane-stress material")
             packed_props.append(ps)
         prop_params_arr = wp.array(packed_props, dtype=PropParams, device=device)
         elem_prop_idx = to_int32_device(
@@ -157,6 +176,10 @@ class _ShellHandler:
             fail_state=wp.zeros((n_ip_total, max(1, n_fail)), dtype=f_t, device=device),
             hg_state=wp.zeros((n_elem, self._hg_cols(block)), dtype=f_t, device=device),
             n_state=n_state, n_fail_state=n_fail,
+            orientation=(wp.zeros(n_elem, dtype=prec.wp_vec3, device=device)
+                         if mat_spec.is_plane_stress else None),
+            viscous=(wp.zeros(n_elem, dtype=prec.wp_vec3, device=device)
+                     if block.law_type == "law25_composite" else None),
             _x0_init=(
                 nodes if isinstance(nodes, wp.array)
                 else wp.array(nodes, dtype=wp.vec3d, device=device)
@@ -182,10 +205,13 @@ class _ShellHandler:
         wp.launch(
             b.kernels["init_geom"], dim=b.n_elem, device=b.device,
             inputs=[b.conn, b.elem_ids, b.elem_prop_idx, b.prop_params_arr,
-                    b._x0_init, b.area0, b.active, status],
+                    b._x0_init, b.area0, b.active, status, b.orientation],
         )
         b._x0_init = None
         st = status.numpy()
+        if int(st[0]) == 2:
+            raise ValueError(f"Shell reference vector is parallel to the normal or its projection "
+                             f"is too small at element ID {int(st[1])}")
         if int(st[0]) != 0:
             raise ValueError(
                 f"{self.elem_type} block contains degenerate initial area/frame at element ID {int(st[1])}"
@@ -236,6 +262,7 @@ class _ShellHandler:
                 b.mat_params_arr, b.aux_f, b.aux_i, b.fail_params_arr, b.prop_params_arr,
                 b.area0, b.active, b.stress, b.state, b.fail_state, b.hg_state,
                 b.max_ipts, f_t(dt_old), f_t(cfl), dt_min_buf, energy_buf, status_buf,
+                b.orientation, b.viscous,
             ],
         )
 
@@ -261,12 +288,30 @@ class _ShellHandler:
             "pressure": np.sum(pressure, axis=1) / elem_n_ipts,
             "active": np.asarray(b.active.numpy(), dtype=np.int32),
         }
+        if b.orientation is not None:
+            # An arithmetic IP average biases unequal layers and Gauss weights.
+            for pid, prop in b.block.properties.items():
+                rows = b.block.prop_ids == pid
+                weights = prop.section_points()[:, 1] / prop.thickness
+                fields["pressure"][rows] = pressure[rows, :len(weights)] @ weights
         if LAW_PLASTIC_STATE_COLS.get(b.block.law_type, 0) >= 1:
             st = np.asarray(b.state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
             fields["eff_plastic_strain"] = np.max(st[:, :, 0], axis=1)
         if b.n_fail_state >= 1:
             fs = np.asarray(b.fail_state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
             fields["damage"] = np.max(fs[:, :, 0], axis=1)
+        if b.block.law_type == "law25_composite":
+            # SIGEPS25C (engine/source/materials/mat/mat025/sigeps25c.F)
+            # reports progressive damage even before a total rupture latches.
+            st = np.asarray(b.state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
+            damage = np.max(st[:, :, 3:5], axis=(1, 2))
+            for mid, failure in b.block.failures.items():
+                if failure.wp_max > 0:
+                    rows = b.block.mat_ids == mid
+                    ratio = np.max(st[rows, :, 0], axis=1) / failure.wp_max
+                    damage[rows] = np.maximum(damage[rows], np.minimum(1.0, ratio))
+            fields["damage"] = np.maximum(damage, fields.get("damage", 0.0))
+            fields["plastic_work_density"] = np.max(st[:, :, 0], axis=1)
         return fields
 
 

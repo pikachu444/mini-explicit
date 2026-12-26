@@ -84,10 +84,7 @@ from miniexp.precision import Precision
 
 
 def _validate_foam_curve(
-    mat_id: int,
-    label: str,
-    curve: Tuple[np.ndarray, np.ndarray],
-    np_float: Any,
+    mat_id: int, label: str, curve: Tuple[np.ndarray, np.ndarray], np_float: Any,
 ) -> Tuple[np.ndarray, np.ndarray]:
     with np.errstate(over="ignore"):
         xa = np.asarray(curve[0], dtype=np_float)
@@ -162,16 +159,9 @@ def make_law70_spec(prec: Precision) -> MaterialLawSpec:
 
     @wp.func
     def update_stress(
-        sigma: m_t,
-        D: m_t,
-        L: m_t,
-        Q: m_t,
-        dt: f_t,
-        params: Law70Params,
-        state: wp.array2d(dtype=f_t),
-        ip: wp.int32,
-        aux_f: wp.array(dtype=f_t),
-        aux_i: wp.array(dtype=wp.int32),
+        sigma: m_t, D: m_t, L: m_t, Q: m_t, dt: f_t,
+        params: Law70Params, state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
     ) -> tuple[m_t, f_t, wp.int32]:
         if dt <= f_t(0.0):
             return sigma, f_t(0.0), wp.int32(1)

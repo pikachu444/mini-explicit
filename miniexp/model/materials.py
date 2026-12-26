@@ -14,6 +14,11 @@ from typing import Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from miniexp.model.material_base import FailureModel, Material
+from miniexp.model.shell_materials import (
+    CompositeFailure, CompositeShellMaterial, HillMaterial, HillTabMaterial, PLANE_STRESS_LAWS,
+)
+
 MAX_PRONY_TERMS: int = 6
 PRONY_STATE_PER_TERM: int = 7
 MAX_OGDEN_TERMS: int = 10
@@ -23,9 +28,12 @@ LAW_STATE_COLS: Dict[str, int] = {
     "law01_elastic": 0,
     "law02_johnson_cook": 3,
     "law02_zerilli_armstrong": 3,
+    "law25_composite": 6,
+    "law32_hill": 3,
     "law34_viscoelastic": MAX_PRONY_TERMS * PRONY_STATE_PER_TERM,
     "law36_plas_tab": 3,
     "law42_hyperelastic": 12,
+    "law43_hill_tab": 3,
     "law44_cowper_symonds": 3,
     "law70_foam": 14,
 }
@@ -34,15 +42,19 @@ LAW_PLASTIC_STATE_COLS: Dict[str, int] = {
     "law01_elastic": 0,
     "law02_johnson_cook": 3,
     "law02_zerilli_armstrong": 3,
+    "law25_composite": 0,
+    "law32_hill": 3,
     "law34_viscoelastic": 0,
     "law36_plas_tab": 3,
     "law42_hyperelastic": 0,
+    "law43_hill_tab": 3,
     "law44_cowper_symonds": 3,
     "law70_foam": 0,
 }
 
 FAILURE_STATE_COLS: Dict[str, int] = {
     "none": 0,
+    "fail_composite": 1,
     "fail_plastic_strain": 1,
     "fail_johnson_cook": 1,
 }
@@ -73,7 +85,10 @@ def estimate_material_table_bytes(materials: Mapping[int, "Material"], fsize: in
     """
     total = 0
     for mat in materials.values():
-        if isinstance(mat, TabulatedPlasticMaterial) and mat.curves:
+        if isinstance(mat, HillTabMaterial):
+            n_pts = sum(len(c[1]) for c in mat.curves)
+            total += (2 * n_pts + len(mat.curves)) * fsize + 8 * len(mat.curves)
+        elif isinstance(mat, TabulatedPlasticMaterial) and mat.curves:
             n_pts = sum(len(c[1]) for c in mat.curves)
             total += (2 * n_pts + len(mat.curves) * 4) * fsize + len(mat.curves) * 16
         elif isinstance(mat, TabulatedFoamMaterial) and mat.load_curve is not None:
@@ -95,6 +110,8 @@ def _rate_mode_code(mode: str) -> int:
 
 
 def _validate_failure_state_cols(law_type: str, n_state: int, fail_type: str) -> None:
+    if fail_type == "fail_composite" and law_type != "law25_composite":
+        raise ValueError("CompositeFailure requires LAW25")
     # State columns store plastic strain, plastic rate and material rate.
     required = {"fail_plastic_strain": 1, "fail_johnson_cook": 3}.get(fail_type, 0)
     if n_state < required:
@@ -112,16 +129,6 @@ class Curve:
     name: str
     x: np.ndarray  # 1D float64
     y: np.ndarray  # 1D float64
-
-
-@dataclass
-class Material:
-    """Base material definition."""
-
-    mat_id: int
-    name: str
-    rho: float
-    law_type: str = field(init=False)
 
 
 @dataclass
@@ -353,15 +360,6 @@ class HyperelasticMaterial(Material):
             iform=iform,
             bulk_modulus=bulk_modulus,
         )
-
-
-@dataclass
-class FailureModel:
-    """Base failure model attached to a material ID."""
-
-    fail_id: int
-    mat_id: int
-    fail_type: str = field(init=False)
 
 
 @dataclass

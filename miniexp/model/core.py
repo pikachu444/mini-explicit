@@ -32,10 +32,13 @@ from miniexp.model.entities import (
     _validate_node_indices,
 )
 from miniexp.model.materials import (
+    CompositeShellMaterial,
     CowperSymondsMaterial,
     Curve,
     ElasticMaterial,
     FailureModel,
+    HillMaterial,
+    HillTabMaterial,
     HyperelasticMaterial,
     JohnsonCookFailure,
     JohnsonCookMaterial,
@@ -43,6 +46,7 @@ from miniexp.model.materials import (
     MAX_OGDEN_TERMS,
     MAX_PRONY_TERMS,
     Material,
+    PLANE_STRESS_LAWS,
     PlasticStrainFailure,
     TabulatedFoamMaterial,
     TabulatedPlasticMaterial,
@@ -337,6 +341,7 @@ class Model:
                 continue
             part = self.parts[mesh.part_id]
             mat = self.materials[part.material_id]
+            self._validate_section(mesh.elem_type, mat, self.properties[part.property_id])
             fail_obj = self._resolve_material_failure(mat)
             formulation = 0
             if mesh.elem_type in ROTATIONAL_ELEM_TYPES:
@@ -397,11 +402,26 @@ class Model:
 
     def _resolve_material_failure(self, mat: Material) -> Optional[FailureModel]:
         explicit = self.failures.get(mat.mat_id)
+        if isinstance(mat, CompositeShellMaterial):
+            if explicit is not None and mat.failure is not None:
+                raise ValueError(f"Duplicate LAW25 failure for material {mat.mat_id}")
+            failure = explicit or mat.failure
+            if failure is not None:
+                mat.validate_failure(failure)
+            return failure
+        if LAW_PLASTIC_STATE_COLS.get(mat.law_type, 0) <= 0:
+            return explicit
+        eps_max = float(getattr(mat, "eps_max", 0.0))
+        if isinstance(mat, HillTabMaterial) and eps_max == 0.0:
+            # engine/source/materials/mat/mat043/sigeps43c.F:119-126,384-386.
+            # No extrapolated zero. Shared deletion uses >=, SIGEPS43C uses >.
+            _, strain, strength = mat.curves[0]
+            if strength[-1] == 0.0:
+                if explicit is not None:
+                    raise ValueError(f"LAW43 material {mat.mat_id} has both a terminal zero and explicit failure")
+                eps_max = float(strain[-1])
         if explicit is not None:
             return explicit
-        if LAW_PLASTIC_STATE_COLS.get(mat.law_type, 0) <= 0:
-            return None
-        eps_max = float(getattr(mat, "eps_max", 0.0))
         if isinstance(mat, TabulatedPlasticMaterial):
             zero = _law36_zero_crossing(mat)
             if zero is not None and zero > 0.0:
@@ -409,6 +429,25 @@ class Model:
         if eps_max > 0.0:
             return PlasticStrainFailure(fail_id=-mat.mat_id, mat_id=mat.mat_id, eps_p_max=eps_max)
         return None
+
+    @staticmethod
+    def _validate_section(elem_type: str, mat: Material, prop: Property) -> None:
+        if mat.law_type not in PLANE_STRESS_LAWS:
+            if isinstance(prop, ShellProperty) and prop.has_orientation:
+                raise ValueError("Oriented shells require LAW25, LAW32 or LAW43")
+            return
+        if elem_type not in ROTATIONAL_ELEM_TYPES or not isinstance(prop, ShellProperty):
+            raise ValueError(f"{mat.law_type} is a shell-only plane-stress law")
+        if elem_type == "shell4" and prop.ishell == 24:
+            # QEPH limits HG forces with a von Mises surface and scalar E.
+            raise ValueError(f"Anisotropic QEPH (Ishell=24) unsupported for {mat.law_type}")
+        if isinstance(mat, CompositeShellMaterial):
+            if not prop.plies:
+                raise ValueError("LAW25 requires a layered shell with at least one ply")
+        elif prop.dm:
+            raise ValueError("Membrane viscosity Dm is supported only for LAW25")
+        if any(ply.material_id not in (None, mat.mat_id) for ply in prop.plies):
+            raise ValueError("Each ply material_id must match the part material")
 
     def validate(self) -> None:
         if len(self.units) != 3 or not all(isinstance(u, str) and u.strip() for u in self.units):
@@ -423,6 +462,7 @@ class Model:
                 raise ValueError("Duplicate node IDs detected")
 
         seen_eids: set[int] = set()
+        coordinates = None
         for mesh in self.element_meshes:
             if mesh.part_id not in self.parts:
                 raise ValueError(f"ElementMesh references unknown part_id={mesh.part_id}")
@@ -436,6 +476,7 @@ class Model:
                     f"Part {part.part_id} references unknown property_id={part.property_id}"
                 )
             prop = self.properties[part.property_id]
+            self._validate_section(mesh.elem_type, self.materials[part.material_id], prop)
             if mesh.elem_type in ROTATIONAL_ELEM_TYPES and not isinstance(prop, ShellProperty):
                 raise ValueError(f"{mesh.elem_type} requires a ShellProperty")
             if mesh.elem_type in ("hex8", "tet4") and isinstance(prop, ShellProperty):
@@ -453,6 +494,10 @@ class Model:
                         f"Element connectivity out of bounds [0, {n_nodes - 1}] "
                         f"in part {mesh.part_id}"
                     )
+                if isinstance(prop, ShellProperty) and prop.reference is not None:
+                    if coordinates is None:
+                        coordinates = self.nodes
+                    self._validate_projection(mesh, coordinates, prop.unit_reference())
             if mesh.elem_ids is not None:
                 if mesh.elem_ids.ndim != 1 or mesh.elem_ids.shape[0] != mesh.conn.shape[0]:
                     raise ValueError(f"Invalid elem_ids length in part {mesh.part_id}")
@@ -510,7 +555,10 @@ class Model:
         for mid, mat in self.materials.items():
             if not math.isfinite(mat.rho) or mat.rho <= 0.0:
                 raise ValueError(f"Material {mid} rho must be finite and > 0, got {mat.rho}")
-            if isinstance(mat, ElasticMaterial):
+            if isinstance(mat, (CompositeShellMaterial, HillMaterial, HillTabMaterial)):
+                mat.validate()
+                self._resolve_material_failure(mat)
+            elif isinstance(mat, ElasticMaterial):
                 if not math.isfinite(mat.E) or mat.E <= 0.0:
                     raise ValueError(f"ElasticMaterial {mid} E must be finite and > 0, got {mat.E}")
                 if not math.isfinite(mat.nu) or not (-1.0 < mat.nu < 0.5):
@@ -573,6 +621,10 @@ class Model:
                         f"PlasticStrainFailure {fm.fail_id} eps_p_max must be > 0, got {fm.eps_p_max}"
                     )
             elif isinstance(fm, JohnsonCookFailure):
+                if isinstance(mat, HillMaterial) and fm.D4:
+                    # m32plas.F uses an element-frame component maximum. LAW32
+                    # here stores the objective in-plane principal rate.
+                    raise ValueError("Rate-dependent Johnson failure is unsupported on LAW32")
                 for name, val in (
                     ("D1", fm.D1), ("D2", fm.D2), ("D3", fm.D3),
                     ("D4", fm.D4), ("D5", fm.D5), ("eps0_dot", fm.eps0_dot), ("eps_f_min", fm.eps_f_min),
@@ -614,3 +666,21 @@ class Model:
                 raise ValueError(
                     f"OutputRequest.max_cycles must be >= 0, got {out.max_cycles}"
                 )
+
+    @staticmethod
+    def _validate_projection(mesh: ElementMesh, nodes: np.ndarray, reference: np.ndarray) -> None:
+        """OpenCourant starter/source/elements/shell/coque/corthdir.F, lines 134-151."""
+        for start in range(0, len(mesh.conn), 65536):
+            xyz = nodes[mesh.conn[start:start + 65536]]
+            # Quad diagonal cross product has the same normal as the BT bisector frame.
+            a = xyz[:, 2] - xyz[:, 0]
+            b = xyz[:, 3] - xyz[:, 1] if mesh.elem_type == "shell4" else xyz[:, 0] - xyz[:, 1]
+            for edge in (a, b):
+                scale = np.max(np.abs(edge), axis=1, keepdims=True)
+                edge /= np.where(scale > 0, scale, 1)
+            normal = np.cross(a, b)
+            length = np.linalg.norm(normal, axis=1)
+            if np.any((length == 0) | (np.linalg.norm(np.cross(normal, reference), axis=1)
+                                       < 1e-3 * length)):
+                raise ValueError(f"Shell reference has insufficient in-plane projection "
+                                 f"in part {mesh.part_id}")

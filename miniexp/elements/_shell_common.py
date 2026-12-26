@@ -7,6 +7,8 @@
 #   - engine/source/elements/shell/coque/shell_force_assembly_kernel.cu
 #   - engine/source/elements/shell/coque/cdt3.F
 #   - starter/source/elements/shell/coque/cinmas.F
+#   - starter/source/elements/shell/coque/corthini.F
+#   - starter/source/elements/shell/coque/corthdir.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -35,8 +37,27 @@ def stress_norm(sig: wp.mat33d) -> wp.float64:
 
 
 @functools.lru_cache(maxsize=4)
-def _get_prop_struct(prec: Precision) -> Any:
+def _get_prop_struct(prec: Precision, oriented: bool = False) -> Any:
     f_t = prec.wp_float
+    if oriented:
+        vec3_t = prec.wp_vec3
+        Points = wp.types.matrix(shape=(18, 4), dtype=f_t)
+
+        @wp.struct
+        class OrientedShellParams:
+            thickness: f_t
+            n_ipts: wp.int32
+            layered_ssp: wp.int32
+            ashear: f_t
+            hm: f_t
+            hf: f_t
+            hr: f_t
+            vol_min_ratio: f_t
+            dm: f_t
+            reference: vec3_t
+            points: Points  # physical z, weight, cos(phi), sin(phi)
+
+        return OrientedShellParams
 
     @wp.struct
     class Shell4PropParams:
@@ -49,6 +70,25 @@ def _get_prop_struct(prec: Precision) -> Any:
         vol_min_ratio: f_t
 
     return Shell4PropParams
+
+
+@functools.lru_cache(maxsize=2)
+def make_reference_projection(prec: Precision):
+    f_t, vec3_t = prec.wp_float, prec.wp_vec3
+
+    @wp.func
+    def project(v: vec3_t, e1: vec3_t, e2: vec3_t) -> vec3_t:
+        # CORTHDIR: IRP=26 uses the element frame. Otherwise the input
+        # direction is unit length, and its projection must resolve in-plane.
+        if wp.max(wp.abs(v)) == f_t(0.0):
+            return vec3_t(f_t(1.0), f_t(0.0), f_t(0.0))
+        u = vec3_t(wp.dot(v, e1), wp.dot(v, e2), f_t(0.0))
+        norm = wp.length(u)
+        if not (wp.isfinite(norm) and norm >= f_t(1.0e-3)):
+            return vec3_t()
+        return u / norm
+
+    return project
 
 
 @functools.lru_cache(maxsize=2)

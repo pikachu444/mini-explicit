@@ -26,6 +26,7 @@ from .cards import (
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
 from .properties import _parse_prop_shell, _parse_prop_solid
+from .materials_shell import _PendingLaw43, _parse_mat_law25, _parse_mat_law32, _parse_mat_law43
 from .materials import (
     _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct,
     _parse_mat_law1, _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law42,
@@ -53,6 +54,8 @@ class _RadState:
         default_factory=list
     )
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
+    law43_raw: List[_PendingLaw43] = field(default_factory=list)
+    oriented_flags: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # raw Ithick, Iplas
     law70_raw: List[_PendingLaw70] = field(default_factory=list)
     visc_prony_raw: List[_PendingViscProny] = field(default_factory=list)
     fail_johnson_failip: Dict[int, int] = field(default_factory=dict)
@@ -278,18 +281,30 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "PROP/TYPE14": _parse_prop_solid,
     "PROP/SHELL": _parse_prop_shell,
     "PROP/TYPE1": _parse_prop_shell,
+    "PROP/TYPE9": _parse_prop_shell,
+    "PROP/SH_ORTH": _parse_prop_shell,
+    "PROP/TYPE10": _parse_prop_shell,
+    "PROP/SH_COMP": _parse_prop_shell,
+    "PROP/TYPE11": _parse_prop_shell,
+    "PROP/SH_SANDW": _parse_prop_shell,
     "FUNCT": _parse_funct,
     "MAT/LAW1": _parse_mat_law1,
     "MAT/ELAST": _parse_mat_law1,
     "MAT/LAW2": _parse_mat_law2,
     "MAT/PLAS_JOHNS": _parse_mat_law2,
     "MAT/PLAS_ZERIL": _parse_mat_plas_zeril,
+    "MAT/LAW25": _parse_mat_law25,
+    "MAT/COMPSH": _parse_mat_law25,
+    "MAT/LAW32": _parse_mat_law32,
+    "MAT/HILL": _parse_mat_law32,
     "MAT/LAW34": _parse_mat_law34,
     "MAT/BOLTZMAN": _parse_mat_law34,
     "MAT/LAW36": _parse_mat_law36,
     "MAT/PLAS_TAB": _parse_mat_law36,
     "MAT/LAW42": _parse_mat_law42,
     "MAT/OGDEN": _parse_mat_law42,
+    "MAT/LAW43": _parse_mat_law43,
+    "MAT/HILL_TAB": _parse_mat_law43,
     "MAT/LAW44": _parse_mat_law44,
     "MAT/COWPER": _parse_mat_law44,
     "MAT/LAW70": _parse_mat_law70,

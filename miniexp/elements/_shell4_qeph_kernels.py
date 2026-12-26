@@ -25,7 +25,7 @@ from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
 from miniexp.elements._shell_common import _get_prop_struct
-from miniexp.elements._shell_section import make_section
+from miniexp.elements._shell_section import add_deletion_work, make_section
 from miniexp.elements._shell4_kernels import make_quad_geometry
 
 
@@ -38,6 +38,10 @@ def _build_shell4_qeph_kernels(
     mat33_t = prec.wp_mat33
 
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
+    if mat_spec.is_plane_stress:
+        # CZFINTN needs the orthotropic stiffness matrix and damaged-ply
+        # factors. Scalar E, J2 flow stress and H/(H+E) do not supply these.
+        raise ValueError(f"Ishell=24 QEPH lacks anisotropic stabilization for {law_type!r}")
     if mat_spec.needs_kinematics:
         raise ValueError(
             f"shell4 currently requires isotropic laws with needs_kinematics=False; "
@@ -49,7 +53,7 @@ def _build_shell4_qeph_kernels(
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
-    PropParams = _get_prop_struct(prec)
+    PropParams = _get_prop_struct(prec, False)
     Result = wp.types.vector(length=8, dtype=f_t)
     integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 12)
     local_frame, _shape, init_shell4_geom, shell4_reassemble_active_mass = (
@@ -319,6 +323,8 @@ def _build_shell4_qeph_kernels(
         dt_min_buf: wp.array(dtype=f_t),
         energy_buf: wp.array(dtype=wp.float64),
         status_buf: wp.array(dtype=wp.int32),
+        orientation: wp.array(dtype=vec3_t),
+        viscous: wp.array(dtype=vec3_t),
     ):
         e = wp.tid()
         if active[e] == 0:
@@ -350,7 +356,9 @@ def _build_shell4_qeph_kernels(
             aux_f, aux_i, active, stress, state, fail_state, hg_state, status_buf,
             wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
         )
-        if ok == 0:
+        if ok == 2:
+            add_deletion_work(work, energy_buf, status_buf, elem_ids[e])
+        if ok != 1:
             return
         c = call_sound_speed(mat, state, e * max_ipts)
         g = mat_g(mat, state, e * max_ipts)

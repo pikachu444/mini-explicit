@@ -8,6 +8,11 @@
 #   - engine/source/materials/mat_share/mulawc.F90
 #   - engine/source/materials/mat/mat002/m2cplr.F
 #   - engine/source/elements/shell/coquez/czfintn.F
+#   - starter/source/elements/shell/coque/corthdir.F
+#   - engine/source/materials/mat/mat025/mat25_tsaiwu_c.F90
+#   - engine/source/materials/mat/mat025/sigeps25c.F
+#   - engine/source/elements/sh3n/coque3n/c3dt3.F
+#   - engine/source/elements/shell/coque/cforc3.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -18,20 +23,84 @@ import warp as wp
 from miniexp.elements._shell_common import (
     _get_prop_struct, make_gauss_pt, make_plane_stress_evaluator, stress_norm,
 )
+from miniexp.materials.base import midpoint_work
 
 wp.set_module_options({"fuse_fp": False})
 
 
+@wp.func
+def add_deletion_work(
+    work: wp.float64, energy_buf: wp.array(dtype=wp.float64),
+    status_buf: wp.array(dtype=wp.int32), eid: wp.int32,
+):
+    # Constitutive work was accepted before failure. Released resultants
+    # do not generate further membrane damping or hourglass work.
+    if wp.isfinite(work):
+        wp.atomic_add(energy_buf, 0, work)
+    else:
+        wp.atomic_max(status_buf, 0, 1)
+        wp.atomic_min(status_buf, 1, eid)
+
+
+def make_membrane_viscosity(prec, *, rotate_stress=False):
+    """MULAWC 542–565, 3024–3054, 3096–3099. DM acts on resultants only."""
+    f_t, vec3_t, mat33_t = prec.wp_float, prec.wp_vec3, prec.wp_mat33
+    Result = wp.types.vector(length=8, dtype=f_t)
+
+    @wp.func
+    def rotate(stress: vec3_t, transform: mat33_t) -> vec3_t:
+        zero = f_t(0.0)
+        sig = mat33_t(stress[0], stress[2], zero, stress[2], stress[1], zero,
+                      zero, zero, zero)
+        out = transform * sig * wp.transpose(transform)
+        return vec3_t(out[0, 0], out[1, 1], out[0, 1])
+
+    @wp.func
+    def add_viscosity(
+        e: wp.int32, viscous: wp.array(dtype=vec3_t), rate: Result, res: Result,
+        area: f_t, thk: f_t, dt: f_t,
+        rho: f_t, ssp: f_t, dm: f_t, old_to_mid: mat33_t, mid_to_cur: mat33_t,
+    ) -> tuple[Result, wp.float64, f_t]:
+        # CFORC3, C3DT3: damping reduces the critical explicit time step.
+        factor = f_t(1.0) / (wp.sqrt(f_t(1.0) + dm * dm) + dm)
+        if dt <= f_t(0.0) or dm == f_t(0.0):
+            return res, wp.float64(0.0), factor
+        # ONEP414 in common_source/modules/constant_mod.F is exactly 1.414.
+        scale = f_t(1.414) * dm * ssp * wp.sqrt(area) * rho
+        old = viscous[e]
+        if wp.static(rotate_stress):
+            old = rotate(old, old_to_mid)
+        new = scale * vec3_t(rate[0] + f_t(0.5) * rate[1], rate[1] + f_t(0.5) * rate[0],
+                             rate[2] / f_t(3.0))
+        de = wp.vec3d(wp.float64(rate[0]), wp.float64(rate[1]), wp.float64(rate[2])) * wp.float64(dt)
+        # MULAWC:565 defines vol0 from current area and initial thickness.
+        vol = wp.float64(area) * wp.float64(thk)
+        work = wp.float64(0.5) * vol * wp.dot(wp.vec3d(old) + wp.vec3d(new), de)
+        if wp.static(rotate_stress):
+            new = rotate(new, mid_to_cur)
+        viscous[e] = new
+        result = res
+        for i in range(3):
+            result[i] = res[i] + thk * new[i]
+        return result, work, factor
+
+    return add_viscosity
+
+
 def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_stress=False):
+    """Return an integrator with outcomes 0 rollback, 1 active, 2 accepted deletion."""
     f_t, mat33_t, vec3_t = prec.wp_float, prec.wp_mat33, prec.wp_vec3
     MatParams, FailParams = mat_spec.param_struct, fail_spec.param_struct
-    PropParams = _get_prop_struct(prec)
+    oriented = mat_spec.is_plane_stress
+    PropParams = _get_prop_struct(prec, oriented)
     n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
     State = wp.types.vector(length=max(1, n_state), dtype=f_t)
-    # All shell properties are validated for 1..9 points before launch.
-    History = wp.types.matrix(shape=(9, 9 + n_state + n_fail), dtype=f_t)
+    # Two Gauss samples per ply integrate Q, zQ and z^2 Q exactly within
+    # each layer. Native midpoint slices differ for bending/nonlinear states.
+    History = wp.types.matrix(shape=(18 if oriented else 9, 9 + n_state + n_fail), dtype=f_t)
     Result = wp.types.vector(length=8, dtype=f_t)
     mat_g, fail_check = mat_spec.tangent_shear, fail_spec.check_failure
+    progressive = fail_spec.fail_type == "fail_composite"
     physical_hg = hg_cols == 12
     plastic_hg = physical_hg and mat_spec.n_plastic_state > 0
     flow_stress = mat_spec.yield_stress
@@ -39,13 +108,55 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
     hard_mod = mat_spec.hardening_modulus
     has_hard = physical_hg and hard_mod is not None
     gauss_pt = make_gauss_pt(prec)
-    eval_plane_stress_ip = make_plane_stress_evaluator(mat_spec, call_mat_update, prec)
+    eval_plane_stress_ip = None if oriented else make_plane_stress_evaluator(
+        mat_spec, call_mat_update, prec,
+    )
 
     @wp.func
     def mises(sig: mat33_t) -> wp.float64:
         full = wp.mat33d(sig)
         dev = full - wp.trace(full) / wp.float64(3.0) * wp.identity(n=3, dtype=wp.float64)
         return wp.sqrt(wp.float64(1.5)) * stress_norm(dev)
+
+    @wp.func
+    def ply_frame(axis: vec3_t, c: f_t, s: f_t) -> mat33_t:
+        # CORTHDIR: positive phi rotates about the oriented shell normal.
+        # Rows map element components to material components, including
+        # the xz/yz pair. The inverse is the transpose, also for bending.
+        x = axis[0] * c - axis[1] * s
+        y = axis[1] * c + axis[0] * s
+        zero = f_t(0.0)
+        return mat33_t(x, y, zero, -y, x, zero, zero, zero, f_t(1.0))
+
+    @wp.func
+    def symmetric(t: mat33_t) -> mat33_t:
+        # The two dot products for a rotated shear may differ by an ulp.
+        # Use the same components as the section resultant and flow law.
+        return mat33_t(t[0, 0], t[0, 1], t[0, 2],
+                       t[0, 1], t[1, 1], t[1, 2],
+                       t[0, 2], t[1, 2], t[2, 2])
+
+    @wp.func
+    def native_update(
+        sig: mat33_t, rate: mat33_t, latched: wp.int32, dt: f_t,
+        mat_p: MatParams, state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[mat33_t, f_t, wp.int32]:
+        if wp.static(progressive):
+            if latched != 0:
+                # MAT25_TSAIWU_C:224-235. Already failed points no longer
+                # update the plastic history. Their residual stress still
+                # contributes work over subsequent strain increments.
+                decayed = f_t(0.8) * sig
+                for i in range(3):
+                    for j in range(3):
+                        if wp.abs(decayed[i, j]) < f_t(1.0e-20):
+                            decayed[i, j] = f_t(0.0)
+                return decayed, f_t(midpoint_work(sig, decayed, rate, dt)), wp.int32(1)
+        return call_mat_update(
+            sig, rate, mat33_t(), wp.identity(n=3, dtype=f_t),
+            dt, mat_p, state, ip, aux_f, aux_i,
+        )
 
     @wp.func
     def integrate(
@@ -56,6 +167,7 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
         stress: wp.array(dtype=mat33_t), state: wp.array2d(dtype=f_t),
         fail_state: wp.array2d(dtype=f_t), hg_state: wp.array2d(dtype=f_t),
         status_buf: wp.array(dtype=wp.int32), old_to_mid: mat33_t, mid_to_cur: mat33_t,
+        axis: vec3_t = vec3_t(1.0, 0.0, 0.0),
     ) -> tuple[Result, wp.float64, vec3_t, wp.int32]:
         d_exx, d_eyy, d_gxy = rate[0], rate[1], rate[2]
         d_kxx, d_kyy, d_kxy = rate[3], rate[4], rate[5]
@@ -92,14 +204,20 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
                     history[k, 9+c] = state[ip, c]
                 for c in range(wp.static(n_fail)):
                     history[k, 9+n_state+c] = fail_state[ip, c]
-            # Latch already-failed fibers so they never carry stress or accumulate work.
+            latched = wp.int32(0)
             if wp.static(n_fail) >= 1 and fail_state[ip, 0] >= f_t(1.0):
-                stress[ip] = mat33_t(f_t(0.0))
-                n_failed = n_failed + 1
-                continue
-            zeta, wt_gl = gauss_pt(n_ipts, k)
-            z_k = f_t(0.5) * thk * zeta
-            wt_k = f_t(0.5) * thk * wt_gl
+                if wp.static(progressive):
+                    latched = wp.int32(1)
+                else:
+                    stress[ip] = mat33_t(f_t(0.0))
+                    n_failed = n_failed + 1
+                    continue
+            if wp.static(oriented):
+                z_k, wt_k = prop_p.points[k, 0], prop_p.points[k, 1]
+            else:
+                zeta, wt_gl = gauss_pt(n_ipts, k)
+                z_k = f_t(0.5) * thk * zeta
+                wt_k = f_t(0.5) * thk * wt_gl
 
             etse = f_t(1.0)
             sigy = f_t(0.0)
@@ -115,12 +233,24 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
                 d_xx_k = d_exx + z_k * d_kxx
                 d_yy_k = d_eyy + z_k * d_kyy
                 d_xy_k = f_t(0.5) * (d_gxy + z_k * d_kxy)
-                g_ref_ip = mat_g(mat_p, state, ip)
-
-                sig_new, d_ie_ip, ok_ip = eval_plane_stress_ip(
-                    sig_old, d_xx_k, d_yy_k, d_xy_k, d_xz_in, d_yz_in,
-                    dt_old, g_ref_ip, mat_p, state, ip, aux_f, aux_i, old_st,
-                )
+                if wp.static(oriented):
+                    r = ply_frame(axis, prop_p.points[k, 2], prop_p.points[k, 3])
+                    d = mat33_t(d_xx_k, d_xy_k, d_xz_in,
+                                d_xy_k, d_yy_k, d_yz_in,
+                                d_xz_in, d_yz_in, f_t(0.0))
+                    sig_ply_old = symmetric(r * sig_old * wp.transpose(r))
+                    sig_new, d_ie_ip, ok_ip = native_update(
+                        sig_ply_old, symmetric(r * d * wp.transpose(r)),
+                        latched, dt_old, mat_p, state, ip, aux_f, aux_i,
+                    )
+                    if not (wp.isfinite(sig_old) and wp.isfinite(sig_new) and wp.isfinite(d_ie_ip)):
+                        ok_ip = wp.int32(0)
+                else:
+                    g_ref_ip = mat_g(mat_p, state, ip)
+                    sig_new, d_ie_ip, ok_ip = eval_plane_stress_ip(
+                        sig_old, d_xx_k, d_yy_k, d_xy_k, d_xz_in, d_yz_in,
+                        dt_old, g_ref_ip, mat_p, state, ip, aux_f, aux_i, old_st,
+                    )
                 if ok_ip == 0:
                     for prev in range(k + 1):
                         idx = e * max_ipts + prev
@@ -138,13 +268,27 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
                     return Result(), wp.float64(0.0), vec3_t(), wp.int32(0)
 
                 dE_int = dE_int + wp.float64(area) * wp.float64(wt_k) * wp.float64(d_ie_ip)
-                if fail_check(sig_new, state, fail_state, ip, dt_old, fail_p) != 0:
-                    sig_new = mat33_t(f_t(0.0))
-                    stress[ip] = sig_new
-                    if wp.static(n_fail) >= 1:
+                event = fail_check(sig_new, state, fail_state, ip, dt_old, fail_p)
+                if wp.static(progressive):
+                    # IOFF=6 counts a capped directional damage event (2)
+                    # even if the other direction can still sustain load.
+                    if latched != 0 or event == 1:
                         fail_state[ip, 0] = f_t(1.0)
-                    n_failed = n_failed + 1
-                    continue
+                        n_failed = n_failed + 1
+                    elif event == 2:
+                        n_failed = n_failed + 1
+                else:
+                    if event != 0:
+                        stress[ip] = mat33_t(f_t(0.0))
+                        if wp.static(n_fail) >= 1:
+                            fail_state[ip, 0] = f_t(1.0)
+                        n_failed = n_failed + 1
+                        continue
+                if wp.static(oriented):
+                    # Map the increment back, so roundoff in R^T R cannot
+                    # rescale a prestress on every cycle of a long hold.
+                    sig_new = sig_old + wp.transpose(r) * (sig_new - sig_ply_old) * r
+                    sig_new[2, 2] = f_t(0.0)
                 sigy_old = sigy
                 if wp.static(has_flow):
                     sigy = flow_stress(mat_p, state, ip, aux_f, aux_i)
@@ -165,6 +309,8 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
                                 etse = f_t(dseq / (dseq + wp.float64(mat_p.E) * wp.float64(dep)))
                 if wp.static(rotate_stress):
                     sig_new = mid_to_cur * sig_new * wp.transpose(mid_to_cur)
+                if wp.static(oriented):
+                    sig_new = symmetric(sig_new)
                 stress[ip] = sig_new
             else:
                 sig_new = sig_old
@@ -183,7 +329,8 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
             m_yy = m_yy + wt_k * z_k * sig_new[1, 1]
             m_xy = m_xy + wt_k * z_k * sig_new[0, 1]
 
-        # Delete element once all through-thickness integration points have failed
+        # At full section failure, immediately release mass and forces per
+        # solver deletion contract. SIGEPS25C instead fades element OFF.
         if dt_old > f_t(0.0) and n_failed >= n_ipts:
             active[e] = 0
             for k in range(n_ipts):
@@ -191,7 +338,7 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
             for hc in range(wp.static(hg_cols)):
                 hg_state[e, hc] = f_t(0.0)
             wp.atomic_max(status_buf, 2, 1)
-            return Result(), wp.float64(0.0), vec3_t(), wp.int32(0)
+            return Result(), dE_int, vec3_t(), wp.int32(2)
 
         fac_m, sigy_eff = f_t(1.0), f_t(1.0e30)
         if wp.static(physical_hg) and live_wt > f_t(0.0):

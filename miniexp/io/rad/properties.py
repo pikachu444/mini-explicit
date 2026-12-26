@@ -5,6 +5,12 @@
 #   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p14_solid.cfg
 #   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p1_shell.cfg
 #   - starter/source/properties/shell/hm_read_prop01.F
+#   - starter/source/properties/shell/hm_read_prop09.F
+#   - starter/source/properties/shell/hm_read_prop10.F
+#   - starter/source/properties/shell/hm_read_prop11.F
+#   - hm_cfg_files/config/CFG/radioss2024/PROP/prop_p9_sh_orth.cfg
+#   - hm_cfg_files/config/CFG/radioss2024/PROP/prop_p10_sh_comp.cfg
+#   - hm_cfg_files/config/CFG/radioss2026/PROP/prop_p11_sh_sandw.cfg
 #   - engine/source/elements/sh3n/coquedk/cncoef3.F
 #   - starter/source/properties/solid/hm_read_prop14.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
@@ -14,14 +20,76 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, List
 import warnings
 
-from miniexp.model import ShellProperty, SolidProperty
+from miniexp.model import ShellPly, ShellProperty, SolidProperty, _check_int32_id
 from .cards import _parse_id, _parse_mixed_row, _parse_row_floats
 
 if TYPE_CHECKING:
     from .starter import _RadState
+
+_F = ("f", 20)
+_I = ("i", 10)
+_BLANK = ("blank", 10)
+
+
+def _read_layup(
+    kind: str, lines: List[str], count: int, thickness: float, ctx: str,
+) -> tuple[tuple[float, float, float], float, tuple[ShellPly, ...]]:
+    """Read constant co-rotating axes and centered plies, bottom to top."""
+    if kind in ("TYPE9", "SH_ORTH"):
+        if not lines:
+            # Trailing blank cards are stripped. A missing direction uses global X.
+            return (1.0, 0.0, 0.0), 0.0, ()
+        vx, vy, vz, phi, ipos, ip = _parse_mixed_row(
+            lines[0], [_F] * 4 + [_I, _I], ctx=ctx,
+        )
+        if ipos or ip or len(lines) != 1:
+            raise ValueError(f"Unsupported Ipos/Ip or extra card in {ctx}")
+        return (vx, vy, vz), phi, ()
+
+    if not lines:
+        raise ValueError(f"Missing laminate orientation and plies in {ctx}")
+    plies = []
+    if kind in ("TYPE10", "SH_COMP"):
+        vx, vy, vz, skew, ipos, ip = _parse_mixed_row(
+            lines[0], [_F] * 3 + [_I, _BLANK, _I, _I], ctx=ctx,
+        )
+        if skew or ipos or ip:
+            raise ValueError(f"Unsupported Iskew/Ipos/Ip in {ctx}")
+        if len(lines) != 1 + (count + 4) // 5:
+            raise ValueError(f"Expected {count} ply angles, five per row in {ctx}")
+        for row in lines[1:]:
+            n = min(5, count - len(plies))
+            angles = _parse_mixed_row(row, [_F] * n, required=n, ctx=ctx)
+            plies.extend(ShellPly(angle=phi, thickness=thickness / count) for phi in angles)
+    else:
+        vx, vy, vz, skew, iorth, ipos, ip = _parse_mixed_row(
+            lines[0], [_F] * 3 + [_I] * 4, ctx=ctx,
+        )
+        if skew or iorth or ipos not in (0, 1) or ip:
+            raise ValueError(f"Unsupported Iskew/Iorth/Ipos/Ip in {ctx}")
+        if len(lines) != 1 + count:
+            raise ValueError(f"Expected {count} ply rows in {ctx}")
+        for row in lines[1:]:
+            phi, t, z, mid, ipply, weight = _parse_mixed_row(
+                row, [_F] * 3 + [_I, _I, _F], ctx=ctx, required=3 if ipos else 0,
+            )
+            if mid <= 0:
+                raise ValueError(f"Expected positive ply material ID in {ctx}")
+            if ipply not in (0, 1) or weight not in (0.0, 1.0):
+                raise ValueError(f"Unsupported Ipply/F_weight in {ctx}")
+            if not ipos and z:
+                raise ValueError(f"Explicit ply Z requires Ipos=1 in {ctx}")
+            # hm_read_prop11.F:453-489 normalizes input lengths by total
+            # thickness. The IR retains physical centroids for unit scaling.
+            plies.append(ShellPly(
+                angle=phi, thickness=t, z=z if ipos else None,
+                material_id=_check_int32_id(int(mid), "ply material ID", ctx),
+            ))
+    return (vx, vy, vz), 0.0, tuple(plies)
 
 
 def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -64,12 +132,22 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     prop_id = _parse_id(hdr[2], "prop_id", ctx)
     if len(lines) < 4:
         raise ValueError(f"Incomplete /PROP/SHELL card in {ctx} (expected 4 cards)")
-    if any(line.strip() for line in lines[4:]):
+    kind = hdr[1].upper()
+    oriented = kind not in ("TYPE1", "SHELL")
+    if not oriented and any(line.strip() for line in lines[4:]):
         raise ValueError(f"Unexpected extra card in {ctx}")
     name = lines[0].strip() or f"prop_{prop_id}"
-    ishell, ismstr, ish3, idrill, ipinch, p_thick_fail = _parse_mixed_row(
-        lines[1], [("i", 10)] * 5 + [("blank", 10), ("f", 20)], ctx=ctx,
-    )
+    if oriented:
+        ishell, ismstr, ish3, idrill, p_thick_fail = _parse_mixed_row(
+            lines[1], [_I] * 4 + [("blank", 20), _F], ctx=ctx,
+        )
+        ipinch = 0
+        if ishell == 24:
+            raise ValueError(f"Unsupported QEPH Ishell=24 for oriented shells in {ctx}")
+    else:
+        ishell, ismstr, ish3, idrill, ipinch, p_thick_fail = _parse_mixed_row(
+            lines[1], [_I] * 5 + [_BLANK, _F], ctx=ctx,
+        )
     if ishell not in (0, 1, 24):
         raise ValueError(f"Unsupported Ishell={ishell} in {ctx}")
     if ismstr not in (0, 2):
@@ -85,7 +163,7 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     if min(hm, hf, hr) < 0.0:
         raise ValueError(f"Shell hourglass coefficients must be >= 0 in {ctx}")
     eff_ishell = int(ishell or 1)
-    if dm or dn < 0.0 or (dn and eff_ishell != 24):
+    if (dm and not (oriented and dm == 0.05)) or dn < 0.0 or (dn and eff_ishell != 24):
         raise ValueError(f"Unsupported shell damping Dm={dm}, Dn={dn} in {ctx}")
     if eff_ishell == 24:
         # HM_READ_PROP01 moves Dn into GEO(13), read as AMU by CNCOEF3.
@@ -95,15 +173,24 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
                 UserWarning, stacklevel=2,
             )
         hm = hf = hr = float(dn or 0.015)
-    n_ipts, istrain, thick, ashear, ithick, iplas, ipos = _parse_mixed_row(
-        lines[3],
-        [("i", 10), ("i", 10), ("f", 20), ("f", 20), ("blank", 10), ("i", 10), ("i", 10), ("i", 10)],
-        ctx=ctx,
-    )
-    if n_ipts == 0:
-        n_ipts = 5
+    if oriented:
+        has_skew = kind in ("TYPE9", "SH_ORTH")
+        n_ipts, istrain, thick, ashear, *skew, ithick, iplas = _parse_mixed_row(
+            lines[3], [_I, _I, _F, _F, _I if has_skew else _BLANK, _I, _I], ctx=ctx,
+        )
+        if any(skew):
+            raise ValueError(f"Unsupported Iskew in {ctx}")
+        ipos = 0
+        if has_skew and n_ipts == 0:
+            n_ipts = 1
+    else:
+        n_ipts, istrain, thick, ashear, ithick, iplas, ipos = _parse_mixed_row(
+            lines[3], [_I, _I, _F, _F, _BLANK, _I, _I, _I], ctx=ctx,
+        )
+        if n_ipts == 0:
+            n_ipts = 5
     if not (1 <= int(n_ipts) <= 9):
-        raise ValueError(f"Unsupported shell N={n_ipts} in {ctx} (supported: 1..9 or 0->5)")
+        raise ValueError(f"Unsupported shell N={n_ipts} in {ctx} (supported: 1..9)")
     if istrain:
         raise ValueError(f"Unsupported Istrain={istrain} in {ctx}")
     if thick <= 0.0:
@@ -115,20 +202,36 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
                          f"use Iplas=1 or 0->1 iterative plane stress) in {ctx}")
     if iplas not in (0, 1):
         raise ValueError(f"Unsupported Iplas={iplas} in {ctx}")
-    if iplas == 0:
+    if iplas == 0 and not oriented:
         warnings.warn(
             f"{ctx}: Iplas=0 defaults to Radial Return (2) in OpenCourant, "
             "but miniexp uses iterative plane stress (Iplas=1).",
             UserWarning,
             stacklevel=2,
         )
+    if oriented:
+        # LAW32 interprets these defaults differently. Retain the raw values
+        # until the material on the part has been resolved.
+        st.oriented_flags[prop_id] = (int(ithick), int(iplas))
+        if ithick == 2:  # Explicitly constant thickness.
+            ithick = 0
     for key, value in (("Ithick", ithick), ("Ipos", ipos)):
         if value:
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
     eff_ashear = (5.0 / 6.0) if ashear == 0.0 else float(ashear)
+    reference, phi_ref, plies = None, 0.0, ()
+    if oriented:
+        # HM_READ_PROP10/11 use one midpoint per layer for Ipply=0/1.
+        # N=1 is membrane-only, including when an explicit Ashear was given.
+        reference, phi_ref, plies = _read_layup(kind, lines[4:], int(n_ipts), thick, ctx)
+        # HM_READ_PROP09/10/11 replace vectors shorter than EM10 by global
+        # X. Fail explicitly instead of silently changing the supplied axis.
+        if math.hypot(*reference) < 1e-10:
+            raise ValueError(f"Reference vector norm below 1e-10 in {ctx}")
     st.model.add_property(ShellProperty(
         prop_id=prop_id, name=name, thickness=float(thick), n_ipts=int(n_ipts),
         ishell=eff_ishell, ismstr=2 if int(ismstr) == 0 else int(ismstr),
         ish3n=int(ish3 or 2), iplas=int(iplas or 1), ashear=eff_ashear,
         hm=float(hm or 0.01), hf=float(hf or 0.01), hr=float(hr or 0.01),
+        oriented=oriented, reference=reference, phi_ref=phi_ref, plies=plies, dm=dm,
     ))

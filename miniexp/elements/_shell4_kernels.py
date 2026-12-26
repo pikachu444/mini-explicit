@@ -7,6 +7,7 @@
 #   - engine/source/elements/shell/coque/shell_force_assembly_kernel.cu
 #   - engine/source/elements/shell/coque/cdt3.F
 #   - starter/source/elements/shell/coque/cinmas.F
+#   - starter/source/materials/globmat.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -14,9 +15,9 @@
 
 Features:
   - Convected orthonormal local triad (e1, e2, e3) per CNVEC3 (exact rigid-motion objectivity).
-  - Through-thickness Gauss-Legendre quadrature (1..9 IPs, runtime loop to avoid PTX bloat).
-  - Flattened IP layout `ip = e * max_ipts + k` reusing existing 3D `MaterialLawSpec` kernels.
-  - Safeguarded secant plane-stress enforcement (sigma_zz = 0) with local State backup/restore.
+  - Through-thickness Gauss-Legendre quadrature (1..9 IPs or two per ply for laminates).
+  - Flattened IP layout `ip = e * max_ipts + k` and atomic section rollback.
+  - Native plane stress in material axes or safeguarded secant enforcement for 3D laws.
   - Symmetric sqrt(ashear) transverse shear scaling preserving exact energy balance.
   - Combined viscous + corotated stiffness membrane/bending/rotational hourglass control.
   - Lumped rotational inertia I_node = m_node * (t^2 / 12 + A / 9) matching cinmas.F.
@@ -32,14 +33,15 @@ wp.set_module_options({"fuse_fp": False})
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
-from miniexp.elements._shell_common import _get_prop_struct
-from miniexp.elements._shell_section import make_section
+from miniexp.elements._shell_common import _get_prop_struct, make_reference_projection
+from miniexp.elements._shell_section import add_deletion_work, make_membrane_viscosity, make_section
 
 
-@functools.lru_cache(maxsize=4)
-def make_quad_geometry(prec: Precision, inertia_divisor: float):
+@functools.lru_cache(maxsize=8)
+def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool = False):
     f_t, vec3_t = prec.wp_float, prec.wp_vec3
-    PropParams = _get_prop_struct(prec)
+    PropParams = _get_prop_struct(prec, oriented)
+    project = make_reference_projection(prec)
 
     @wp.func
     def local_frame(
@@ -107,6 +109,7 @@ def make_quad_geometry(prec: Precision, inertia_divisor: float):
         area0: wp.array(dtype=wp.float64),
         active: wp.array(dtype=wp.int32),
         status_buf: wp.array(dtype=wp.int32),
+        orientation: wp.array(dtype=vec3_t),
     ):
         e = wp.tid()
         x0 = vec3_t(x[conn[e, 0]])
@@ -133,6 +136,14 @@ def make_quad_geometry(prec: Precision, inertia_divisor: float):
             wp.atomic_max(status_buf, 0, 1)
             wp.atomic_min(status_buf, 1, elem_ids[e])
             return
+        if wp.static(oriented):
+            axis = project(prop_p.reference, e1, e2)
+            if wp.dot(axis, axis) == f_t(0.0):
+                active[e] = 0
+                wp.atomic_max(status_buf, 0, 2)
+                wp.atomic_min(status_buf, 1, elem_ids[e])
+                return
+            orientation[e] = axis
         active[e] = 1
 
     @wp.kernel
@@ -177,7 +188,7 @@ def _build_shell4_kernels(
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
     if mat_spec.needs_kinematics:
         raise ValueError(
-            f"shell4 currently requires isotropic laws with needs_kinematics=False; "
+            f"shell4 currently requires laws with needs_kinematics=False; "
             f"{law_type!r} is not yet supported on shell4"
         )
     MatParams = mat_spec.param_struct
@@ -185,14 +196,17 @@ def _build_shell4_kernels(
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
-    PropParams = _get_prop_struct(prec)
+    oriented = mat_spec.is_plane_stress
+    PropParams = _get_prop_struct(prec, oriented)
     Result = wp.types.vector(length=8, dtype=f_t)
     integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 5)
+    has_dm = law_type == "law25_composite"
+    add_viscosity = make_membrane_viscosity(prec)
     local_frame, shape_derivs_and_area, init_shell4_geom, shell4_reassemble_active_mass = (
-        make_quad_geometry(prec, 9.0)
+        make_quad_geometry(prec, 9.0, oriented)
     )
 
-    @wp.kernel
+    @wp.kernel(enable_backward=False)
     def shell4_internal_forces(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
@@ -220,6 +234,8 @@ def _build_shell4_kernels(
         dt_min_buf: wp.array(dtype=f_t),
         energy_buf: wp.array(dtype=wp.float64),
         status_buf: wp.array(dtype=wp.int32),
+        orientation: wp.array(dtype=vec3_t),
+        viscous: wp.array(dtype=vec3_t),
     ):
         e = wp.tid()
         if active[e] == 0:
@@ -312,13 +328,31 @@ def _build_shell4_kernels(
         d_gyz = (b0ym * vzm0 + b1ym * vzm1 + b2ym * vzm2 + b3ym * vzm3) - rx_av
 
         rate = Result(d_exx, d_eyy, d_gxy, d_kxx, d_kyy, d_kxy, d_gxz, d_gyz)
+        axis = vec3_t()
+        if wp.static(oriented):
+            # BT's bisector basis convects with the shell. Do not re-project
+            # the global reference direction as the element rotates.
+            axis = orientation[e]
         res, dE_int, _factor, ok = integrate(
             e, elem_ids, rate, area, dt_old, max_ipts, prop_p, mat_p, fail_p,
             aux_f, aux_i, active, stress, state, fail_state, hg_state, status_buf,
-            wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
+            wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t), axis,
         )
-        if ok == 0:
+        if ok == 2:
+            add_deletion_work(dE_int, energy_buf, status_buf, elem_ids[e])
+            if wp.static(has_dm):
+                viscous[e] = vec3_t()
+        if ok != 1:
             return
+        if wp.static(has_dm):
+            # GLOBMAT uses the laminate's A11/rho for TYPE11 damping.
+            ssp = wp.where(prop_p.layered_ssp != 0, mat_p.ssp_layered, mat_p.ssp)
+            res, visc_work, damping = add_viscosity(
+                e, viscous, rate, res, area, thk, dt_old,
+                mat_p.rho, ssp, prop_p.dm,
+                wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
+            )
+            dE_int += visc_work
         n_xx, n_yy, n_xy = res[0], res[1], res[2]
         m_xx, m_yy, m_xy = res[3], res[4], res[5]
         q_xz, q_yz = res[6], res[7]
@@ -451,8 +485,10 @@ def _build_shell4_kernels(
             return
         l_dyn = area / diag_max
         l_char = wp.min(l_dyn, l_min)
-        # Uses conservative 3D dilatational wave speed (c_3D >= c_shell).
+        # 3D dilatational speed or the plane-stress law's stiffness bound.
         dt_e = cfl * l_char / c_sound
+        if wp.static(has_dm):
+            dt_e *= damping
 
         if not (
             wp.isfinite(dt_e) and dt_e > f_t(0.0) and wp.isfinite(dE_int)

@@ -14,11 +14,13 @@ resolved parameters and curves are scaled consistently from `in_units` to `work_
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
 import numpy as np
 
 from miniexp.model import (
+    CompositeShellMaterial, HillMaterial, HillTabMaterial,
     CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
     JohnsonCookMaterial, Model, ShellProperty, SolidProperty, TabulatedFoamMaterial,
     TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
@@ -47,6 +49,10 @@ def _apply_unit_scale(st: _RadState) -> None:
     for prop in st.model.properties.values():
         if isinstance(prop, ShellProperty):
             prop.thickness *= f_l
+            prop.plies = tuple(
+                replace(ply, thickness=ply.thickness * f_l, z=None if ply.z is None else ply.z * f_l)
+                for ply in prop.plies
+            )
     st.rwall_raw = [
         (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid)
         for wid, (ox, oy, oz), normal, fric, gid in st.rwall_raw
@@ -74,7 +80,27 @@ def _apply_unit_scale(st: _RadState) -> None:
             mat.C5 *= f_sig
             mat.sigma_max *= f_sig
             mat.eps0_dot *= f_rate
-        elif isinstance(mat, TabulatedPlasticMaterial):
+        elif isinstance(mat, HillMaterial):
+            mat.E *= f_sig
+            mat.A *= f_sig
+            mat.sigma_max *= f_sig
+        elif isinstance(mat, CompositeShellMaterial):
+            mat.E11 *= f_sig
+            mat.E22 *= f_sig
+            mat.G12 *= f_sig
+            mat.G23 *= f_sig
+            mat.G31 *= f_sig
+            mat.sig_1yt *= f_sig
+            mat.sig_2yt *= f_sig
+            mat.sig_1yc *= f_sig
+            mat.sig_2yc *= f_sig
+            mat.sig_12yc *= f_sig
+            mat.sig_12yt *= f_sig
+            # Plastic work per volume has the same units as stress.
+            mat.wp_ref *= f_sig
+            if mat.failure is not None:
+                mat.failure.wp_max *= f_sig
+        elif isinstance(mat, (TabulatedPlasticMaterial, HillTabMaterial)):
             mat.E *= f_sig
             mat.curves = [(r * f_rate, x, y * f_sig) for r, x, y in mat.curves]
         elif isinstance(mat, TabulatedFoamMaterial):
@@ -113,6 +139,8 @@ def _resolve_starter(st: _RadState) -> Model:
 
     for pending in st.law36_raw:
         pending.resolve(model)
+    for pending_hill in st.law43_raw:
+        pending_hill.resolve(model)
     for pending_f in st.law70_raw:
         pending_f.resolve(model)
     seen_visc: set[int] = set()
@@ -156,6 +184,24 @@ def _resolve_starter(st: _RadState) -> Model:
             if keyword == "SH3N" and prop.ish3n not in (1, 2):
                 raise ValueError(f"Unsupported Ish3n={prop.ish3n} for /SH3N/{pid}")
             mid = model.parts[pid].material_id
+            mat = model.materials.get(mid)
+            # starter/source/materials/mat/init_mat_keyword.F:239.
+            if isinstance(mat, (HillMaterial, HillTabMaterial)) and not prop.oriented:
+                raise ValueError(f"Hill material {mid} requires /PROP/TYPE9 or TYPE10")
+            # starter/source/elements/shell/coque/cgrtails.F:826-840 and
+            # starter/source/elements/sh3n/coque3n/c3grtails.F:783-795.
+            # LAW32 defaults to evolving thickness and radial projection.
+            if isinstance(mat, HillMaterial) and st.oriented_flags[prop_id] != (2, 1):
+                raise ValueError(f"LAW32 requires constant Ithick=2 and iterative Iplas=1 on property {prop_id}")
+            # engine/source/materials/mat_share/mulawc.F90:1198-1234
+            # dispatches TYPE9 to a separate non-layered LAW25 formulation.
+            if isinstance(mat, CompositeShellMaterial):
+                if not prop.plies:
+                    raise ValueError(f"LAW25 material {mid} requires /PROP/TYPE10 or TYPE11")
+                # starter/source/elements/shell/coque/set_elgroup_param.F:108-116
+                # sets composite membrane viscosity. Model.validate rejects
+                # sharing this property with another law requiring zero Dm.
+                prop.dm = 0.05
             if st.fail_johnson_failip.get(mid, 0) != 0:
                 raise ValueError(
                     f"Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /{keyword}/{pid} "
@@ -170,6 +216,14 @@ def _resolve_starter(st: _RadState) -> Model:
                 raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
         used_props.add(prop_id)
     for prop_id, prop in model.properties.items():
+        if isinstance(prop, ShellProperty) and prop.plies and prop.plies[0].material_id is not None:
+            # starter/source/properties/shell/hm_read_prop11.F:144-146 sets
+            # IGMAT even for Hill. That activates composite Dm in
+            # set_elgroup_param.F:109-110, which is supported only for LAW25.
+            mid = prop.plies[0].material_id
+            if (any(ply.material_id != mid for ply in prop.plies)
+                    or not isinstance(model.materials.get(mid), CompositeShellMaterial)):
+                raise ValueError(f"/PROP/TYPE11/{prop_id} requires one shared LAW25 material ID")
         if prop_id not in used_props and isinstance(prop, SolidProperty):
             if prop.isolid == 0 and prop.itetra4 != 1000:
                 raise ValueError(f"Unsupported Isolid=0 for unreferenced /PROP/SOLID/{prop_id}")

@@ -8,6 +8,7 @@
 #   - engine/source/elements/sh3n/coque3n/c3curv3.F
 #   - engine/source/elements/sh3n/coque3n/c3fint3.F
 #   - starter/source/elements/sh3n/coque3n/c3inmas.F
+#   - starter/source/materials/globmat.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -23,8 +24,8 @@ wp.set_module_options({"fuse_fp": False})
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
-from miniexp.elements._shell_common import _get_prop_struct
-from miniexp.elements._shell_section import make_section
+from miniexp.elements._shell_common import _get_prop_struct, make_reference_projection
+from miniexp.elements._shell_section import add_deletion_work, make_membrane_viscosity, make_section
 
 
 @functools.lru_cache(maxsize=32)
@@ -40,17 +41,21 @@ def _build_tri3_kernels(
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
     if mat_spec.needs_kinematics:
         raise ValueError(
-            f"tri3 currently requires isotropic laws with needs_kinematics=False; "
+            f"tri3 currently requires laws with needs_kinematics=False; "
             f"{law_type!r} is not yet supported on tri3"
         )
     MatParams = mat_spec.param_struct
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
-    PropParams = _get_prop_struct(prec)
+    oriented = mat_spec.is_plane_stress
+    PropParams = _get_prop_struct(prec, oriented)
+    project = make_reference_projection(prec)
     Result = wp.types.vector(length=8, dtype=f_t)
     mat_g = mat_spec.tangent_shear
     integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 0, rotate_stress=True)
+    has_dm = law_type == "law25_composite"
+    add_viscosity = make_membrane_viscosity(prec, rotate_stress=True)
 
     @wp.func
     def geometry(a: vec3_t, b: vec3_t) -> tuple[mat33_t, f_t, vec3_t, vec3_t]:
@@ -135,6 +140,7 @@ def _build_tri3_kernels(
         area0: wp.array(dtype=wp.float64),
         active: wp.array(dtype=wp.int32),
         status_buf: wp.array(dtype=wp.int32),
+        orientation: wp.array(dtype=vec3_t),
     ):
         e = wp.tid()
         x0 = vec3_t(x[conn[e, 0]])
@@ -147,6 +153,16 @@ def _build_tri3_kernels(
             active[e] = 0
             wp.atomic_max(status_buf, 0, 1)
             wp.atomic_min(status_buf, 1, elem_ids[e])
+            return
+        if wp.static(oriented):
+            frame, _area, _px, _py = geometry(x1 - x0, x2 - x0)
+            axis = project(prop_params_arr[elem_prop_idx[e]].reference, frame[0], frame[1])
+            if wp.dot(axis, axis) == f_t(0.0):
+                active[e] = 0
+                wp.atomic_max(status_buf, 0, 2)
+                wp.atomic_min(status_buf, 1, elem_ids[e])
+                return
+            orientation[e] = axis
 
     @wp.kernel(enable_backward=False)
     def tri3_reassemble_active_mass(
@@ -204,6 +220,8 @@ def _build_tri3_kernels(
         dt_min_buf: wp.array(dtype=f_t),
         energy_buf: wp.array(dtype=wp.float64),
         status_buf: wp.array(dtype=wp.int32),
+        orientation: wp.array(dtype=vec3_t),
+        viscous: wp.array(dtype=vec3_t),
     ):
         e = wp.tid()
         if active[e] == 0:
@@ -255,20 +273,47 @@ def _build_tri3_kernels(
             mid_to_cur = total * wp.transpose(old_to_mid)
 
         rate = Result(dx[0], dy[1], dy[0] + dx[1], kx, ky, kxy, gx, gy)
+        axis = vec3_t()
+        if wp.static(oriented):
+            # The edge basis need not turn with the material. Transport
+            # its axis by the same incremental polar factors as the stress.
+            axis = wp.normalize(old_to_mid * orientation[e])
         res, work, _fac, ok = integrate(
             e, elem_ids, rate, am, dt_old, max_ipts, prop, mat, fail,
             aux_f, aux_i, active, stress, state, fail_state, hg_state, status_buf,
-            old_to_mid, mid_to_cur,
+            old_to_mid, mid_to_cur, axis,
         )
-        if ok == 0:
+        if ok == 2:
+            add_deletion_work(work, energy_buf, status_buf, elem_ids[e])
+            if wp.static(has_dm):
+                viscous[e] = vec3_t()
+        if ok != 1:
             return
+        if wp.static(has_dm):
+            ssp = wp.where(prop.layered_ssp != 0, mat.ssp_layered, mat.ssp)
+            res, visc_work, damping = add_viscosity(
+                e, viscous, rate, res, area, prop.thickness, dt_old,
+                mat.rho, ssp, prop.dm, old_to_mid, mid_to_cur,
+            )
+            work += visc_work
+        if wp.static(oriented):
+            if dt_old > f_t(0.0):
+                orientation[e] = wp.normalize(mid_to_cur * axis)
 
         length = f_t(2.0) * area / wp.max(wp.max(wp.length(a), wp.length(b)), wp.length(a - b))
         ux, uy, vx, vy = shear(px, py)
         cd = call_sound_speed(mat, state, e * max_ipts)
         cs2 = mat_g(mat, state, e * max_ipts) / mat.rho
+        if wp.static(oriented):
+            # Each ply satisfies D:C:D <= rho*cd^2*(D:D). The isotropic
+            # envelope nu=0, G=rho*cd^2/2 dominates every rotated ply.
+            # Its through-thickness integral has B=0 even for unsymmetric
+            # layups because the same bound applies over the entire section.
+            cs2 = f_t(0.5) * cd * cd
         stable = stability_limit(area, f_t(area0[e]), prop, cs2, cd, px, py, ux, uy, vx, vy)
         dt_e = cfl * wp.min(length / cd, stable)
+        if wp.static(has_dm):
+            dt_e *= damping
         nx, ny, nxy = res[0], res[1], res[2]
         # Negative transpose of the current-configuration strain operator.
         # The A-weighted derivatives cancel the 1/A in that operator.
