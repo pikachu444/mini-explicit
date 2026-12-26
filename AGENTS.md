@@ -76,11 +76,12 @@ Lower layers must never import higher layers.
 
 ## 6. Multi-Agent Workflow
 
-- **Hybrid routing**:
-  - **Core numerical/physics kernels** (constitutive laws, failure criteria, element formulations, contact): Builder (`gpt-6.3-astra`, `high`) implements strictly within the Concrete Spec and verifies with `pytest` before returning (never commits/pushes). Independent Auditor (`gpt-6.3-astra`, `xhigh`, `-s read-only`) always runs in a **brand-new thread** with zero shared context from Builder, auditing `git diff`, `AGENTS.md` compliance, numerical invariants, and running read-only adversarial probes.
-  - **Lightweight I/O, CLI, examples, architecture refactors, and docs**: Orchestrator (Antigravity) implements directly and runs full `pytest`. Optional non-confidential advisory or drafting work may be delegated to verified external skills (`gemini-web` / `duet`) for token efficiency, always locally reviewed and verified before adoption.
-- **Orchestrator (Antigravity)**: Owns `AGENTS.md`, `Concrete Spec`, first-pass diff review, independent verification, docs (`README.md`, `walkthrough.md`), `git commit`/`push`, and user reporting.
-- **Portable Architecture Advisor (`fem-architecture-advisor`)** — 3-tier fallback across any machine or server:
+- **Codex-first execution (Antigravity quota-saving default)**:
+  - **Builder (`gpt-6.3-astra`, `high`, `workspace-write`)**: When Codex CLI is available, delegate OpenCourant Fortran source inspection, core/I/O/CLI/test implementation, post-audit fixes (including small multi-file edits), and milestone documentation/manual updates (`docs/*.md`, `README.md`, `docs/build_manual.py`) in consolidated batches. Builder verifies with `pytest` before returning and never commits or pushes.
+  - **Independent Auditor (`gpt-6.3-astra`, `xhigh`, `-s read-only`)**: Always runs in a **brand-new thread** with zero shared context from Builder (capped at 1–2 rounds), auditing `git diff`, `AGENTS.md` compliance, numerical invariants, and running read-only adversarial probes. Pair with optional `duet` (`duet_direct`) formula/sign/dimension cross-checks when useful.
+- **Orchestrator (Antigravity — minimal-turn role)**: Owns `AGENTS.md`, concise high-level spec/prompt authoring (avoid bulk-reading OpenCourant Fortran files directly), launching Builder/Auditor, lightweight final sanity check (`git status`, `git diff --stat`, key numbers), `git commit`/`push`, and concise user reporting. Optional non-confidential advisory or drafting work may be delegated to verified external skills (`gemini-web` / `duet`).
+- **Portable Architecture Advisor (`fem-architecture-advisor`)** — reserve for milestones introducing new architectural layers, protocols, or major structural refactors (do not invoke by default on routine law/element additions); 3-tier fallback across any machine or server:
   1. **Antigravity workspace**: `.agents/agents/fem-architecture-advisor/agent.md` on `Gemini Carbon (High)` (read-only).
   2. **Codex CLI**: `.codex/agents/fem_architecture_advisor.toml` on `gpt-6.3-astra` (`xhigh`, read-only).
   3. **Fallback (any host/remote server)**: Read `.agents/agents/fem-architecture-advisor/agent.md` and `.agents/agents/fem-architecture-advisor/references/README.md`, then run a read-only subagent on the strongest available reasoning model.
+- **Session hygiene**: Start a fresh conversation per milestone (or run `/compact` proactively) rather than relying on late auto-compaction.
