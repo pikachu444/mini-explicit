@@ -214,9 +214,19 @@ m.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
 
 ---
 
-## M6-N01 — `shell4` iterative plane-stress (`Iplas=1`-equivalent) vs Radioss default `Iplas=0`
+## M6-N01 — Shell `Iplas=1` iterative plane stress, `Iplas=0` warning, and remaining unsupported options
 
-- **Severity**: Note (intentional formulation choice, not a defect)
-- **Location**: `miniexp/elements/_shell4_kernels.py` (`eval_plane_stress_ip`)
-- **Description**: `shell4` enforces $\sigma_{zz} = 0$ via scale-invariant secant iterations reusing the 3D `MaterialLawSpec` kernels, which corresponds to Radioss `Iplas=1` (iterative plane stress). OpenCourant's default `Iplas=0` uses a non-iterative radial-return shortcut, which can produce small plastic-path energy differences relative to `miniexp`.
-- **Current limitation**: Only `Ishell=1` (`0->1` default in `.rad`), `Iplas=0` card header mapping to iterative plane stress, `Ismstr=0/2`, `N=1..9` (`0->5`), and `/FAIL/JOHNSON` `FAILIP=0` (all-IP deletion, with per-IP zero-stress latching) are supported on `shell4`. `Ishell=24` (QEPH), degenerate 3-node `/SHELL` (`n3 == n4`), and `FAILIP=1` on multi-IP shells are explicitly rejected with `ValueError`.
+- **Severity**: Note (intentional formulation choice & explicit fail-fast boundaries)
+- **Locations**: `miniexp/elements/_shell_common.py`, `miniexp/elements/_shell_section.py`, `miniexp/io/rad/properties.py`
+- **Description**: `shell4` (`Ishell=1` BT and `Ishell=24` QEPH) and `tri3` (`/SH3N`, `Ish3n=1/2`) enforce $\sigma_{zz} = 0$ via precision-aware, scale-invariant secant iterations reusing the 3D `MaterialLawSpec` kernels, equivalent to Radioss `Iplas=1` (iterative plane stress).
+  - In `.rad` import, `Iplas=1` is accepted silently, `Iplas=0` emits a `UserWarning` and runs `Iplas=1` (OpenCourant defaults `Iplas=0` to non-iterative radial return `Iplas=2`), and `Iplas=2` raises `ValueError`.
+  - **Implemented (M6 + M6.5)**: `Ishell=1` (`0->1`), `Ishell=24` (QEPH, `Dn` default `0.015`), `Ish3n=1/2` (`0->2`), `Ismstr=0/2`, `N=1..9` (`0->5`, with `N=1` membrane-only), and `/FAIL/JOHNSON` `FAILIP=0` (all-IP deletion with per-IP zero-stress latching).
+  - **Explicitly rejected (`ValueError`)**: `Iplas=2`, `Ishell=12` (QBAT), `Ish3n=30/31`, `Idrill`, `Ipinch`, `Ithick`, `Ipos`, `Istrain`, `P_Thick_Fail`, `Dm != 0`, `Dn < 0`, `Dn != 0` on non-QEPH shells, degenerate 3-node `/SHELL` (`n3 == n4`), and `FAILIP=1` on multi-IP shells.
+
+---
+
+## M6.5-N01 — QEPH mixed-fiber `fac_m` weighting (Gauss vs OpenCourant arithmetic mean)
+
+- **Severity**: Low / Note (Round 2 Audit P2, intentional weighting choice)
+- **Location**: `miniexp/elements/_shell_section.py:167-195`
+- **Description**: For QEPH physical stabilization, `miniexp` computes the live-fiber average plastic factor `fac_m` and `sigy_eff` using Gauss-Legendre weights `wt_gl` normalized over surviving fibers. OpenCourant `engine/source/materials/mat_share/mulawc.F90:2836-2845` uses an unweighted arithmetic mean (`1 / npt`) for homogeneous `LAW2`. On a 3-IP section with yielding outer faces and an elastic center, Gauss weighting yields `fac_m = 4/9` whereas arithmetic averaging yields `1/3`. Both converge smoothly under section refinement; the Gauss-weighted choice is documented here rather than altered silently.

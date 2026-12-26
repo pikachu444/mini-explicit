@@ -474,4 +474,48 @@ $$\dot{\gamma}_{xz} = \sum_I b_{Ix}^m v_{Iz}^m + \bar{\omega}_y^m, \qquad \dot{\
 | `LAW2` 탄소성 굽힘 (`n_ipts=5`) & 부분 IP 파손 래치 | 외곽 파손 IP 응력 `0.0`, 중앙면 유지 | `cpu`/`cuda:0` PASS |
 | 자유비행 회전 에너지 보존 & 1스텝 객관성 | `|dKE|/KE0 < 1e-3`, `|sig| < 1e-4` | 평면/경사 회전 모두 PASS |
 | `.rad` 단위 불변성 (5조합, `kg-mm-ms` GPa 포함) | `< 1e-11` | `/INIVEL/TRA`+`ROT` 동시 보존 확인 |
-| 네이티브 OpenCourant `/SHELL` (`Ishell=1`, `N=5`) | `IE 3.62%`, `KE/E0 2.49%`, `tip_z 0.08%` | 허용치 5% 이내 PASS |
+| 네이티브 OpenCourant `/SHELL` (`Ishell=1`, `N=5`) | `IE 3.6221%`, `KE/E0 2.4944%`, `tip_z 0.4682%` | 허용치 5% 이내 PASS |
+
+### 11.5 M6.5 3절점 C0 삼각형 쉘 (`tri3`, `/SH3N`, `Ish3n=1/2`)
+
+**대응 원본**:
+- `engine/source/elements/sh3n/coque3n/c3deri3.F`, `c3defo3.F`, `c3evec3.F` (`C3EVEC3`, `C3SROTO3`), `c3curv3.F`, `c3fint3.F`
+- `engine/source/elements/sh3n/coque3n/c3coef3.F`, `starter/source/elements/sh3n/coque3n/c3inmas.F`
+
+3절점 C0 삼각형 쉘은 hourglass 모드가 없는 완전 적분형(막·굽힘·투영 횡전단) 요소로, `hg_cols = 0`을 사용합니다.
+
+- **투영 횡전단 (`c3curv3.F`, `c3fint3.F`)**: 면적 가중 미분계수 `px, py`와 회전 가중치 `sx, sy, tx, ty`를 공유해 전단 변형률 속도와 절점 모멘트 반력이 정확한 음의 전치(가상일률 쌍대성)를 이룹니다.
+- **중간시점 극회전(polar) 응력 이송 (`C3EVEC3`, `C3SROTO3`)**: 첫 변(`0→1`) 기준 국부 좌표계가 변형 중 회전하므로, 저장 응력을 `old_to_mid`로 중간시점에 이송해 적분한 뒤 `mid_to_cur`로 현재 프레임에 이송합니다. `Ish3n=1`은 두 반스텝 극회전을 합성하고, `Ish3n=2`는 전체 스텝 극회전(`polar(ox, oy, px, py)`)과의 각도 편차를 대칭 분할해 비공축 변형에서도 순환 노드 번호(`[0,1,2]`/`[1,2,0]`/`[2,0,1]`)에 무관한 응력을 유지합니다.
+- **연성 안정시간 한계 (`stability_limit`)**: 집중 회전 관성 $I_{\mathrm{node}} = m_{\mathrm{node}}(t^2/12 + 2A_0/9)$ (`c3inmas.F:1113`)을 갖는 C0 삼각형은 단순 `2A / max_edge` Courant 길이만으로는 전단–회전 연성 고유치를 초과할 수 있습니다. `miniexp`는 막 모드와 2×2 횡전단 Gram + 굽힘 Weyl 상한을 함께 평가해 얇은 쉘의 $O(L/c)$ 시간간격을 보존하면서도 `cfl=0.9` 안정성을 보장합니다(자유 정삼각형 `dt_crit=13.9986 µs`, 기본 `cfl=0.9`에서 `12.5634 µs`).
+- **`N=1` 막 전용 동작 (`c3coef3.F:132-145`)**: 두께 방향 적분점이 `1`이면 횡전단 보정계수와 안정시간의 전단 항을 `0`으로 꺼서 순수 막요소로 동작합니다.
+
+### 11.6 M6.5 4절점 QEPH 쉘 (`shell4`, `Ishell=24`)
+
+**대응 원본**:
+- `engine/source/elements/shell/coquez/czcoork3.F`, `czcorc.F`, `czdef.F`, `czfintce.F`, `czfintn.F`, `czproj.F`
+- `engine/source/elements/sh3n/coquedk/cncoef3.F`, `starter/source/properties/shell/hm_read_prop01.F`
+- `engine/source/materials/mat/mat002/m2cplr.F`, `engine/source/materials/mat_share/mulawc.F90`
+
+QEPH는 12열 이력(`hg_state`)을 가지는 물리적 hourglass 안정화 쉘로, **물리적 안정화 일은 내부에너지(`IE`)에, 점성 안정화 일만 `HG` 에너지에 기록**합니다.
+
+- **무차원 스핀 투영 (`CZCORC`, `CZPROJ`)**: 사각형 중심 좌표를 $s = \sqrt{A}$로 정규화한 $\hat{\mathbf{p}} = \mathbf{r}/s$로 무차원 행렬 $\hat{\mathbf{D}}$($\det\hat{\mathbf{D}} = 50$ for square, 단위·스케일 불변)를 역전해 `float32` 극소 요소($L = 10^{-7}\text{ m}$, $10^{-11}\text{ m}$)에서도 오버플로를 방지합니다. 속도 투영(가중치 $s$)과 힘 투영(가중치 $1/s$)은 정확한 전치 관계입니다.
+- **소성 안정화 및 전역 항복 판정 (`czfintn.F`, `m2cplr.F:274-280`, `mulawc.F90`)**:
+  - 각 라이브 적분점에서 **고정 현재 변형률 속도**의 등방 경화 접선계수 $H = \partial\sigma_y/\partial\varepsilon_p$(`MaterialLawSpec.hardening_modulus`)를 사용해 `etse = H / (H + E)`를 계산합니다. 따라서 속도 의존 완전소성(`B=0, C>0`)에서도 속도 경화가 hourglass 강성으로 혼입되지 않습니다(`etse = 0`).
+  - 전역 항복 판정은 `sigy_eff`로 정규화된 무차원 응력비로 평가하여 오버플로를 피하고, 탄성 제하(`ESX < 0` 또는 `EMX < 0`) 시에는 탄성 강성을 유지합니다.
+  - 라이브 파이버 평균(`fac_m`, `sigy_eff`)은 **Gauss 가중 평균**을 사용하며, `OpenCourant` 균질 `LAW2`의 산술 평균(`mulawc.F90:2836-2845`)과의 차이는 [known_issues.md](known_issues.md)에 기록되어 있습니다.
+- **부호 보존 물리 강성 및 점성 감쇠**: 포아송비 $\nu$는 `[-0.999, 0.499]` 범위로 제한해 음의 포아송비(auxetic)에서도 부호 있는 물리 강성 `A11, A12`를 보존하고, 점성 제곱근 내부만 독립적으로 `max(..., 0)` 처리합니다(`hm_read_mat01.F`).
+- **원자적 단면 적분 및 `.rad` `Dn`/`Iplas` 정책**:
+  - `_shell_section.py`는 최대 9개 적분점의 `stress`/`state`/`fail_state` 스냅샷(`History`)을 보관해 중간 적분점 실패(`ok_ip == 0`) 시 전체 단면을 원복합니다.
+  - `.rad` `/PROP/SHELL` `Ishell=24`는 `hm_read_prop01.F`/`cncoef3.F`에 따라 수치 점성 계수를 `Dn`(기본 `0.015`)에서 해석하며, `Hm/Hf/Hr`가 `0.0`·`0.01` 이외 값이면 경고를 냅니다(`Dm != 0`, `Dn < 0`, 비-QEPH `Dn != 0`은 거부).
+  - `Iplas=0`은 `UserWarning`과 함께 반복 평면응력(`Iplas=1`)으로 실행하고, `Iplas=2`(비반복 radial return)는 `ValueError`로 명시 거부합니다.
+- **M6.5 검증 요약 (`tests/test_m65_*.py`, CPU + CUDA, `f64`/`f32`)**:
+
+| 검증 항목 | 결과 | 비고 |
+|---|---|---|
+| 외팔보 (`tri3` / `qeph`, `f64`) | `tri3`: `w 3.035%`, `f1 3.652%`, `HG/IE=0` / `qeph`: `w 3.075%`, `f1 3.669%`, `HG/IE=3.4e-29` | CPU·CUDA 일치 |
+| 네이티브 OpenCourant `/SH3N` (`Ish3n=2`, `nu=0.3`) | `IE 0.9296%`, `KE/E0 0.6822%`, `tip_z 0.0600%` | 허용치 5% 이내 PASS |
+| 네이티브 OpenCourant `/SHELL` QEPH (`Ishell=24`, `nu=0.0`) | `IE 1.0347%`, `KE/E0 0.2682%`, `tip_z 0.0218%` | 허용치 5% 이내 PASS |
+| 네이티브 OpenCourant `/SHELL` QEPH (`Ishell=24`, `nu=0.3`) | `IE 0.3305%`, `KE/E0 0.1460%`, `tip_z 0.0040%` | `Dn=0.015` 반영 |
+| `tri3` 자유 정삼각형 기본 `cfl=0.9` 안정성 | `dt=12.5634 µs`, `E_final/E0=1.0075` | 60개 무작위 고유치 검증 |
+| `tri3` 순환 노드 번호 불변성 & QEPH 단위 불변성 (`f64`) | `σxy=-1.91e-7 Pa`, `tri3 4.57e-13`, `qeph 1.89e-13` | `ZA` 4단위계 `0.00247005633 J` 동일 |
+| QEPH 완전소성 전역 항복 (`B=0`, `±0.3 mm`) | `0.04615385 J` (`f64`) | 해석해 `czfintn.F` 일치 |

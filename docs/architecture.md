@@ -28,15 +28,16 @@ precision.py
 
 ## 2. 모듈 맵 및 메모리 설계
 
-- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR + **단일 진실 공급원** `resolve_state_cols()`·`estimate_material_table_bytes()`), `entities.py`(`Property`/`SolidProperty`/`ShellProperty`, `ROTATIONAL_ELEM_TYPES`, `ElementBlock`, BC/하중/강체벽, 비파괴 `InitialVelocity.set_trans`/`set_rot`), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
+- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR + **단일 진실 공급원** `resolve_state_cols()`·`estimate_material_table_bytes()`), `entities.py`(`Property`/`SolidProperty`/`ShellProperty`, `ROTATIONAL_ELEM_TYPES={"shell4","tri3"}`, `shell_hourglass_columns`, `ElementBlock(formulation=...)`, `max_shell_ipts`, BC/하중/강체벽, 비파괴 `InitialVelocity.set_trans`/`set_rot`), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
+- **`miniexp/materials/`**: `base.py`(`MaterialLawSpec` + 선택적 `@wp.func` `yield_stress`/`hardening_modulus`, `make_j2_yield_stress`/`make_j2_hardening`), `return_mapping.py`(단위 불변 J2 허용오차 `tol = nr_tol * s_eq`), 구성 방정식(`law01`, `law02_jc`, `law02_za`, `law34`, `law36`, `law42`, `law44`, `law70`), `failure.py`.
 - **`miniexp/_solver_kernels.py` / `miniexp/solver.py`**: 순수 Warp 절점 커널(`@wp.kernel`, 병진 + M6 6-DOF 회전 6개 커널)과 호스트 `RESOL` 루프 오케스트레이션을 물리 분리했습니다. `solver.py`는 `@wp.*` 데코레이터 0개를 유지하며 `has_rotational_dofs`일 때만 `omega`/`alpha`/`moment`/`rot_mass`를 지연 할당하고, `OutputSink` 프로토콜(`write_frame`, `finalize`)로 `solver -> io` 역방향 의존을 완전히 제거했습니다.
 - **`miniexp/elements/` (커널/호스트 분리)**:
-  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — 6-DOF 선택 인자), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`, `shell4.py`.
-  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`, `_shell4_kernels.py`(Belytschko-Tsay / Mindlin-Reissner 4절점 쉘).
+  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — 6-DOF 선택 인자), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`, `shell4.py`(공통 `_ShellHandler` 기반 BT `Ishell=1` / QEPH `Ishell=24` 디스패치), `tri3.py`(`Tri3Handler`, `Ish3n=1/2`).
+  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`, `_shell_common.py`(Gauss-Legendre `1..9`, `Shell4PropParams`, 정밀도별 평면응력 secant), `_shell_section.py`(원자적 `History` 스냅샷/원복, `N=1` 막 전용 처리, `H/(H+E)` 접선계수·라이브 파이버 집계), `_shell4_kernels.py`(BT 4절점 쉘), `_shell4_qeph_kernels.py`(QEPH `Ishell=24` 무차원 스핀 투영 + 12열 물리적/점성 안정화), `_tri3_kernels.py`(C0 `/SH3N`, 극회전 응력 이송, 연성 안정시간 상한).
   - 호스트 코드 수정 시 CUDA PTX 캐시가 무효화되지 않습니다(AST 테스트로 강제).
 - **`miniexp/resources.py`**: 모델 바이트 추정(`estimate_model_memory`)과 OS 가용 RAM 조회(`query_host_memory`)는 Warp 없이 동작합니다. `_default_block_bytes`와 요소 핸들러는 `model.materials.estimate_material_table_bytes()`를 공유합니다.
   - **정밀도 비타협 원칙**: `device="auto"`에서 VRAM이 부족하면 `float64`를 유지한 채 CPU RAM으로 폴백하며(`ResourceWarning`), 명시적 `device="cuda:0"` 지정 시에는 즉시 `MemoryError`를 발생시킵니다.
-- **`miniexp/io/rad/`**: `cards.py`, `starter.py`(카드 파서), `resolve.py`(전역 참조 해결 & 단위 변환 — 모든 `Pending`은 스케일 전 해결 불변식), `materials.py`(탄성·금속 J2 소성), `materials_nonlinear.py`(M5 `LAW34`/`PRONY`/`LAW70`/`LAW42`/`FAIL/JOHNSON`), `engine.py`.
+- **`miniexp/io/rad/`**: `cards.py`, `starter.py`(카드 파서), `properties.py`(`/PROP/SOLID`, `/PROP/SHELL` 분리 파서 — `Ishell=1/24`, `Ish3n=1/2`, QEPH `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부), `resolve.py`(전역 참조 해결 & 단위 변환 — 모든 `Pending`은 스케일 전 해결 불변식), `materials.py`(탄성·금속 J2 소성), `materials_nonlinear.py`(M5 `LAW34`/`PRONY`/`LAW70`/`LAW42`/`FAIL/JOHNSON`), `engine.py`.
 - **`miniexp/io/units.py`**: 상용 OpenRadioss/LS-DYNA 단위계 환산표(`unit_code.F` 접두사 + `t`/`tonne`/`in`/`ft`). 모호한 토큰(`ton`, `KG`)은 `ValueError`로 명시 거부합니다.
 
 ---
@@ -57,7 +58,7 @@ precision.py
    - 클래스 속성: `elem_type`, `nodes_per_elem`, `has_rotational_dofs`
    - 메서드: `estimate_block_bytes`, `init_block`(무상태 유지!), `assemble_mass`, `reassemble_active_mass`, `launch_internal_forces`, `extract_cell_fields`
 2. `miniexp/elements/__init__.py`의 `_load_default_handlers()`에 등록.
-3. `miniexp/io/vtk.py`의 `VTK_CELL_TYPES`에 VTK 셀 타입 코드 확인(이미 `tet4: 10`, `shell4: 9`, `hex8: 12` 준비됨).
+3. `miniexp/io/vtk.py`의 `VTK_CELL_TYPES`에 VTK 셀 타입 코드 확인(이미 `tet4: 10`, `shell4: 9`, `tri3: 5`, `hex8: 12` 준비됨).
 
 ### 3.4 새 Radioss `.rad` 키워드 추가
 1. 모든 행 파싱은 반드시 `miniexp/io/rad/cards.py`의 `_parse_row_floats`, `_parse_row_ints`, `_parse_mixed_row`만 사용합니다.
