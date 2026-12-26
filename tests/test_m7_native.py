@@ -115,6 +115,7 @@ def _native(folder: Path, starter: str, engine: str) -> tuple[bytes, str, int]:
     return (folder / "xpullT01.csv").read_bytes(), run("anim_to_vtk", last.name), cycles
 
 
+@pytest.mark.native
 @pytest.mark.parametrize("law,case", [
     (32, "0"), (32, "45"), (32, "90"), (43, "0"), (43, "45"), (43, "90"),
     (25, "single"), (25, "cross-ply"), (25, "failure"),

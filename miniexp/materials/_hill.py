@@ -33,7 +33,7 @@ import warp as wp
 from miniexp.materials.base import MaterialLawSpec, midpoint_work
 from miniexp.precision import Precision
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 def pack_elastic(mat: Any, p: Any, prec: Precision) -> None:

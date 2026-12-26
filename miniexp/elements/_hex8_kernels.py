@@ -23,7 +23,7 @@ from typing import Any, Dict, Optional
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
@@ -54,25 +54,9 @@ def _get_prop_struct(prec: Precision) -> Any:
     return _PROP_STRUCT_CACHE[prec.name]
 
 
-@functools.lru_cache(maxsize=32)
-def _build_hex8_kernels(
-    law_type: str, failure_type: Optional[str], prec: Precision
-) -> Dict[str, Any]:
-    f_t = prec.wp_float
-    vec3_t = prec.wp_vec3
-    mat33_t = prec.wp_mat33
-
-    mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
-    MatParams = mat_spec.param_struct
-    mat_g = mat_spec.tangent_shear
-    fail_spec = get_failure_spec(failure_type, prec)
-    FailParams = fail_spec.param_struct
-    fail_check = fail_spec.check_failure
-    n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
-    State = wp.types.vector(length=max(1, n_state), dtype=f_t)
-    Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
-
-    PropParams = _get_prop_struct(prec)
+@functools.lru_cache(maxsize=2)
+def make_hex8_geometry(prec: Precision):
+    f_t, vec3_t = prec.wp_float, prec.wp_vec3
 
     @wp.func
     def node_sign(a: wp.int32) -> vec3_t:
@@ -204,7 +188,7 @@ def _build_hex8_kernels(
             inv_v * b4, inv_v * b5, inv_v * b6, inv_v * b7,
         )
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def init_hex8_geom(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
@@ -239,7 +223,7 @@ def _build_hex8_kernels(
             return
         active[e] = 1
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def hex8_reassemble_active_mass(
         conn: wp.array2d(dtype=wp.int32),
         elem_mat_idx: wp.array(dtype=wp.int32),
@@ -257,7 +241,31 @@ def _build_hex8_kernels(
             wp.atomic_add(mass, conn[e, a], m_node)
             wp.atomic_add(node_elem_count, conn[e, a], 1)
 
-    @wp.kernel
+    return compute_vol_and_b, gamma_base, init_hex8_geom, hex8_reassemble_active_mass
+
+
+@functools.lru_cache(maxsize=32)
+def _build_hex8_kernels(
+    law_type: str, failure_type: Optional[str], prec: Precision
+) -> Dict[str, Any]:
+    f_t = prec.wp_float
+    vec3_t = prec.wp_vec3
+    mat33_t = prec.wp_mat33
+
+    mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
+    MatParams = mat_spec.param_struct
+    mat_g = mat_spec.tangent_shear
+    fail_spec = get_failure_spec(failure_type, prec)
+    FailParams = fail_spec.param_struct
+    fail_check = fail_spec.check_failure
+    n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
+    State = wp.types.vector(length=max(1, n_state), dtype=f_t)
+    Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
+
+    PropParams = _get_prop_struct(prec)
+    compute_vol_and_b, gamma_base, init_hex8_geom, hex8_reassemble_active_mass = make_hex8_geometry(prec)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def hex8_internal_forces(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),

@@ -45,7 +45,7 @@ import math
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.materials.base import MaterialLawSpec, make_j2_hardening, make_j2_yield_stress
 from miniexp.materials.return_mapping import make_j2_update

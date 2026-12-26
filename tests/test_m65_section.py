@@ -17,7 +17,7 @@ from miniexp.io.units import resolve_unit_scale
 from test_m6_shell4 import _build_plate_mesh
 from test_m65_advanced_shells import _evaluate
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 SI = ("kg", "m", "s")
 UNITS = [SI, ("Mg", "mm", "s"), ("g", "mm", "ms"), ("kg", "mm", "ms")]
@@ -113,7 +113,11 @@ def test_live_fiber_factors(device, prec, hardening):
     f_t, vec3_t, mat33_t = p.wp_float, p.wp_vec3, p.wp_mat33
     Rates = wp.types.vector(length=8, dtype=f_t)
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(
+        module="unique",
+        enable_backward=False,
+        module_options={"fuse_fp": False, "enable_backward": False},
+    )
     def probe(
         ids: wp.array(dtype=wp.int32), prop: wp.array(dtype=b.kernels["prop_struct"]),
         mp: wp.array(dtype=mat.param_struct), fp: wp.array(dtype=fail.param_struct),

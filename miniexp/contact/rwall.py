@@ -41,7 +41,7 @@ from typing import Any, Optional
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.model import RigidWall
 from miniexp.precision import Precision
@@ -73,7 +73,7 @@ def _get_rwall_kernel(prec: Precision) -> Any:
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def apply_rwall_plane(
         slave_nodes: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),

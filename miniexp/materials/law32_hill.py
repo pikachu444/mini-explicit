@@ -35,7 +35,7 @@ from miniexp.materials.base import MaterialLawSpec
 from miniexp.model import HillMaterial
 from miniexp.precision import Precision
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @functools.lru_cache(maxsize=4)

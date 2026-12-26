@@ -8,7 +8,7 @@
 
 """M6.5 C0 triangles and physical hourglass shell verification."""
 
-from pathlib import Path
+from functools import cache
 
 import numpy as np
 import pytest
@@ -21,7 +21,7 @@ from miniexp import (
 from miniexp.io.rad import load_rad
 from miniexp.io.units import resolve_unit_scale
 from test_m6_shell4 import (
-    OC_ROOT, _TipSink, _build_plate_mesh, _native_shell_comparison,
+    OC_ROOT, _NativeShell, _TipSink, _build_plate_mesh, _native_shell_comparison, _run_native_shell,
     _split_triangles, _write_shell_rad_deck,
 )
 
@@ -44,6 +44,7 @@ def _model(kind, coords, quads, *, ish3n=2, nu=0.3, material=None, **props):
     return m
 
 
+@pytest.mark.slow
 @FORMULATIONS
 @PRECISIONS
 def test_cantilever(device, prec, kind):
@@ -75,19 +76,30 @@ def test_cantilever(device, prec, kind):
         assert ratio == 0
 
 
+@pytest.fixture(scope="module")
+def native_shell(tmp_path_factory: pytest.TempPathFactory):
+    """Run each selected deck once per module, independent of Warp device and precision."""
+    @cache
+    def reference(*, ishell: int, triangles: bool = False, cylindrical: bool = False) -> _NativeShell:
+        return _run_native_shell(tmp_path_factory.mktemp("shell_oc"), ishell=ishell,
+                                 triangles=triangles, cylindrical=cylindrical)
+
+    return reference
+
+
+@pytest.mark.native
+@pytest.mark.slow
 @pytest.mark.skipif(not (OC_ROOT / "exec" / "starter_win64.exe").exists()
                     or not (OC_ROOT / "exec" / "engine_win64.exe").exists(),
                     reason="OpenCourant binary unavailable")
 @FORMULATIONS
 @PRECISIONS
-def test_native(tmp_path: Path, device, prec, kind):
-    _native_shell_comparison(tmp_path, ishell=24 if kind == "qeph" else 1,
-                             triangles=kind == "tri3", device=device, precision=prec, cylindrical=kind == "qeph")
+def test_native(native_shell, device, prec, kind):
+    ref = native_shell(ishell=24 if kind == "qeph" else 1, triangles=kind == "tri3", cylindrical=kind == "qeph")
+    _native_shell_comparison(ref, device=device, precision=prec)
 
     if kind == "qeph":
-        shock = tmp_path / "shock"
-        shock.mkdir()
-        _native_shell_comparison(shock, ishell=24, device=device, precision=prec)
+        _native_shell_comparison(native_shell(ishell=24), device=device, precision=prec)
 
 
 def _evaluate(solver, x, v, w, dt):
@@ -391,6 +403,7 @@ def test_virtual_power_and_equilibrium(device, prec, kind, warped):
     assert abs(2*sol.energy_buf.numpy()[0] / (power*dt) - 1) < tol
 
 
+@pytest.mark.slow
 @PRECISIONS
 def test_warped_energy(device, prec):
     x, q, _, _ = _build_plate_mesh(0.1, 0.1, 1, 1)
@@ -416,6 +429,7 @@ SI = ("kg", "m", "s")
 GMM, KGMM = ("g", "mm", "ms"), ("kg", "mm", "ms")
 
 
+@pytest.mark.host
 def test_import_shell_damping(tmp_path):
     def read(ishell, dn, dm=0., h=(0.01, 0.01, 0.01)):
         sp, _ = _write_shell_rad_deck(tmp_path, "damping", SI, SI, ishell=ishell, iplas=1)
@@ -435,6 +449,7 @@ def test_import_shell_damping(tmp_path):
             read(ishell, dn, dm)
 
 
+@pytest.mark.host
 @FORMULATIONS
 def test_fractional_quadrature_rejected(kind):
     x, q, _, _ = _build_plate_mesh(0.1, 0.1, 1, 1)
@@ -442,6 +457,7 @@ def test_fractional_quadrature_rejected(kind):
         _model(kind, x, q, n_ipts=1.9).validate()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind,ish3n,iplas", [("tri3", 1, 0), ("tri3", 2, 1), ("qeph", 0, 1)])
 @PRECISIONS
 def test_units(tmp_path, device, prec, kind, ish3n, iplas):

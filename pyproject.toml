@@ -26,4 +26,9 @@ include = ["miniexp*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-ra"
+addopts = "-ra --strict-markers"
+markers = [
+    "host: Python, NumPy, parser and infrastructure checks without Warp kernel launches",
+    "slow: heavy benchmarks, large sweeps or long dynamic runs",
+    "native: runs external OpenCourant executables",
+]

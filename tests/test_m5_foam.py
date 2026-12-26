@@ -231,6 +231,7 @@ def test_m5_law70_finite_rotation_objectivity(device: str) -> None:
     np.testing.assert_allclose(sig_rot, R_tot @ sig_ref @ R_tot.T, rtol=1e-11, atol=1e-6)
 
 
+@pytest.mark.host
 def test_m5_law70_rad_parser_units_and_fail_fast(tmp_path: Path) -> None:
     """Validate /MAT/LAW70 and /MAT/FOAM_TAB parsing, unit scaling, and fail-fast rejections."""
     sp, ep = tmp_path / "f_0000.rad", tmp_path / "f_0001.rad"
@@ -378,12 +379,14 @@ def _run_native_foam(tmp_path: Path, name: str, iflag: int, nunload: int) -> Non
     assert ie_err < 0.01 and ke_err < 0.01
 
 
+@pytest.mark.native
 @pytest.mark.skipif(not (OC_ROOT / "exec/starter_win64.exe").is_file(), reason="Native OpenCourant unavailable")
 def test_m5_native_opencourant_law70_curve_unload(tmp_path: Path) -> None:
     """Cross-check /MAT/LAW70 Iflag=0 (explicit loading/unloading curves) vs native OpenCourant."""
     _run_native_foam(tmp_path, "foam0oc", iflag=0, nunload=1)
 
 
+@pytest.mark.native
 @pytest.mark.skipif(not (OC_ROOT / "exec/starter_win64.exe").is_file(), reason="Native OpenCourant unavailable")
 def test_m5_native_opencourant_law70_hysteretic(tmp_path: Path) -> None:
     """Cross-check /MAT/LAW70 Iflag=4 (hysteretic unloading Hys=0.3, Shape=2.0) vs native OpenCourant."""

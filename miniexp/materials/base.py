@@ -14,7 +14,7 @@ import warp as wp
 
 from miniexp.precision import Precision
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.func

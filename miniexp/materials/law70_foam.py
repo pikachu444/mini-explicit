@@ -76,7 +76,7 @@ from typing import Any, List, Tuple
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.materials.base import MaterialLawSpec, midpoint_work
 from miniexp.model import TabulatedFoamMaterial

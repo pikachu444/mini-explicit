@@ -16,7 +16,7 @@ from typing import Any, Dict
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.precision import Precision
 
@@ -26,7 +26,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def zero_forces_and_dt(
         f: wp.array(dtype=vec3_t),
         dt_min_buf: wp.array(dtype=f_t),
@@ -37,7 +37,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         if tid == 0:
             dt_min_buf[0] = dt_max
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def add_constant_loads(
         load_nodes: wp.array(dtype=wp.int32),
         load_forces: wp.array(dtype=vec3_t),
@@ -47,7 +47,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         nid = load_nodes[tid]
         wp.atomic_add(f, nid, load_forces[tid])
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def accumulate_load_work(
         load_nodes: wp.array(dtype=wp.int32),
         load_forces: wp.array(dtype=vec3_t),
@@ -64,7 +64,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         dw = wp.dot(wp.vec3d(load_forces[tid]), wp.vec3d(v[nid])) * wp.float64(dt)
         wp.atomic_add(energy_buf, 2, dw)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def project_bc_velocity(
         v: wp.array(dtype=vec3_t),
         bc_mask: wp.array(dtype=wp.int32),
@@ -79,7 +79,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         vz = f_t(0.0) if (mask & 4) != 0 else vi[2]
         v[tid] = vec3_t(vx, vy, vz)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def compute_acceleration_and_bc(
         f: wp.array(dtype=vec3_t),
         mass: wp.array(dtype=wp.float64),
@@ -115,7 +115,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         if mask != 0:
             v[tid] = vec3_t(vx, vy, vz)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def leapfrog_step(
         a: wp.array(dtype=vec3_t),
         v: wp.array(dtype=vec3_t),
@@ -141,7 +141,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         x[tid] = x[tid] + dt * v_new
 
     # Float64 diagnostic accumulators (even during float32 simulations) to avoid drift at 1M nodes
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def compute_kinetic_energy_f64(
         mass: wp.array(dtype=wp.float64),
         v: wp.array(dtype=vec3_t),
@@ -152,7 +152,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         ke_i = wp.float64(0.5) * mass[tid] * wp.dot(vi, vi)
         wp.atomic_add(ke_out, 0, ke_i)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def compute_linear_momentum_f64(
         mass: wp.array(dtype=wp.float64),
         v: wp.array(dtype=vec3_t),
@@ -161,7 +161,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         tid = wp.tid()
         wp.atomic_add(mom_out, 0, mass[tid] * wp.vec3d(v[tid]))
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def clamp_orphaned_mass(
         mass: wp.array(dtype=wp.float64),
         base_point_mass: wp.array(dtype=wp.float64),
@@ -178,12 +178,12 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         if tid == 0:
             status_buf[2] = 0
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def zero_moments(moment: wp.array(dtype=vec3_t)):
         tid = wp.tid()
         moment[tid] = vec3_t(f_t(0.0), f_t(0.0), f_t(0.0))
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def project_bc_rot_velocity(
         omega: wp.array(dtype=vec3_t),
         bc_mask: wp.array(dtype=wp.int32),
@@ -198,7 +198,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         wz = f_t(0.0) if (mask & 32) != 0 else wi[2]
         omega[tid] = vec3_t(wx, wy, wz)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def compute_rot_acceleration_and_bc(
         moment: wp.array(dtype=vec3_t),
         rot_mass: wp.array(dtype=wp.float64),
@@ -229,7 +229,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         if mask != 0:
             omega[tid] = vec3_t(wx, wy, wz)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def leapfrog_rot_step(
         alpha: wp.array(dtype=vec3_t),
         omega: wp.array(dtype=vec3_t),
@@ -244,7 +244,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         wz = f_t(0.0) if (mask & 32) != 0 else wi[2]
         omega[tid] = vec3_t(wx, wy, wz)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def compute_rot_kinetic_energy_f64(
         rot_mass: wp.array(dtype=wp.float64),
         omega: wp.array(dtype=vec3_t),
@@ -255,7 +255,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         ke_i = wp.float64(0.5) * rot_mass[tid] * wp.dot(wi, wi)
         wp.atomic_add(ke_out, 0, ke_i)
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def clamp_orphaned_rot_mass(
         rot_mass: wp.array(dtype=wp.float64),
         node_elem_count: wp.array(dtype=wp.int32),

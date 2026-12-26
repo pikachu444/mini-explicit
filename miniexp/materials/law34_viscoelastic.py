@@ -62,7 +62,7 @@ from typing import Any
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.materials.base import MaterialLawSpec, midpoint_work
 from miniexp.model import MAX_PRONY_TERMS, PRONY_STATE_PER_TERM, ViscoelasticMaterial

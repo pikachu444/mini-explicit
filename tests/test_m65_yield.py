@@ -19,7 +19,7 @@ from miniexp.precision import Precision, get_precision
 from test_m65_advanced_shells import _evaluate
 from test_m65_section import SI, _plate
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @functools.lru_cache(maxsize=None)
@@ -28,7 +28,11 @@ def _make_probe(law_type: str, prec: Precision):
     f_t, m_t, Params = prec.wp_float, prec.wp_mat33, spec.param_struct
     flow, update = spec.yield_stress, spec.update_stress
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(
+        module="unique",
+        enable_backward=False,
+        module_options={"fuse_fp": False, "enable_backward": False},
+    )
     def probe(
         params: wp.array(dtype=Params), state: wp.array2d(dtype=f_t),
         aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
@@ -93,6 +97,7 @@ def test_flow_stress(device: str, precision: str, mat: Material, virgin: float, 
     assert flow == pytest.approx(seq, abs=2 * tol * trial)
 
 
+@pytest.mark.host
 def test_elastic_has_no_flow_stress():
     assert get_material_spec("law01_elastic", get_precision()).yield_stress is None
 

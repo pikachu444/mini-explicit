@@ -25,7 +25,7 @@ from miniexp.elements._shell_common import (
 )
 from miniexp.materials.base import midpoint_work
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.func

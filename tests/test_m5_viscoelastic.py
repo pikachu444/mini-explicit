@@ -269,6 +269,7 @@ def test_m5_law34_elastic_limit_and_energy_conservation(device: str) -> None:
     assert abs((last.kinetic_energy + last.internal_energy) / ke0 - 1.0) < 1e-2
 
 
+@pytest.mark.host
 def test_m5_law34_and_prony_rad_parser_units_and_fail_fast(tmp_path: Path) -> None:
     """Validate /MAT/LAW34, /MAT/BOLTZMAN, /VISC/PRONY parsing, units, and fail-fast rejections."""
     sp, ep = tmp_path / "m_0000.rad", tmp_path / "m_0001.rad"
@@ -424,6 +425,7 @@ def _run_native_and_compare(
         assert tot_err < 0.01
 
 
+@pytest.mark.native
 @pytest.mark.skipif(not (OC_ROOT / "exec/starter_win64.exe").is_file(), reason="Native OpenCourant unavailable")
 def test_m5_native_opencourant_law34(tmp_path: Path) -> None:
     """Cross-check /MAT/LAW34 Boltzmann viscoelastic cube against native OpenCourant."""
@@ -437,6 +439,7 @@ def test_m5_native_opencourant_law34(tmp_path: Path) -> None:
     _run_native_and_compare(tmp_path, "law34oc", mat_card, t_end=0.008, check_ie=True)
 
 
+@pytest.mark.native
 @pytest.mark.skipif(not (OC_ROOT / "exec/starter_win64.exe").is_file(), reason="Native OpenCourant unavailable")
 def test_m5_native_opencourant_visc_prony(tmp_path: Path) -> None:
     """Cross-check /MAT/LAW1 + 2-term shear/bulk /VISC/PRONY against native OpenCourant."""

@@ -146,6 +146,7 @@ def test_failure_threshold_parity() -> None:
         assert result.reached_t_end and observed == (float(np.float32(.003)), 0, STATUS_OK, 0.)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("precision,a,b", [
     ("float64", 2.1, 2.1000000000000036),
     ("float32", .699999988079071, .7000006437301636),
@@ -193,6 +194,7 @@ def test_objectivity(device: str) -> None:
     assert err < 1e-12
 
 
+@pytest.mark.slow
 def test_wave_speed(device: str) -> None:
     # nu=0 gives a longitudinal step of amplitude -rho*c*v in a free bar.
     n, speed = 120, math.sqrt(E / RHO)
@@ -259,6 +261,7 @@ def _taylor_pair(resolution: tuple[int, int, int]) -> tuple[tuple[float, float],
     return changes[0], changes[1]
 
 
+@pytest.mark.slow
 def test_taylor_coarse_locking() -> None:
     # Envelope changes at 80 us are mesh-dependent. Check the requested
     # ordering on the coarse grid and also exercise the M1 grid below.
@@ -267,6 +270,7 @@ def test_taylor_coarse_locking() -> None:
     assert 0 < lt < lh and 0 < rt < rh
 
 
+@pytest.mark.slow
 def test_taylor_m1_resolution() -> None:
     # At this resolution the tet shortens slightly more, despite the
     # smaller mushroom radius. Axial shortening alone cannot diagnose locking.
@@ -313,6 +317,7 @@ def _axial_deck(tmp_path: Path, *, compression: bool = False) -> tuple[Path, Pat
     return sp, ep
 
 
+@pytest.mark.native
 @pytest.mark.skipif(not (OC_ROOT / "exec/starter_win64.exe").is_file(), reason="Native OpenCourant unavailable")
 @pytest.mark.parametrize("compression", [False, True], ids=["pull", "compression"])
 def test_native_tetra4(tmp_path: Path, compression: bool) -> None:
@@ -632,12 +637,14 @@ def test_rad_winding_and_part_union(tmp_path: Path, itetra4: int, mixed: bool) -
     assert Solver(m, SolverConfig(device="cpu")).block_states[-1][1].vol0.numpy()[0] > 0
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("flag", [1, 2, 3, 10, -1])
 def test_unsupported_itetra4(tmp_path: Path, flag: int) -> None:
     with pytest.raises(ValueError, match="Itetra4"):
         _read(tmp_path, itetra4=flag)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("elements, message", [
     ("/TETRA4/1/2\n71 5 6 8 9", "TETRA4"),
     ("/TETRA4/2\n71 5 6 8 9", "undefined part"),
@@ -655,6 +662,7 @@ def test_invalid_records(tmp_path: Path, elements: str, message: str) -> None:
         _read(tmp_path, elements, isolid=24)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("prefix, flag", [(" " * 60, 1), (_ints(0) + " " * 50, 2)])
 def test_packed_iframe_dn_preserves_itetra4(tmp_path: Path, prefix: str, flag: int) -> None:
     sp, ep = _axial_deck(tmp_path)
@@ -664,6 +672,7 @@ def test_packed_iframe_dn_preserves_itetra4(tmp_path: Path, prefix: str, flag: i
         load_rad(sp, ep)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("suffix", ["0".ljust(20) + "0 0 0 0 0 0 0", " 0 0".ljust(20) + "0 0 0 0 0"])
 def test_packed_extra_flags(tmp_path: Path, suffix: str) -> None:
     row = " " * 60 + f"{1:10d}{0:10d}" + suffix
@@ -674,6 +683,7 @@ def test_packed_extra_flags(tmp_path: Path, suffix: str) -> None:
         load_rad(sp)
 
 
+@pytest.mark.host
 def test_fixed_real_dn(tmp_path: Path) -> None:
     sp, ep = _axial_deck(tmp_path)
     text = sp.read_text()
@@ -714,6 +724,7 @@ def test_float32_property_narrowing(name: str, value: float) -> None:
         Solver(_solid(prop=SolidProperty(1, **{name: value})), SolverConfig(device="cpu", precision="float32"))
 
 
+@pytest.mark.host
 def test_python_guards(tmp_path: Path) -> None:
     config = SolverConfig(device="cpu")
     for prop in (Property(1), SolidProperty(1, itetra4=1), SolidProperty(1, q1_quad=-1),
@@ -809,6 +820,7 @@ def test_rad_units_and_parity(tmp_path: Path) -> None:
                     assert np.linalg.norm(actual - ref) / np.linalg.norm(ref) < 1e-11
 
 
+@pytest.mark.host
 def test_r2_cards_indented_free_and_underflow_and_h04(tmp_path: Path) -> None:
     from miniexp.io.rad.cards import _parse_mixed_row, _parse_node_line, _parse_row_floats, _parse_row_ints
 

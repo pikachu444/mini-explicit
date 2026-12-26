@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
@@ -48,27 +48,11 @@ def _det_scale(a: Any, b: Any, c: Any):
             + wp.abs(a[2]) * (wp.abs(b[0]*c[1]) + wp.abs(b[1]*c[0])))
 
 
-@functools.lru_cache(maxsize=32)
-def _build_tet4_kernels(
-    law_type: str, failure_type: Optional[str], prec: Precision
-) -> Dict[str, Any]:
-    f_t = prec.wp_float
-    vec3_t = prec.wp_vec3
-    mat33_t = prec.wp_mat33
+@functools.lru_cache(maxsize=2)
+def make_tet4_geometry(prec: Precision):
+    f_t, vec3_t = prec.wp_float, prec.wp_vec3
     det_tol = float(4 * np.finfo(prec.np_float).eps)
     ref_tol = float(4 * np.finfo(np.float64).eps)
-
-    mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
-    MatParams = mat_spec.param_struct
-    mat_g = mat_spec.tangent_shear
-    fail_spec = get_failure_spec(failure_type, prec)
-    FailParams = fail_spec.param_struct
-    fail_check = fail_spec.check_failure
-    n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
-    State = wp.types.vector(length=max(1, n_state), dtype=f_t)
-    Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
-
-    PropParams = _get_prop_struct(prec.name)
 
     @wp.func
     def compute_vol_and_b(
@@ -96,21 +80,7 @@ def _build_tet4_kernels(
             return f_t(-1.0), zero, zero, zero, zero
         return six_v / f_t(6.0), b0, b1, b2, b3
 
-    @wp.func
-    def reject_step(
-        e: wp.int32, eid: wp.int32, dt_old: f_t, status: wp.array(dtype=wp.int32),
-        state: wp.array2d(dtype=f_t), fail_state: wp.array2d(dtype=f_t),
-        old_state: State, old_damage: Damage,
-    ):
-        if dt_old > f_t(0.0):
-            for c in range(wp.static(n_state)):
-                state[e, c] = old_state[c]
-            for c in range(wp.static(n_fail)):
-                fail_state[e, c] = old_damage[c]
-        wp.atomic_max(status, 0, 1)
-        wp.atomic_min(status, 1, eid)
-
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def init_tet4_geom(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
@@ -135,7 +105,7 @@ def _build_tet4_kernels(
             return
         active[e] = 1
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def tet4_reassemble_active_mass(
         conn: wp.array2d(dtype=wp.int32),
         elem_mat_idx: wp.array(dtype=wp.int32),
@@ -153,7 +123,45 @@ def _build_tet4_kernels(
             wp.atomic_add(mass, conn[e, a], m_node)
             wp.atomic_add(node_elem_count, conn[e, a], 1)
 
-    @wp.kernel
+    return compute_vol_and_b, init_tet4_geom, tet4_reassemble_active_mass
+
+
+@functools.lru_cache(maxsize=32)
+def _build_tet4_kernels(
+    law_type: str, failure_type: Optional[str], prec: Precision
+) -> Dict[str, Any]:
+    f_t = prec.wp_float
+    vec3_t = prec.wp_vec3
+    mat33_t = prec.wp_mat33
+
+    mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
+    MatParams = mat_spec.param_struct
+    mat_g = mat_spec.tangent_shear
+    fail_spec = get_failure_spec(failure_type, prec)
+    FailParams = fail_spec.param_struct
+    fail_check = fail_spec.check_failure
+    n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
+    State = wp.types.vector(length=max(1, n_state), dtype=f_t)
+    Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
+
+    PropParams = _get_prop_struct(prec.name)
+    compute_vol_and_b, init_tet4_geom, tet4_reassemble_active_mass = make_tet4_geometry(prec)
+
+    @wp.func
+    def reject_step(
+        e: wp.int32, eid: wp.int32, dt_old: f_t, status: wp.array(dtype=wp.int32),
+        state: wp.array2d(dtype=f_t), fail_state: wp.array2d(dtype=f_t),
+        old_state: State, old_damage: Damage,
+    ):
+        if dt_old > f_t(0.0):
+            for c in range(wp.static(n_state)):
+                state[e, c] = old_state[c]
+            for c in range(wp.static(n_fail)):
+                fail_state[e, c] = old_damage[c]
+        wp.atomic_max(status, 0, 1)
+        wp.atomic_min(status, 1, eid)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def tet4_internal_forces(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),

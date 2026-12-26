@@ -426,6 +426,7 @@ def test_m3_johnson_cumulative_deletion(device: str, law: int) -> None:
             assert fields["damage"][0] == 1
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("failure", [JohnsonCookFailure(1, 1, D1=0.1),
                                       PlasticStrainFailure(1, 1, eps_p_max=0.1)])
 def test_m3_failure_compatibility(failure: FailureModel) -> None:
@@ -537,6 +538,7 @@ def _law36_step(
     return status, ep, vm, active, rate, block.aux_f.numpy()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("log_rate", [False, True])
 def test_m3_law36_coincident_knots(device: str, precision: str, log_rate: bool) -> None:
@@ -1041,6 +1043,7 @@ def test_m3_law36_softening_failure(device: str, terminal_zero: bool) -> None:
         conflict.validate()
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("mat", [
     JohnsonCookMaterial(1, "jc", 7800, E=200e9, A=200e6),
     CowperSymondsMaterial(1, "cs", 7800, E=200e9, A=200e6),
@@ -1111,6 +1114,7 @@ def _material_cards(keyword: str, rows: list[str]) -> str:
     return "\n".join(lines)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("keyword", [*_MATERIAL_ROWS, "PLAS_TAB", "COWPER"])
 @pytest.mark.parametrize("width", [0, 80])
 def test_m3_rad_materials(tmp_path: Path, keyword: str, width: int) -> None:
@@ -1141,6 +1145,7 @@ def test_m3_rad_materials(tmp_path: Path, keyword: str, width: int) -> None:
         assert (failure.D3, failure.D4, failure.eps0_dot, failure.eps_f_min) == (-1.5, .01, 2, .001)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("key,row,bad", [
     # A full ten-column integer can be packed against a twenty-column float.
     ("LAW44", 2, f"{5000:20g}{4:20g}{1:010d}{1:10d}"),
@@ -1187,6 +1192,7 @@ def test_m3_rad_rejected_field(tmp_path: Path, key: str, row: int, bad: str) -> 
         _read_cards(tmp_path, _material_cards(key, rows))
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("key,row,card", [
     ("LAW2", 0, f"{2e11:20g}{.3:20g}{0:10d}{2:10d}"),
     ("PLAS_ZERIL", 0, f"{2e11:20g}{.3:20g}{'':10}{2:10d}"),
@@ -1201,6 +1207,7 @@ def test_m3_rad_total_rate(tmp_path: Path, key: str, row: int, card: str) -> Non
         assert mat.P == 4 and mat.icc == 1
 
 
+@pytest.mark.host
 def test_m3_rad_zeril_filter(tmp_path: Path) -> None:
     rows = _MATERIAL_ROWS["PLAS_ZERIL"].copy()
     rows[1] = "2e8 1e9 1"
@@ -1218,6 +1225,7 @@ def test_m3_rad_zeril_filter(tmp_path: Path) -> None:
     assert _read_cards(tmp_path, _material_cards("PLAS_ZERIL", rows)).materials[1].C4 == .0003
 
 
+@pytest.mark.host
 def test_m3_rad_multirate_filter(tmp_path: Path) -> None:
     rows = ["2e11 0.3", "2 0", "0", "7 8", "1 1", "0 10"]
     cards = _material_cards("LAW36", rows) + "\n/FUNCT/8\ndynamic\n0 2e8\n0.1 3e8"
@@ -1225,6 +1233,7 @@ def test_m3_rad_multirate_filter(tmp_path: Path) -> None:
         _read_cards(tmp_path, cards)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("card,n", [
     ("2e8 0 0", 0), ("2e8 1e9", 1),
     (f"{2e8:20g}{0:20g}{0:20g}{0:20g}{3e8:20g}", 0),
@@ -1236,6 +1245,7 @@ def test_m3_rad_law44_exponent(tmp_path: Path, card: str, n: int) -> None:
     assert _read_cards(tmp_path, _material_cards("LAW44", rows)).materials[1].n == n
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("dt", [
     "1.000000000000000e-10", "1." + "0" * 17 + "e-10",
 ])
@@ -1246,6 +1256,7 @@ def test_m3_rad_long_exponents(tmp_path: Path, dt: str) -> None:
     assert (model.properties[1].q1_quad, model.properties[1].q2_lin) == (.15, .06)
 
 
+@pytest.mark.host
 def test_m3_rad_ambiguous_fields(tmp_path: Path) -> None:
     for literal in ("1.500000000000000e-01", "1.5000000000000000e-01", "1.50000000000000000000"):
         with pytest.raises(ValueError, match="Ambiguous"):
@@ -1274,6 +1285,8 @@ def test_m3_rad_ambiguous_fields(tmp_path: Path) -> None:
             _read_cards(tmp_path, _material_cards(law, rows))
 
 
+@pytest.mark.host
+@pytest.mark.slow
 def test_m3_r5_full_first_field_icc_sweep(tmp_path: Path) -> None:
     count = 0
     for law in ("LAW2", "LAW44"):
@@ -1321,6 +1334,7 @@ def test_m3_r5_full_first_field_icc_sweep(tmp_path: Path) -> None:
     assert _parse_id_list_lines([run], known={3, 4, 10000000002}) == [10000000002, 3, 4]
 
 
+@pytest.mark.host
 def test_m3_rad_explicit_float_layout() -> None:
     row = "10.300000000000000000".rjust(40)
     assert _parse_row_floats(row, 2, fixed_width=True) == [1., .3]
@@ -1334,6 +1348,8 @@ def test_m3_rad_explicit_float_layout() -> None:
         _parse_row_floats(f"{1.5:20g}{.08:22g}", 5)
 
 
+@pytest.mark.host
+@pytest.mark.slow
 def test_m3_partial_float_sweep() -> None:
     first = ("0", "1", "2", "5000", "200000000", "-2", "+3", ".4", "0.8", "-0.5", "2D+08", "3.1E-07")
     accepted = rejected = 0
@@ -1356,6 +1372,8 @@ def test_m3_partial_float_sweep() -> None:
     print(f"[M3 partial floats] correct={accepted} rejected={rejected} silent=0")
 
 
+@pytest.mark.host
+@pytest.mark.slow
 def test_m3_partial_icc_sweep(tmp_path: Path) -> None:
     trailing = omitted = 0
     for law in ("LAW2", "LAW44"):
@@ -1381,6 +1399,8 @@ def test_m3_partial_icc_sweep(tmp_path: Path) -> None:
     print(f"[M3 partial ICC] trailing={trailing} omitted_C={omitted} accepted=0")
 
 
+@pytest.mark.host
+@pytest.mark.slow
 def test_m3_packed_float_sweep() -> None:
     left = ("0", "1", "20", "5000", "200000000", "-2", "+3", ".4", "0.8", "-0.5",
             "1.25", "2D+08", "3.1E-07", "-1.5000000000000e-05")
@@ -1407,6 +1427,8 @@ def test_m3_packed_float_sweep() -> None:
     print(f"[M3 packed floats] correct={accepted} rejected={rejected} silent=0")
 
 
+@pytest.mark.host
+@pytest.mark.slow
 def test_m3_invalid_packed_icc_sweep(tmp_path: Path) -> None:
     rejected = 0
     for law in ("LAW2", "LAW44"):
@@ -1423,6 +1445,7 @@ def test_m3_invalid_packed_icc_sweep(tmp_path: Path) -> None:
     print(f"[M3 invalid ICC] rejected={rejected} accepted=0")
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("card", [
     "/PART/12345678901\npart\n1 1", "/PROP/SOLID/12345678901\nprop\n24 2",
     "/MAT/LAW1/12345678901\nsteel\n7800\n2e11 .3", "/FUNCT/12345678901\nf\n0 1\n1 2",
@@ -1433,6 +1456,7 @@ def test_m3_rad_id_range(tmp_path: Path, card: str) -> None:
         _read_cards(tmp_path, card)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("part,material,prop", [(2**31, 1, 1), (1, 2**31, 1), (1, 1, 2**31)])
 def test_m3_block_id_range(part: int, material: int, prop: int) -> None:
     model = Model()
@@ -1444,6 +1468,7 @@ def test_m3_block_id_range(part: int, material: int, prop: int) -> None:
         model.build_element_blocks()
 
 
+@pytest.mark.host
 def test_m3_rad_nodes_and_group_ids(tmp_path: Path) -> None:
     xyz = (-1.5e-5, -2.5e-5, -3.5e-5)
     for digits in (12, 13):
@@ -1468,6 +1493,7 @@ def test_m3_rad_nodes_and_group_ids(tmp_path: Path) -> None:
         _read_cards(tmp_path, "/NODE\n2345678901 1 2 3\n12345678901 4 5 6\n" + packed_group)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("body,message", [
     ("/FUNCT/7\ncurve\n0 1\n0 2", "/FUNCT"),
     ("/FUNCT/7\ncurve\n1 1\n0 2", "/FUNCT"),
@@ -1480,17 +1506,20 @@ def test_m3_rad_invalid_starter(tmp_path: Path, body: str, message: str) -> None
         _read_cards(tmp_path, body)
 
 
+@pytest.mark.host
 def test_m3_rad_post_engine_end(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Unexpected keyword after /END"):
         _read_cards(tmp_path, "", "0.8\n/end\n/PRINT/10")
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("key", _MATERIAL_ROWS)
 def test_m3_rad_extra_card(tmp_path: Path, key: str) -> None:
     with pytest.raises(ValueError, match=key):
         _read_cards(tmp_path, _material_cards(key, [*_MATERIAL_ROWS[key], "", "1"]))
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("key,gap", [("LAW44", ""), ("PLAS_ZERIL", " " * 10)])
 def test_m3_rad_elastic_pair(tmp_path: Path, key: str, gap: str) -> None:
     rows = _MATERIAL_ROWS[key].copy()
@@ -1502,6 +1531,7 @@ def test_m3_rad_elastic_pair(tmp_path: Path, key: str, gap: str) -> None:
     assert _read_cards(tmp_path, _material_cards(key, rows)).materials[1].nu == 0
 
 
+@pytest.mark.host
 def test_m3_mixed_row() -> None:
     specs = [("f", 20), ("f", 20), ("blank", 10), ("i", 10)]
     assert list(map(type, _parse_mixed_row(" ", specs))) == [float, float, int]
@@ -1510,6 +1540,7 @@ def test_m3_mixed_row() -> None:
         _parse_mixed_row(f"{1:20g}{0.3:20g}{1:10d}", specs)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("card", [
     f"{0:010d}{1:010d}", f"{0:010d}{1:010d}".ljust(79), f"{24:10d}{0:10d}{2:010d}",
     "         12".ljust(80), "         12".ljust(100), "1 2 0 0 0 0 0 0 0.1",
@@ -1520,6 +1551,7 @@ def test_m3_r3_invalid_solid(tmp_path: Path, card: str) -> None:
         _read_cards(tmp_path, "/PROP/SOLID/1\nsolid\n" + card)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("card,isolid", [
     (f"{24:10d}{2:010d}", 24), ("24 2".ljust(80), 24), ("1 2 0 0 0 0 0 0 0.0", 1),
 ])
@@ -1532,6 +1564,7 @@ def test_m3_r3_valid_solid(tmp_path: Path, card: str, isolid: int, viscosity: st
     assert (prop.isolid, prop.q1_quad, prop.q2_lin, prop.hg_visc) == (isolid, 1.5, qb, .05)
 
 
+@pytest.mark.host
 def test_m3_r3_dt_and_orphans(tmp_path: Path) -> None:
     for dt in ("0.800000000000000000000 0.0", "8.00000000000000000e-01",
                "   0.8   0.0"):
@@ -1619,6 +1652,7 @@ def _native_pull_deck(tmp_path: Path, law: str) -> tuple[Path, Path]:
     return sp, ep
 
 
+@pytest.mark.native
 @pytest.mark.skipif(
     not all((OC_ROOT / "exec" / f"{tool}_win64.exe").is_file()
             for tool in ("starter", "engine", "th_to_csv", "anim_to_vtk")),

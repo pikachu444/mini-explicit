@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -83,6 +84,7 @@ class _TipSink:
         return None, None
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("prec", ["float64", "float32"])
 def test_m6_cantilever_deflection_and_frequency(device: str, prec: str) -> None:
     """Dynamic step-loaded cantilever plate matches Euler-Bernoulli static deflection and f1 (< 5%)."""
@@ -214,6 +216,7 @@ def test_m6_membrane_patch_test_plane_stress(device: str) -> None:
             assert np.linalg.norm(f_int[4]) < 1e-6 * abs(tau_exp) * 0.01
 
 
+@pytest.mark.slow
 def test_m6_elastoplastic_bending_law2(device: str) -> None:
     """LAW2 cantilever bending with n_ipts=5 yields outer fibers before midplane with energy balance."""
     L, W, t = 0.20, 0.04, 0.01
@@ -588,6 +591,8 @@ def test_m6_rad_unit_invariance_and_fail_fast(tmp_path: Path) -> None:
     assert abs(p_vals[0] - p_vals[1]) / max(abs(p_vals[1]), 1.0) < 1e-6
 
 
+@pytest.mark.native
+@pytest.mark.slow
 @pytest.mark.skipif(
     not (OC_ROOT / "exec" / "starter_win64.exe").exists()
     or not (OC_ROOT / "exec" / "engine_win64.exe").exists(),
@@ -595,12 +600,30 @@ def test_m6_rad_unit_invariance_and_fail_fast(tmp_path: Path) -> None:
 )
 def test_m6_shell4_opencourant_crosscheck(tmp_path: Path) -> None:
     """Compare identical /SHELL + /PROP/SHELL (Ishell=1) drop-shock cantilever against OpenCourant (< 5%)."""
-    _native_shell_comparison(tmp_path)
+    _native_shell_comparison(_run_native_shell(tmp_path))
 
 
-def _native_shell_comparison(tmp_path: Path, *, ishell: int = 1, triangles: bool = False,
-                             device: str = "cpu", precision: str = "float64",
-                             cylindrical: bool = False) -> None:
+@dataclass(frozen=True)
+class _NativeShell:
+    starter: Path
+    engine: Path
+    tip: tuple[int, ...]
+    formulation: int
+    triangles: bool
+    cylindrical: bool
+    nu: float
+    damping: float | None
+    time: float
+    anim_time: float
+    initial_energy: float
+    internal_energy: float
+    kinetic_energy: float
+    hourglass_energy: float
+    tip_z: float
+
+
+def _run_native_shell(tmp_path: Path, *, ishell: int = 1, triangles: bool = False,
+                      cylindrical: bool = False) -> _NativeShell:
     L, W, t = 0.20, 0.04, 0.01
     nx, ny = 10, 2
     t_end = 1.5e-3
@@ -677,6 +700,7 @@ def _native_shell_comparison(tmp_path: Path, *, ishell: int = 1, triangles: bool
     for label, value in ((flag, formulation), ("NUMBER OF INTEGRATION POINTS", 5)):
         line = next(row for row in report if row.strip().startswith(label) and "=" in row)
         assert int(line.split("=")[-1]) == value
+    native_dn = None
     if ishell == 24:
         line = next(row for row in report if row.strip().startswith("SHELL NUMERICAL DAMPING"))
         native_dn = float(line.split("=")[-1])
@@ -718,28 +742,41 @@ def _native_shell_comparison(tmp_path: Path, *, ishell: int = 1, triangles: bool
     oc_tip_z = float(np.mean(p1[np.abs(p0[:, 0] - L) < 1e-6, 2]))
     assert abs(oc_clamp_z) < 1e-12
 
-    m_me = load_rad(sp, ep)
-    if ishell == 24:
+    assert abs(anim_t - t_end) < 2 * float(rows[-1]["TIME STEP"])
+    return _NativeShell(
+        starter=sp, engine=ep, tip=tuple(map(int, tip)), formulation=formulation,
+        triangles=triangles, cylindrical=cylindrical, nu=nu, damping=native_dn,
+        time=oc_t, anim_time=anim_t, initial_energy=oc_e0,
+        internal_energy=oc_ie, kinetic_energy=oc_ke_tot,
+        hourglass_energy=float(rows[-1]["HOURGLASS ENERGY"]), tip_z=oc_tip_z,
+    )
+
+
+def _native_shell_comparison(ref: _NativeShell, *, device: str = "cpu", precision: str = "float64") -> None:
+    # Only the native reference is shared. Each comparison mutates its own model's stop time.
+    m_me = load_rad(ref.starter, ref.engine)
+    if ref.formulation == 24:
         prop = m_me.properties[1]
-        assert (prop.hm, prop.hf, prop.hr) == pytest.approx((native_dn,)*3)
+        assert (prop.hm, prop.hf, prop.hr) == pytest.approx((ref.damping,)*3)
     assert m_me.output is not None
-    m_me.output.t_end = oc_t
+    m_me.output.t_end = ref.time
     r_me = Solver(m_me, SolverConfig(device=device, precision=precision)).run()
     assert r_me.status_code == STATUS_OK
     me_rec = r_me.energy_history.records[-1]
     # T01 sampling stops before the last animation frame. Compare like times.
-    assert abs(anim_t - t_end) < 2 * float(rows[-1]["TIME STEP"])
-    m_me.output.t_end = anim_t
+    m_me.output.t_end = ref.anim_time
     r_tip = Solver(m_me, SolverConfig(device=device, precision=precision)).run()
     assert r_tip.status_code == STATUS_OK
-    me_tip_z = float(np.mean(r_tip.x[tip, 2]))
+    me_tip_z = float(np.mean(r_tip.x[ref.tip, 2]))
 
+    oc_e0, oc_ie, oc_ke_tot = ref.initial_energy, ref.internal_energy, ref.kinetic_energy
+    oc_tip_z, oc_hg = ref.tip_z, ref.hourglass_energy
     ie_rel = abs(me_rec.internal_energy - oc_ie) / max(abs(oc_ie), 1e-12)
     ke_e0_rel = abs(me_rec.kinetic_energy - oc_ke_tot) / max(abs(oc_e0), 1e-12)
     z_rel = abs(me_tip_z - oc_tip_z) / max(abs(oc_tip_z), 1e-12)
-    oc_hg = float(rows[-1]["HOURGLASS ENERGY"])
     print(
-        f"[OpenCourant {'SH3N' if triangles else 'SHELL'} {formulation} {device}/{precision} nu={nu}] t={oc_t:.8e} anim={anim_t:.8e} "
+        f"[OpenCourant {'SH3N' if ref.triangles else 'SHELL'} {ref.formulation} "
+        f"{device}/{precision} nu={ref.nu}] t={ref.time:.8e} anim={ref.anim_time:.8e} "
         f"HG(OC,ME)=({oc_hg:.8e},{me_rec.hourglass_energy:.8e}) "
         f"OC: IE={oc_ie:.6f} KE_tot={oc_ke_tot:.6f} tip_z={oc_tip_z:.6e} | "
         f"ME: IE={me_rec.internal_energy:.6f} KE_tot={me_rec.kinetic_energy:.6f} tip_z={me_tip_z:.6e} | "
@@ -748,9 +785,9 @@ def _native_shell_comparison(tmp_path: Path, *, ishell: int = 1, triangles: bool
     assert ie_rel < 0.05
     assert ke_e0_rel < 0.05
     assert z_rel < 0.05
-    if ishell == 24:
+    if ref.formulation == 24:
         assert abs(oc_hg) < 0.01 * oc_ie
-        if cylindrical:
+        if ref.cylindrical:
             assert abs(me_rec.hourglass_energy) < 0.01 * me_rec.internal_energy
         else:
             # CZFINTN writes TESY into EVIS(8,part). Native global HG is zero

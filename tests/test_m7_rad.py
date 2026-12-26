@@ -100,6 +100,7 @@ def _read(tmp_path: Path, deck: str) -> Model:
         path.unlink()
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("source,work", [
     (SI, SI), ("Mg mm s", "Mg mm s"), ("g mm ms", "g mm ms"),
     (SI, "Mg mm s"), (SI, "g mm ms"), ("g mm ms", SI),
@@ -211,6 +212,7 @@ coupon
                 Solver(override, SolverConfig(device=device, precision=precision))
 
 
+@pytest.mark.host
 def test_law43_python_failure_uses_only_first_terminal_zero() -> None:
     from miniexp import PlasticStrainFailure
 
@@ -228,6 +230,7 @@ def test_law43_python_failure_uses_only_first_terminal_zero() -> None:
         model._resolve_material_failure(mat)
 
 
+@pytest.mark.host
 def test_failure_and_automatic_ply_positions(tmp_path: Path) -> None:
     deck = (_starter().replace("1 0 0 0 0 1 0", "1 0 0 0 0 0 0")
             .replace("15 0.001 -0.001 25", "15 0.001 0 25")
@@ -241,6 +244,7 @@ def test_failure_and_automatic_ply_positions(tmp_path: Path) -> None:
     np.testing.assert_allclose(points[:, 1], [.001, .002])
 
 
+@pytest.mark.host
 def test_native_single_ply_is_membrane_only(tmp_path: Path) -> None:
     deck = _starter().replace("6 0 0.003 0 0 1", "1 0 0.003 0 0 1")
     deck = deck.replace("0 45 -45 -45 45\n0\n", "0\n")
@@ -249,6 +253,7 @@ def test_native_single_ply_is_membrane_only(tmp_path: Path) -> None:
     np.testing.assert_allclose(prop.section_points(), [[0, .003, 1, 0]])
 
 
+@pytest.mark.host
 def test_type11_rejects_hill_even_with_matching_ply_and_part_ids(tmp_path: Path) -> None:
     # IGMAT in hm_read_prop11.F activates composite membrane viscosity.
     deck = (_starter().replace(" 25 1 1\n", " 43 1 1\n")
@@ -258,6 +263,7 @@ def test_type11_rejects_hill_even_with_matching_ply_and_part_ids(tmp_path: Path)
         _read(tmp_path, deck)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("valid,invalid", [
     ("600000000 0.02 0.25 0 400000000", "600000000 0.02 0.25 .1 400000000"),
     ("0 0\n1.6 1.2 1.8 1", "1 .1\n1.6 1.2 1.8 1"),  # LAW32 rate
@@ -296,6 +302,7 @@ def test_reject_unsupported_or_inconsistent_cards(tmp_path: Path, valid: str, in
         _read(tmp_path, deck.replace(f"\n{valid}\n", f"\n{invalid}\n", 1))
 
 
+@pytest.mark.host
 def test_fixed_reserved_column_cannot_be_consumed_as_data(tmp_path: Path) -> None:
     deck = _starter(fixed=True)
     reserved = f"{7:10}{'':10}{1:20}{0:20}"
@@ -304,6 +311,7 @@ def test_fixed_reserved_column_cannot_be_consumed_as_data(tmp_path: Path) -> Non
         _read(tmp_path, deck.replace(reserved, f"{7:10}{1:10}{1:20}{0:20}"))
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("element,nodes", [("hex8", 8), ("tet4", 4)])
 @pytest.mark.parametrize("mid", [32, 43, 25])
 def test_shell_laws_reject_solids(tmp_path: Path, element: str, nodes: int, mid: int) -> None:
@@ -319,6 +327,7 @@ def test_shell_laws_reject_solids(tmp_path: Path, element: str, nodes: int, mid:
         model.validate()
 
 
+@pytest.mark.host
 def test_ir_rejects_nonphysical_inputs(tmp_path: Path) -> None:
     model = _read(tmp_path, _starter())
     for mid, changes in [

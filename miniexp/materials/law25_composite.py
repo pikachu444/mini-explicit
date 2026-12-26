@@ -48,7 +48,7 @@ from miniexp.materials.base import MaterialLawSpec, midpoint_work
 from miniexp.model import CompositeFailure, CompositeShellMaterial
 from miniexp.precision import Precision
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 def _check_precision(prec: Precision, *values: float) -> None:

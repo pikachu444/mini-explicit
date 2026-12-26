@@ -11,7 +11,7 @@ from typing import Any
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.precision import Precision
 

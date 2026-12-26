@@ -178,6 +178,7 @@ def test_m0_constant_force_work_and_momentum_ownership(device: str) -> None:
     assert abs(rec.external_work - 2.0 * 0.3125) < 1e-12
 
 
+@pytest.mark.slow
 def test_m0_large_f32_diagnostic_reduction(device: str) -> None:
     """Astra M0-07 regression: float64 diagnostic accumulators stay accurate in float32."""
     n = 100_000
@@ -314,6 +315,7 @@ def test_m0_cli_status_exit_codes(tmp_path: Path) -> None:
     assert len(pvd_ds) == 2
 
 
+@pytest.mark.host
 def test_m0_precision_env_switch() -> None:
     env = os.environ.copy()
     env["MINIEXP_PRECISION"] = "float32"

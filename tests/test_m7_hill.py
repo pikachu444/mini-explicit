@@ -23,7 +23,7 @@ from miniexp.precision import get_precision
 from miniexp.resources import estimate_model_memory
 from test_m65_advanced_shells import _evaluate
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 PRECISIONS = pytest.mark.parametrize("prec", ["float64", "float32"])
 LAWS = pytest.mark.parametrize("law", [32, 43])
@@ -96,6 +96,7 @@ def _free_lateral_edges(sol, x, b, axial: float) -> tuple[np.ndarray, np.ndarray
     return stress, plastic
 
 
+@pytest.mark.slow
 @PRECISIONS
 @LAWS
 @pytest.mark.parametrize("iyield", [0, 1])
@@ -325,7 +326,11 @@ def _float32_shear_probe():
     spec = get_material_spec("law43_hill_tab", get_precision("float32"))
     Params, update = spec.param_struct, spec.update_stress
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(
+        module="unique",
+        enable_backward=False,
+        module_options={"fuse_fp": False, "enable_backward": False},
+    )
     def probe(params: wp.array(dtype=Params), state: wp.array2d(dtype=wp.float32),
               data: wp.array(dtype=wp.float32), meta: wp.array(dtype=wp.int32),
               axial: wp.float32, result: wp.array(dtype=wp.float32)):

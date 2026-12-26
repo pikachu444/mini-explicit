@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -49,6 +50,7 @@ def _imports_in_file(path: Path) -> List[str]:
     return found
 
 
+@pytest.mark.host
 def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     """Enforce AGENTS.md §2 dependency order via AST inspection."""
     model_dir = REPO_ROOT / "miniexp" / "model"
@@ -80,6 +82,7 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     assert res_imports is not None
 
 
+@pytest.mark.host
 def test_phase_c_warp_free_import_guard() -> None:
     """Verify miniexp.model and miniexp.resources estimator import cleanly without Warp."""
     code = (
@@ -153,6 +156,7 @@ def test_phase_c_handler_stateless_and_rot_bc_rejected() -> None:
         Solver(m_rot, SolverConfig(device="cpu"))
 
 
+@pytest.mark.host
 def test_phase_c_resource_planning_no_silent_downgrade() -> None:
     """Verify byte scaling, GPU->CPU fallback preserving precision, and explicit OOM errors."""
     m = Model("res_test")
@@ -319,52 +323,27 @@ def test_phase_c_commercial_unit_invariance(tmp_path: Path) -> None:
             assert abs(cur[5] - ref[5]) <= 1e-11 * max(1.0, abs(ref[5]))
 
 
-def _is_warp_decorator(dec: ast.expr) -> bool:
-    target = dec.func if isinstance(dec, ast.Call) else dec
-    return (
-        isinstance(target, ast.Attribute)
-        and isinstance(target.value, ast.Name)
-        and target.value.id == "wp"
-        and target.attr in ("kernel", "func", "struct")
-    )
+def _assert_forward_options(node: ast.expr, location: str) -> None:
+    assert isinstance(node, ast.Dict), f"{location} needs explicit Warp options"
+    options = ast.literal_eval(node)
+    for key in ("fuse_fp", "enable_backward"):
+        assert options.get(key) is False, f"{location} must set {key}=False"
 
 
-def _has_fuse_fp_false(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
-            continue
-        call = node.value
-        if (
-            isinstance(call.func, ast.Attribute)
-            and isinstance(call.func.value, ast.Name)
-            and call.func.value.id == "wp"
-            and call.func.attr == "set_module_options"
-            and call.args
-            and isinstance(call.args[0], ast.Dict)
-        ):
-            d = call.args[0]
-            for k, v in zip(d.keys, d.values):
-                if (
-                    isinstance(k, ast.Constant)
-                    and k.value == "fuse_fp"
-                    and isinstance(v, ast.Constant)
-                    and v.value is False
-                ):
-                    return True
-    return False
-
-
+@pytest.mark.host
 def test_warp_module_conventions() -> None:
-    """Enforce AGENTS.md §3: no future annotations and fuse_fp=False in all Warp modules."""
+    """Guard shared modules and the separate options of each unique module."""
     warp_modules: List[Path] = []
-    for py in sorted((REPO_ROOT / "miniexp").rglob("*.py")):
+    for py in sorted(p for root in ("miniexp", "tests") for p in (REPO_ROOT / root).rglob("*.py")):
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-        has_warp_def = any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and any(_is_warp_decorator(d) for d in node.decorator_list)
+        rel = py.relative_to(REPO_ROOT).as_posix()
+        decorators = [
+            (node, dec, ast.unparse(dec.func if isinstance(dec, ast.Call) else dec))
             for node in ast.walk(tree)
-        )
-        if not has_warp_def:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            for dec in node.decorator_list
+        ]
+        if not any(name in ("wp.kernel", "wp.func", "wp.struct") for _, _, name in decorators):
             continue
         warp_modules.append(py)
         has_future_annotations = any(
@@ -373,10 +352,33 @@ def test_warp_module_conventions() -> None:
             and any(alias.name == "annotations" for alias in node.names)
             for node in tree.body
         )
-        rel = py.relative_to(REPO_ROOT).as_posix()
         assert not has_future_annotations, f"{rel} must not use 'from __future__ import annotations'"
-        assert _has_fuse_fp_false(tree), f"{rel} must call wp.set_module_options({{'fuse_fp': False}})"
-    assert len(warp_modules) >= 14, f"Expected >= 14 Warp modules, found {len(warp_modules)}"
+        calls = [
+            node.value for node in tree.body
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "wp.set_module_options"
+        ]
+        assert calls, f"{rel} must call wp.set_module_options at module scope"
+        for call in calls:
+            assert call.args, f"{rel} needs explicit module options"
+            _assert_forward_options(call.args[0], rel)
+        for node, dec, name in decorators:
+            if name != "wp.kernel":
+                continue
+            loc = f"{rel}:{dec.lineno}"
+            assert isinstance(dec, ast.Call), f"{loc} needs kernel options"
+            kw = {arg.arg: arg.value for arg in dec.keywords}
+            backward = kw.get("enable_backward")
+            assert isinstance(backward, ast.Constant) and backward.value is False, loc
+            module = kw.get("module")
+            unique = isinstance(module, ast.Constant) and module.value == "unique"
+            if node not in tree.body:
+                assert unique, f"{loc} must use a unique module for a kernel closure"
+            if unique:
+                assert "module_options" in kw, f"{loc} needs explicit unique module options"
+                _assert_forward_options(kw["module_options"], loc)
+    sources = [p for p in warp_modules if p.is_relative_to(REPO_ROOT / "miniexp")]
+    assert len(sources) >= 14, f"Expected >= 14 Warp source modules, found {len(sources)}"
 
     # Host-only modules must stay free of @wp.* decorators so host edits never invalidate CUDA PTX cache.
     host_only = (
@@ -392,6 +394,69 @@ def test_warp_module_conventions() -> None:
         assert rel not in warp_rels, f"Host-only module {rel} must not contain @wp.* decorators"
 
 
+@pytest.mark.host
+def test_warp_cache_denied_probe_falls_back_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An existing version directory may deny file creation even if mkdir succeeds."""
+    import conftest
+
+    version_dir = tmp_path / ".warp_cache" / conftest.wp.config.version
+    version_dir.mkdir(parents=True)
+    monkeypatch.setattr(conftest, "__file__", str(tmp_path / "tests" / "conftest.py"))
+    monkeypatch.delenv("WARP_CACHE_PATH", raising=False)
+    attempts: list[Path] = []
+
+    def deny_probe(path: str | Path, *args: object, **kwargs: object) -> int:
+        attempts.append(Path(path).parent)
+        assert len(attempts) == 1, "cache probe retried after PermissionError"
+        raise PermissionError("cache is read-only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", deny_probe)
+        conftest._configure_warp_cache()
+    assert attempts == [version_dir]
+    assert "WARP_CACHE_PATH" not in os.environ
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("family", ["hex8", "tet4", "shell4", "qeph", "tri3"])
+def test_unique_element_modules(device: str, precision: str, family: str) -> None:
+    """Load real specializations and verify that geometry and mass are shared."""
+    import warp as wp
+
+    from miniexp.elements._hex8_kernels import _build_hex8_kernels
+    from miniexp.elements._shell4_kernels import _build_shell4_kernels
+    from miniexp.elements._shell4_qeph_kernels import _build_shell4_qeph_kernels
+    from miniexp.elements._tet4_kernels import _build_tet4_kernels
+    from miniexp.elements._tri3_kernels import _build_tri3_kernels
+    from miniexp.precision import get_precision
+
+    factory = {
+        "hex8": _build_hex8_kernels,
+        "tet4": _build_tet4_kernels,
+        "shell4": _build_shell4_kernels,
+        "qeph": _build_shell4_qeph_kernels,
+        "tri3": _build_tri3_kernels,
+    }[family]
+    prec = get_precision(precision)
+    args = (2, prec) if family == "tri3" else (prec,)
+    elastic = factory("law01_elastic", None, *args)
+    plastic = factory("law02_johnson_cook", "fail_plastic_strain", *args)
+    for name in ("init_geom", "reassemble_active_mass"):
+        assert elastic[name] is plastic[name], name
+    assert elastic["internal_forces"].module is not plastic["internal_forces"].module
+    for name, kernel in (
+        ("init_geom", elastic["init_geom"]),
+        ("reassemble_active_mass", elastic["reassemble_active_mass"]),
+        ("elastic internal_forces", elastic["internal_forces"]),
+        ("plastic with failure internal_forces", plastic["internal_forces"]),
+    ):
+        wp.load_module(module=kernel.module, device=device)
+        assert kernel.module.options["fuse_fp"] is False, name
+        assert kernel.module.options["enable_backward"] is False, name
+        assert kernel.options["enable_backward"] is False, name
+
+
+@pytest.mark.host
 def test_manual_html_in_sync(tmp_path: Path) -> None:
     """Verify committed docs/manual.html matches fresh output of docs/build_manual.py."""
     script_path = REPO_ROOT / "docs" / "build_manual.py"
@@ -405,6 +470,7 @@ def test_manual_html_in_sync(tmp_path: Path) -> None:
     assert generated == committed, "docs/manual.html is out of sync; run docs/build_manual.py"
 
 
+@pytest.mark.host
 def test_memory_estimator_fail_fast_and_parity() -> None:
     """Verify unknown law/failure raise KeyError and default estimator matches handlers."""
     from miniexp.model.entities import ElementBlock
@@ -491,6 +557,7 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
             handler.estimate_block_bytes(bad_fail, get_precision("float64"))
 
 
+@pytest.mark.host
 def test_state_col_tables_match_registries() -> None:
     """Verify IR state-column tables stay in exact sync with material/failure specs."""
     from miniexp.materials import MATERIAL_FACTORIES, get_material_spec
@@ -548,6 +615,7 @@ def test_material_aux_bytes_estimate_covers_packed_buffers() -> None:
             assert est >= actual, f"{mat.law_type}/{prec_name}: est={est} < actual={actual}"
 
 
+@pytest.mark.host
 def test_element_registry_import_failure_does_not_stick(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _LOADED_DEFAULTS stays False if default handler loading fails mid-way.
 

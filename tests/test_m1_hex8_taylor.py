@@ -344,6 +344,7 @@ def test_m1_mixed_law1_law2_vtu_alignment(device: str, tmp_path: Path) -> None:
     assert r.cell_fields["von_mises"].shape == (2,)
 
 
+@pytest.mark.slow
 def test_m1_hex8_elastic_wave_speed(device: str) -> None:
     """Slender elastic bar impact: stress wavefront matches c0 = sqrt(E/rho) within 2%."""
     E = 200.0e9
@@ -554,6 +555,7 @@ def test_m1_rwall_dissipation_and_impulse(device: str) -> None:
     assert abs(rec32.energy_balance_ratio - 1.0) < 1e-5
 
 
+@pytest.mark.slow
 def test_m1_taylor_bar_copper(device: str) -> None:
     """1,296-elem rigid-wall Taylor bar regression against native OpenCourant Isolid=24.
 
@@ -598,6 +600,7 @@ def test_m1_taylor_bar_copper(device: str) -> None:
     assert abs(dR_mm - 5.483) / 5.483 < 0.02
 
 
+@pytest.mark.slow
 def test_m1_taylor_bar_abaqus_2700_reference() -> None:
     """Abaqus 1.3.10-matched 2,700-elem Taylor bar (implementation regression + honest diff).
 
@@ -655,6 +658,7 @@ def test_m1_taylor_bar_abaqus_2700_reference() -> None:
     assert 5.20 <= dR_global_mm <= 5.35
 
 
+@pytest.mark.slow
 def test_m1_taylor_bar_cpu_gpu_parity() -> None:
     """Verify CPU and CUDA GPU agree on full 1,296-element 80 us Taylor bar (float64)."""
     m_cpu = build_taylor_bar_model(n_radial=3, n_arc=3, n_axial=48, t_end=8.0e-5)

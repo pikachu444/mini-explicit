@@ -246,6 +246,7 @@ def test_m5_law42_finite_rotation_objectivity(device: str) -> None:
     np.testing.assert_allclose(sig_rot, R_tot @ sig_ref @ R_tot.T, rtol=1e-10, atol=1e-4)
 
 
+@pytest.mark.host
 def test_m5_law42_rad_parser_units_and_fail_fast(tmp_path: Path) -> None:
     """Validate /MAT/LAW42 and /MAT/OGDEN parsing, unit scaling, and fail-fast rejections."""
     sp, ep = tmp_path / "r_0000.rad", tmp_path / "r_0001.rad"
@@ -294,6 +295,7 @@ def test_m5_law42_rad_parser_units_and_fail_fast(tmp_path: Path) -> None:
         Solver(m_fail, SolverConfig(device="cpu"))
 
 
+@pytest.mark.native
 @pytest.mark.skipif(not OC_AVAILABLE, reason="Native OpenCourant binaries not found")
 def test_m5_native_opencourant_law42_ogden(tmp_path: Path) -> None:
     """Cross-check miniexp LAW42 Mooney-Rivlin/Ogden cube tension against native OpenCourant."""

@@ -23,6 +23,7 @@ from miniexp.io.rad import _parse_row_floats, _parse_row_ints, load_rad
 OC_ROOT = Path(r"C:\SourceCodes\.tools\opencourant-20261011\win64\OpenCourant")
 
 
+@pytest.mark.host
 def test_m2_rad_parser_keywords(tmp_path: Path) -> None:
     """Test /MAT/LAW1, /GRNOD/PART, /BCS, /INIVEL, /RWALL/PLANE friction, and engine cards."""
     starter = tmp_path / "unit_0000.rad"
@@ -105,6 +106,7 @@ fric_wall
     assert len(model.initial_velocities[0].node_indices) == 8
 
 
+@pytest.mark.host
 def test_m2_rad_adversarial_parsing(tmp_path: Path) -> None:
     """Astra M2 blocker regressions: packed fixed-width, whitespace ints, fractional IDs, unsupported opts."""
     # Packed 20-char adjacent fields with no whitespace separator
@@ -144,6 +146,7 @@ def test_m2_rad_adversarial_parsing(tmp_path: Path) -> None:
         load_rad(bad_iv)
 
 
+@pytest.mark.host
 def test_m2_rad_begin_units_strict(tmp_path: Path) -> None:
     """Commercial OpenRadioss/LS-DYNA /BEGIN unit policy: accept consistent & convertible, reject ambiguous/invalid."""
     base_body = "/NODE\n1 0 0 0\n/END\n"
@@ -194,6 +197,7 @@ def test_m2_rad_begin_units_strict(tmp_path: Path) -> None:
             load_rad(p)
 
 
+@pytest.mark.host
 def test_m2_rad_strict_prop_bcs_and_engine(tmp_path: Path) -> None:
     """R02 regression: reject unsupported /PROP/SOLID flags, /BCS rot DOFs, and engine cards."""
     def _write_deck(prop_lines: str, bcs_line: str = "   100 000         0         1", eng_text: str = "") -> tuple[Path, Path]:
@@ -285,6 +289,7 @@ def test_m2_rad_strict_prop_bcs_and_engine(tmp_path: Path) -> None:
             load_rad(sp, ep)
 
 
+@pytest.mark.slow
 def test_m2_taylor_bar_rad_matches_m1(device: str, tmp_path: Path) -> None:
     """Taylor bar loaded from standard .rad (in tmp_path) matches M1 Python model identically."""
     sp, ep = write_taylor_bar_rad(tmp_path)
@@ -325,6 +330,8 @@ def test_m2_taylor_bar_rad_matches_m1(device: str, tmp_path: Path) -> None:
     assert ep_rel < 1e-10
 
 
+@pytest.mark.native
+@pytest.mark.slow
 @pytest.mark.skipif(
     not (OC_ROOT / "exec" / "starter_win64.exe").exists(),
     reason="OpenCourant binary unavailable",

@@ -32,7 +32,7 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.materials.law25_composite import make_composite_failure_spec
 from miniexp.model import FailureModel, JohnsonCookFailure, PlasticStrainFailure

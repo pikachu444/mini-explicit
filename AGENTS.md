@@ -41,7 +41,8 @@ Lower layers must never import higher layers.
 ## 3. Warp Kernel & Numerical Invariants
 
 - **NEVER use `from __future__ import annotations`** in any module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` (breaks Warp closure resolution).
-- **Disable FMA contraction (`wp.set_module_options({"fuse_fp": False})`)** at module level in every module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` to prevent CPU/CUDA FMA divergence (enforced by AST tests in `tests/test_phase_c_infra.py`).
+- **Warp compilation** — Every module defining `@wp.kernel`, `@wp.func`, or `@wp.struct` must call `wp.set_module_options({"fuse_fp": False, "enable_backward": False})` at module scope. This prevents CPU/CUDA FMA divergence and disables unused adjoint code generation.
+- **Kernel specialization** — Use `@wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})` on every closure, including test probes. Warp creates each unique module with independent defaults. Explicitly disable both options there and use `@wp.kernel(enable_backward=False)` on static kernels. Cache geometry and mass kernels independently of material and failure laws, retaining distinct property layouts and formulation-specific inertia. See `tests/test_phase_c_infra.py` for AST and runtime checks.
 - **Dual precision (`float32` / `float64`)**: Build kernels via `Precision` factory types (`prec.wp_float`, `prec.wp_vec3`, `prec.wp_mat33`). Promote operands to `wp.float64` **before** dot products and atomic adds for all global accumulators (`energy_buf`, `ke_buf`, `mom_buf`, wall reaction impulses).
 - **Units & sign conventions**:
   - Follows commercial OpenRadioss/LS-DYNA unit policy: any consistent `(mass, length, time)` system (`in_units == work_units`, e.g., `kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms`) runs with identity scaling. When `in_units != work_units`, `miniexp/io/units.py` converts Starter cards from `in_units` to `work_units` at parse time while Engine cards stay in `work_units`. Ambiguous (`ton`), wrong-case (`KG`), or unknown tokens raise `ValueError`.
@@ -71,10 +72,14 @@ Lower layers must never import higher layers.
 
 - **OS / Shell**: Windows 11, PowerShell 5.1 — chain with `;` and check `$LASTEXITCODE` (never `&&`/`||`).
 - **Python / Warp**: Always run tests via `.venv\Scripts\python.exe -m pytest -v -s tests/`. **Never** replace `warp-lang 1.20.1+cu12` with default PyPI CUDA 13 wheels.
+- **Persistent compilation cache** — Pytest respects an existing `WARP_CACHE_PATH`. Otherwise it uses the ignored repository-local `.warp_cache/` when writable and leaves Warp to select its default when unavailable. To measure cold compilation, set the variable to an empty directory and reuse it for the warm run.
+- **Pytest tiers** — Append `-m host` for checks with no Warp kernel launches or `-m "not slow and not native"` for the fast solver suite. Mark heavy benchmarks, long runs and large sweeps with `slow`, and external OpenCourant runs with `native`. Markers may overlap. Keep CPU and CUDA, float32 and float64 enabled for fast single-element tests. Run CUDA tests serially on 6–12 GB GPUs.
 - **OpenCourant reference checkout**: `C:\SourceCodes\OpenCourant`. Native Windows binaries: `C:\SourceCodes\.tools\opencourant-20261011\win64\OpenCourant\exec` (prepend `extlib\intelOneAPI_runtime\win64`, `extlib\hm_reader\win64`, `extlib\h3d\lib\win64` to `PATH`; set `OPENRADIOSS_PATH` and `RAD_CFG_PATH`).
 - **Git hygiene**: Never commit `.venv/`, `output/`, `scratch/`, temporary `.rad`/`.vtu`/`.csv` artifacts, or Codex audit logs.
 
 ## 6. Multi-Agent Workflow
+
+- **Verification before commit or merge** — Builders may use the tiers in §5 during iteration. Run the full unfiltered `.venv\Scripts\python.exe -m pytest -v tests/ --durations=20` before any final commit or merge. Report failures and skips, including unavailable devices or native tools. Compare identical decks against one module-scoped OpenCourant reference per deck while retaining every solver parametrization.
 
 - **Codex-first execution (Antigravity quota-saving default)**:
   - **Builder (`gpt-6.3-astra`, `high`, `workspace-write`)**: When Codex CLI is available, delegate OpenCourant Fortran source inspection, core/I/O/CLI/test implementation, post-audit fixes (including small multi-file edits), and milestone documentation/manual updates (`docs/*.md`, `README.md`, `docs/build_manual.py`) in consolidated batches. Builder verifies with `pytest` before returning and never commits or pushes.

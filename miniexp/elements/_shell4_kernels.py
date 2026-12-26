@@ -28,7 +28,7 @@ from typing import Any, Dict, Optional
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
@@ -37,8 +37,8 @@ from miniexp.elements._shell_common import _get_prop_struct, make_reference_proj
 from miniexp.elements._shell_section import add_deletion_work, make_membrane_viscosity, make_section
 
 
-@functools.lru_cache(maxsize=8)
-def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool = False):
+@functools.lru_cache(maxsize=4)
+def _make_quad_reference(prec: Precision, oriented: bool):
     f_t, vec3_t = prec.wp_float, prec.wp_vec3
     PropParams = _get_prop_struct(prec, oriented)
     project = make_reference_projection(prec)
@@ -99,7 +99,7 @@ def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool =
         area = f_t(2.0) * (py2 * px1 - py1 * px2)
         return area, px1, py1, px2, py2, xl1, yl1, xl2, yl2, xl3, yl3
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def init_shell4_geom(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
@@ -146,7 +146,16 @@ def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool =
             orientation[e] = axis
         active[e] = 1
 
-    @wp.kernel
+    return local_frame, shape_derivs_and_area, init_shell4_geom
+
+
+@functools.lru_cache(maxsize=8)
+def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool = False):
+    # BT and QEPH share the reference geometry but use different nodal inertias.
+    local_frame, shape_derivs_and_area, init_shell4_geom = _make_quad_reference(prec, oriented)
+    PropParams = _get_prop_struct(prec, oriented)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def shell4_reassemble_active_mass(
         conn: wp.array2d(dtype=wp.int32),
         elem_mat_idx: wp.array(dtype=wp.int32),
@@ -206,7 +215,7 @@ def _build_shell4_kernels(
         make_quad_geometry(prec, 9.0, oriented)
     )
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def shell4_internal_forces(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),

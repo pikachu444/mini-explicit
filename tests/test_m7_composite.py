@@ -274,6 +274,7 @@ def test_tensile_softening_is_irreversible(device, prec):
     assert not block.state.numpy()[:, 4].any()
 
 
+@pytest.mark.host
 def test_ioff6_requires_a_reachable_failure_criterion():
     with pytest.raises(ValueError, match="Ioff=6"):
         _material(failure=CompositeFailure(1, 1))

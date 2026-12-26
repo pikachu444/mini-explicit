@@ -12,7 +12,7 @@ from typing import Any
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.materials import get_material_spec
 from miniexp.materials.base import MaterialLawSpec

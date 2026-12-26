@@ -19,13 +19,96 @@ from typing import Any, Dict, Optional
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
 from miniexp.elements._shell_common import _get_prop_struct, make_reference_projection
 from miniexp.elements._shell_section import add_deletion_work, make_membrane_viscosity, make_section
+
+
+@functools.lru_cache(maxsize=4)
+def make_tri3_geometry(prec: Precision, oriented: bool):
+    f_t, vec3_t, mat33_t = prec.wp_float, prec.wp_vec3, prec.wp_mat33
+    PropParams = _get_prop_struct(prec, oriented)
+    project = make_reference_projection(prec)
+
+    @wp.func
+    def geometry(a: vec3_t, b: vec3_t) -> tuple[mat33_t, f_t, vec3_t, vec3_t]:
+        e1 = wp.normalize(a)
+        e3 = wp.normalize(wp.cross(a, b))
+        e2 = wp.cross(e3, e1)
+        x2, x3, y3 = wp.length(a), wp.dot(e1, b), wp.dot(e2, b)
+        area = f_t(0.5) * x2 * y3
+        px = f_t(-0.5) * y3
+        py1, py2 = f_t(0.5) * (x3 - x2), f_t(-0.5) * x3
+        return (wp.matrix_from_rows(e1, e2, e3), area,
+                vec3_t(px, -px, f_t(0.0)), vec3_t(py1, py2, -py1 - py2))
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def init_tri3_geom(
+        conn: wp.array2d(dtype=wp.int32),
+        elem_ids: wp.array(dtype=wp.int32),
+        elem_prop_idx: wp.array(dtype=wp.int32),
+        prop_params_arr: wp.array(dtype=PropParams),
+        x: wp.array(dtype=wp.vec3d),
+        area0: wp.array(dtype=wp.float64),
+        active: wp.array(dtype=wp.int32),
+        status_buf: wp.array(dtype=wp.int32),
+        orientation: wp.array(dtype=vec3_t),
+    ):
+        e = wp.tid()
+        x0 = vec3_t(x[conn[e, 0]])
+        x1 = vec3_t(x[conn[e, 1]])
+        x2 = vec3_t(x[conn[e, 2]])
+        area = f_t(0.5) * wp.length(wp.cross(x1 - x0, x2 - x0))
+        area0[e] = wp.float64(area)
+        # The cross product is zero also when any two vertices coincide.
+        if not (wp.isfinite(area) and area > f_t(0.0)):
+            active[e] = 0
+            wp.atomic_max(status_buf, 0, 1)
+            wp.atomic_min(status_buf, 1, elem_ids[e])
+            return
+        if wp.static(oriented):
+            frame, _area, _px, _py = geometry(x1 - x0, x2 - x0)
+            axis = project(prop_params_arr[elem_prop_idx[e]].reference, frame[0], frame[1])
+            if wp.dot(axis, axis) == f_t(0.0):
+                active[e] = 0
+                wp.atomic_max(status_buf, 0, 2)
+                wp.atomic_min(status_buf, 1, elem_ids[e])
+                return
+            orientation[e] = axis
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def tri3_reassemble_active_mass(
+        conn: wp.array2d(dtype=wp.int32),
+        elem_mat_idx: wp.array(dtype=wp.int32),
+        elem_prop_idx: wp.array(dtype=wp.int32),
+        density: wp.array(dtype=wp.float64),
+        prop_params_arr: wp.array(dtype=PropParams),
+        area0: wp.array(dtype=wp.float64),
+        active: wp.array(dtype=wp.int32),
+        mass: wp.array(dtype=wp.float64),
+        rot_mass: wp.array(dtype=wp.float64),
+        node_elem_count: wp.array(dtype=wp.int32),
+    ):
+        e = wp.tid()
+        if active[e] == 0:
+            return
+        rho = density[elem_mat_idx[e]]
+        thk = wp.float64(prop_params_arr[elem_prop_idx[e]].thickness)
+        a0 = area0[e]
+        m_node = rho * a0 * thk / wp.float64(3.0)
+        # Isotropic lumped rotational inertia (c3inmas.F:1113)
+        i_node = m_node * (thk * thk / wp.float64(12.0) + wp.float64(2.0) * a0 / wp.float64(9.0))
+        for a in range(3):
+            nid = conn[e, a]
+            wp.atomic_add(mass, nid, m_node)
+            wp.atomic_add(rot_mass, nid, i_node)
+            wp.atomic_add(node_elem_count, nid, 1)
+
+    return geometry, init_tri3_geom, tri3_reassemble_active_mass
 
 
 @functools.lru_cache(maxsize=32)
@@ -50,24 +133,12 @@ def _build_tri3_kernels(
     FailParams = fail_spec.param_struct
     oriented = mat_spec.is_plane_stress
     PropParams = _get_prop_struct(prec, oriented)
-    project = make_reference_projection(prec)
+    geometry, init_tri3_geom, tri3_reassemble_active_mass = make_tri3_geometry(prec, oriented)
     Result = wp.types.vector(length=8, dtype=f_t)
     mat_g = mat_spec.tangent_shear
     integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 0, rotate_stress=True)
     has_dm = law_type == "law25_composite"
     add_viscosity = make_membrane_viscosity(prec, rotate_stress=True)
-
-    @wp.func
-    def geometry(a: vec3_t, b: vec3_t) -> tuple[mat33_t, f_t, vec3_t, vec3_t]:
-        e1 = wp.normalize(a)
-        e3 = wp.normalize(wp.cross(a, b))
-        e2 = wp.cross(e3, e1)
-        x2, x3, y3 = wp.length(a), wp.dot(e1, b), wp.dot(e2, b)
-        area = f_t(0.5) * x2 * y3
-        px = f_t(-0.5) * y3
-        py1, py2 = f_t(0.5) * (x3 - x2), f_t(-0.5) * x3
-        return (wp.matrix_from_rows(e1, e2, e3), area,
-                vec3_t(px, -px, f_t(0.0)), vec3_t(py1, py2, -py1 - py2))
 
     @wp.func
     def rotation(c: f_t, s: f_t) -> mat33_t:
@@ -130,69 +201,7 @@ def _build_tri3_kernels(
         largest = membrane if prop.n_ipts == 1 else wp.max(membrane, transverse)
         return f_t(2.0) * wp.sqrt(a0 / (f_t(3.0) * cs2 * largest))
 
-    @wp.kernel(enable_backward=False)
-    def init_tri3_geom(
-        conn: wp.array2d(dtype=wp.int32),
-        elem_ids: wp.array(dtype=wp.int32),
-        elem_prop_idx: wp.array(dtype=wp.int32),
-        prop_params_arr: wp.array(dtype=PropParams),
-        x: wp.array(dtype=wp.vec3d),
-        area0: wp.array(dtype=wp.float64),
-        active: wp.array(dtype=wp.int32),
-        status_buf: wp.array(dtype=wp.int32),
-        orientation: wp.array(dtype=vec3_t),
-    ):
-        e = wp.tid()
-        x0 = vec3_t(x[conn[e, 0]])
-        x1 = vec3_t(x[conn[e, 1]])
-        x2 = vec3_t(x[conn[e, 2]])
-        area = f_t(0.5) * wp.length(wp.cross(x1 - x0, x2 - x0))
-        area0[e] = wp.float64(area)
-        # The cross product is zero also when any two vertices coincide.
-        if not (wp.isfinite(area) and area > f_t(0.0)):
-            active[e] = 0
-            wp.atomic_max(status_buf, 0, 1)
-            wp.atomic_min(status_buf, 1, elem_ids[e])
-            return
-        if wp.static(oriented):
-            frame, _area, _px, _py = geometry(x1 - x0, x2 - x0)
-            axis = project(prop_params_arr[elem_prop_idx[e]].reference, frame[0], frame[1])
-            if wp.dot(axis, axis) == f_t(0.0):
-                active[e] = 0
-                wp.atomic_max(status_buf, 0, 2)
-                wp.atomic_min(status_buf, 1, elem_ids[e])
-                return
-            orientation[e] = axis
-
-    @wp.kernel(enable_backward=False)
-    def tri3_reassemble_active_mass(
-        conn: wp.array2d(dtype=wp.int32),
-        elem_mat_idx: wp.array(dtype=wp.int32),
-        elem_prop_idx: wp.array(dtype=wp.int32),
-        density: wp.array(dtype=wp.float64),
-        prop_params_arr: wp.array(dtype=PropParams),
-        area0: wp.array(dtype=wp.float64),
-        active: wp.array(dtype=wp.int32),
-        mass: wp.array(dtype=wp.float64),
-        rot_mass: wp.array(dtype=wp.float64),
-        node_elem_count: wp.array(dtype=wp.int32),
-    ):
-        e = wp.tid()
-        if active[e] == 0:
-            return
-        rho = density[elem_mat_idx[e]]
-        thk = wp.float64(prop_params_arr[elem_prop_idx[e]].thickness)
-        a0 = area0[e]
-        m_node = rho * a0 * thk / wp.float64(3.0)
-        # Isotropic lumped rotational inertia (c3inmas.F:1113)
-        i_node = m_node * (thk * thk / wp.float64(12.0) + wp.float64(2.0) * a0 / wp.float64(9.0))
-        for a in range(3):
-            nid = conn[e, a]
-            wp.atomic_add(mass, nid, m_node)
-            wp.atomic_add(rot_mass, nid, i_node)
-            wp.atomic_add(node_elem_count, nid, 1)
-
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def tri3_internal_forces(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),

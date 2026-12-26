@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
@@ -295,7 +295,7 @@ def _build_shell4_qeph_kernels(
             loss += wp.float64(visc[j]) * inc
         return new, visc, ie, loss
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def qeph_internal_forces(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
