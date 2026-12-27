@@ -26,6 +26,7 @@ from miniexp.elements._common import (
     pack_solid_properties,
     run_block_init_geom,
     to_int32_device,
+    upload_conn_int32,
 )
 from miniexp.elements._tet4_kernels import _build_tet4_kernels
 from miniexp.model import ElementBlock
@@ -87,12 +88,13 @@ class Tet4Handler:
             block, kernels["prop_struct"], device, prec,
             elem_type="tet4", field_names=_TET4_PROP_FIELDS,
         )
-        n_elem = int(block.conn.shape[0])
+        conn = upload_conn_int32(block.conn, len(nodes), device)
+        n_elem = int(conn.shape[0])
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
         f_t, m_t = prec.wp_float, prec.wp_mat33
         return Tet4BlockState(
             block=block, device=device, prec=prec, kernels=kernels, n_elem=n_elem,
-            conn=to_int32_device(block.conn, device),
+            conn=conn,
             elem_ids=to_int32_device(block.elem_ids, device),
             elem_mat_idx=elem_mat_idx, elem_prop_idx=elem_prop_idx,
             mat_params_arr=mat_params_arr, aux_f=aux_f, aux_i=aux_i,

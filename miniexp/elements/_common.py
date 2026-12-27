@@ -19,8 +19,8 @@ from typing import Any, Dict, Sequence, Tuple
 import numpy as np
 import warp as wp
 
-from miniexp.materials.law25_composite import check_rupture_precision
-from miniexp.model import ElementBlock, SolidProperty
+from miniexp.model import ELEM_NODE_COUNTS, ElementBlock, SolidProperty
+from miniexp.model.core import _as_checked_int32
 from miniexp.model.materials import (
     LAW_PLASTIC_STATE_COLS,
     _validate_failure_state_cols,
@@ -51,7 +51,7 @@ def estimate_solid_block_bytes(
         + hg_cols * fsize  # hg_state (hex8 only)
     )
     total = int(block.conn.shape[0]) * per_elem
-    total += len(block.materials) * (32 * fsize + 8)
+    total += block.fixed_material_bytes(fsize)
     total += len(block.properties) * (prop_floats * fsize)
     total += estimate_material_table_bytes(block.materials, fsize)
     return int(total)
@@ -59,13 +59,24 @@ def estimate_solid_block_bytes(
 
 def to_int32_device(values: Any, device: str) -> wp.array:
     """Upload a contiguous int32 NumPy/array-like vector or 2D array to `device`."""
-    return wp.array(np.ascontiguousarray(values, dtype=np.int32), dtype=wp.int32, device=device)
+    data = _as_checked_int32(values, "ElementBlock indices", copy=False)
+    return wp.array(data, dtype=wp.int32, device=device)
+
+
+def upload_conn_int32(conn: Any, n_nodes: int, device: str, label: str = "ElementBlock.conn") -> wp.array:
+    """Check indices before narrowing and before a kernel can dereference them."""
+    data = _as_checked_int32(conn, label, copy=False)
+    if data.ndim != 2:
+        raise ValueError(f"{label} must be 2D, got shape {data.shape}")
+    if data.size and (data.min() < 0 or data.max() >= n_nodes):
+        raise ValueError(f"{label} node index out of bounds [0, {n_nodes})")
+    return wp.array(data, dtype=wp.int32, device=device)
 
 
 def _lookup_sorted_indices(keys: Sequence[int], values: np.ndarray, label: str) -> np.ndarray:
     """Map IDs to dense indices in sorted `keys`, failing fast on unknown IDs."""
     arr_keys = np.asarray(keys, dtype=np.int64)
-    vals = np.asarray(values, dtype=np.int64)
+    vals = _as_checked_int32(values, f"ElementBlock {label} IDs", copy=False)
     idx = np.searchsorted(arr_keys, vals)
     if arr_keys.size == 0 or np.any(idx >= arr_keys.size) or np.any(arr_keys[np.minimum(idx, arr_keys.size - 1)] != vals):
         bad = vals[(idx >= arr_keys.size) | (arr_keys[np.minimum(idx, max(arr_keys.size - 1, 0))] != vals)]
@@ -89,6 +100,9 @@ def pack_block_materials_and_failures(
     _validate_failure_state_cols(
         block.law_type, LAW_PLASTIC_STATE_COLS[block.law_type], fail_spec.fail_type
     )
+    shape = (block.elem_ids.size, ELEM_NODE_COUNTS[block.elem_type])
+    if np.shape(block.conn) != shape:
+        raise ValueError(f"ElementBlock.conn must have shape {shape}, got {np.shape(block.conn)}")
     if block.elem_ids.size > 0 and (
         int(block.elem_ids.min()) < 0 or int(block.elem_ids.max()) > 2147483647
     ):
@@ -96,12 +110,24 @@ def pack_block_materials_and_failures(
 
     mids = sorted(block.materials.keys())
     materials = [block.materials[mid] for mid in mids]
-    if fail_spec.fail_type == "fail_composite":
-        # The law packer only sees embedded limits. Model.add_failure keeps
-        # separately registered limits in the resolved block.
-        for mat in materials:
-            if mat.failure is None:
-                check_rupture_precision(mat, block.failures[mat.mat_id], prec)
+    # Require a complete resolved block even when Model.validate was bypassed.
+    packed_fails = []
+    if block.failures.keys() - block.materials.keys():
+        raise ValueError("Unknown material in block.failures")
+    for mid, mat in zip(mids, materials):
+        failure = block.failures.get(mid)
+        if mid != mat.mat_id or mat.law_type != mat_spec.law_type:
+            raise ValueError(f"Inconsistent block material {mid} for {mat_spec.law_type}")
+        if fail_spec.validate_material_pair is not None:
+            fail_spec.validate_material_pair(mat, failure, prec)
+        if failure is None:
+            if fail_spec.n_fail_state or mat.resolve_failure(None) is not None:
+                raise ValueError(f"Material {mid} requires an entry in block.failures")
+        elif failure.mat_id != mid or failure.fail_type != fail_spec.fail_type:
+            raise ValueError(f"Inconsistent block.failures entry for material {mid}")
+        mat.validate_block_failure(failure)
+        packed_fails.append(fail_spec.pack_params(failure))
+
     if mat_spec.pack_block_params is not None:
         mat_params_arr, aux_f, aux_i = mat_spec.pack_block_params(materials, device, prec)
     else:
@@ -110,7 +136,6 @@ def pack_block_materials_and_failures(
         aux_f = wp.zeros(1, dtype=prec.wp_float, device=device)
         aux_i = wp.zeros(1, dtype=wp.int32, device=device)
 
-    packed_fails = [fail_spec.pack_params(block.failures.get(mid)) for mid in mids]
     fail_params_arr = wp.array(packed_fails, dtype=fail_spec.param_struct, device=device)
     elem_mat_idx = to_int32_device(_lookup_sorted_indices(mids, block.mat_ids, "material"), device)
     density = wp.array([m.rho for m in materials], dtype=wp.float64, device=device)

@@ -23,6 +23,7 @@ from miniexp.elements._common import (
     _lookup_sorted_indices,
     pack_block_materials_and_failures,
     to_int32_device,
+    upload_conn_int32,
 )
 from miniexp.elements._shell4_kernels import _build_shell4_kernels
 from miniexp.model import ElementBlock, ShellProperty
@@ -95,15 +96,16 @@ class _ShellHandler:
             + self._hg_cols(block) * fsize
         )
         total = int(block.conn.shape[0]) * per_elem
-        total += len(block.materials) * (32 * fsize + 8)
-        total += len(block.properties) * (6 * fsize + 4)
-        total += block.shell_orientation_bytes(fsize)
+        total += block.fixed_material_bytes(fsize)
+        total += block.shell_property_bytes(fsize)
         total += estimate_material_table_bytes(block.materials, fsize)
         return int(total)
 
     def init_block(
         self, block: ElementBlock, nodes: Any, device: str, prec: Precision
     ) -> Shell4BlockState:
+        for mid, pid in set(zip(block.mat_ids, block.prop_ids, strict=True)):
+            block.materials[mid].validate_section(block.elem_type, block.properties[pid])
         kernels = self._kernels(block, prec)
         mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
         elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density = (
@@ -148,22 +150,21 @@ class _ShellHandler:
                 for k, row in enumerate(cast):
                     for col, value in enumerate(row):
                         ps.points[k, col] = float(value)
-            elif pr.has_orientation:
-                raise ValueError("Oriented shell properties require a plane-stress material")
             packed_props.append(ps)
         prop_params_arr = wp.array(packed_props, dtype=PropParams, device=device)
         elem_prop_idx = to_int32_device(
             _lookup_sorted_indices(pids, block.prop_ids, "property"), device
         )
 
-        n_elem = int(block.conn.shape[0])
+        conn = upload_conn_int32(block.conn, len(nodes), device)
+        n_elem = int(conn.shape[0])
         n_ip_total = n_elem * max_ipts
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
         f_t, m_t = prec.wp_float, prec.wp_mat33
         return self.state_type(
             block=block, device=device, prec=prec, kernels=kernels,
             n_elem=n_elem, max_ipts=max_ipts,
-            conn=to_int32_device(block.conn, device),
+            conn=conn,
             elem_ids=to_int32_device(block.elem_ids, device),
             elem_mat_idx=elem_mat_idx, elem_prop_idx=elem_prop_idx,
             mat_params_arr=mat_params_arr, aux_f=aux_f, aux_i=aux_i,
@@ -179,7 +180,7 @@ class _ShellHandler:
             orientation=(wp.zeros(n_elem, dtype=prec.wp_vec3, device=device)
                          if mat_spec.is_plane_stress else None),
             viscous=(wp.zeros(n_elem, dtype=prec.wp_vec3, device=device)
-                     if block.law_type == "law25_composite" else None),
+                     if mat_spec.has_membrane_viscosity else None),
             _x0_init=(
                 nodes if isinstance(nodes, wp.array)
                 else wp.array(nodes, dtype=wp.vec3d, device=device)
@@ -300,18 +301,10 @@ class _ShellHandler:
         if b.n_fail_state >= 1:
             fs = np.asarray(b.fail_state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
             fields["damage"] = np.max(fs[:, :, 0], axis=1)
-        if b.block.law_type == "law25_composite":
-            # SIGEPS25C (engine/source/materials/mat/mat025/sigeps25c.F)
-            # reports progressive damage even before a total rupture latches.
+        mat_spec = b.kernels["mat_spec"]
+        if mat_spec.extract_shell_cell_fields is not None:
             st = np.asarray(b.state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
-            damage = np.max(st[:, :, 3:5], axis=(1, 2))
-            for mid, failure in b.block.failures.items():
-                if failure.wp_max > 0:
-                    rows = b.block.mat_ids == mid
-                    ratio = np.max(st[rows, :, 0], axis=1) / failure.wp_max
-                    damage[rows] = np.maximum(damage[rows], np.minimum(1.0, ratio))
-            fields["damage"] = np.maximum(damage, fields.get("damage", 0.0))
-            fields["plastic_work_density"] = np.max(st[:, :, 0], axis=1)
+            mat_spec.extract_shell_cell_fields(st, b, fields)
         return fields
 
 

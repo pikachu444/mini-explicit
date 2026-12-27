@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
+#   - engine/source/materials/mat/mat025/mat25_tsaiwu_c.F90
+#   - engine/source/materials/mat/mat025/sigeps25c.F
 #   - engine/source/materials/fail/johnson_cook/fail_johnson.F
 #   - engine/source/materials/mat_share/mulaw.F90
 #   - engine/source/materials/mat_share/mmain.F90
@@ -24,7 +26,6 @@ Supported failure models:
       D += d_eps_p / eps_f when eps_f > 0   (delete when D >= 1)
 """
 
-from dataclasses import dataclass
 import functools
 import math
 from typing import Any, Callable, Dict, Optional
@@ -32,23 +33,13 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False, "enable_backward": False})
-
-from miniexp.materials.law25_composite import make_composite_failure_spec
-from miniexp.model import FailureModel, JohnsonCookFailure, PlasticStrainFailure
+from miniexp.materials.base import FailureLawSpec
+from miniexp.model import (
+    CompositeFailure, CompositeShellMaterial, FailureModel, JohnsonCookFailure, PlasticStrainFailure,
+)
 from miniexp.precision import Precision
 
-
-@dataclass(frozen=True)
-class FailureLawSpec:
-    """Precision-specialized failure criterion bound into element kernels."""
-
-    fail_type: str
-    n_fail_state: int
-    param_struct: Any
-    pack_params: Callable[[Optional[FailureModel]], Any]
-    # 0 keeps the point, 1 latches rupture, 2 counts a LAW25 damage cap only.
-    check_failure: Any
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @functools.lru_cache(maxsize=4)
@@ -193,33 +184,17 @@ def make_johnson_cook_failure_spec(prec: Precision) -> FailureLawSpec:
         return wp.int32(0)
 
     def pack_params(fail: Optional[FailureModel]) -> JohnsonCookFailParams:
-        if fail is None:
+        if not isinstance(fail, JohnsonCookFailure):
             raise ValueError("JohnsonCookFailure parameter object is required")
-        assert isinstance(fail, JohnsonCookFailure)
-        for name, val in (
-            ("D1", fail.D1),
-            ("D2", fail.D2),
-            ("D3", fail.D3),
-            ("D4", fail.D4),
-            ("D5", fail.D5),
-            ("eps0_dot", fail.eps0_dot),
-            ("eps_f_min", fail.eps_f_min),
-        ):
-            if not math.isfinite(val):
-                raise ValueError(f"JohnsonCookFailure {name} must be finite, got {val}")
-        if fail.D5 != 0.0:
-            raise ValueError("JohnsonCookFailure thermal parameter D5 != 0 is not supported yet")
-        if fail.eps0_dot <= 0.0:
-            raise ValueError(f"JohnsonCookFailure eps0_dot must be > 0, got {fail.eps0_dot}")
-        if fail.eps_f_min < 0.0:
-            raise ValueError(f"JohnsonCookFailure eps_f_min must be >= 0, got {fail.eps_f_min}")
+        fail.validate()
         p = JohnsonCookFailParams()
-        p.D1 = float(fail.D1)
-        p.D2 = float(fail.D2)
-        p.D3 = float(fail.D3)
-        p.D4 = float(fail.D4)
-        p.eps0_dot = float(fail.eps0_dot)
-        p.eps_f_min = float(fail.eps_f_min)
+        with np.errstate(over="ignore", under="ignore"):
+            for name in ("D1", "D2", "D3", "D4", "eps0_dot", "eps_f_min"):
+                raw = getattr(fail, name)
+                value = prec.np_float(raw)
+                if not np.isfinite(value) or (raw != 0 and value == 0):
+                    raise ValueError(f"JohnsonCookFailure {name} not representable in {prec.name}")
+                setattr(p, name, float(value))
         return p
 
     return FailureLawSpec(
@@ -228,6 +203,82 @@ def make_johnson_cook_failure_spec(prec: Precision) -> FailureLawSpec:
         param_struct=JohnsonCookFailParams,
         pack_params=pack_params,
         check_failure=check_failure,
+    )
+
+
+def _check_precision(prec: Precision, *limits: float) -> None:
+    """A positive rupture limit must stay positive and finite after narrowing."""
+    with np.errstate(over="ignore", under="ignore"):
+        if any(limit and not 0 < prec.np_float(limit) < math.inf for limit in limits):
+            raise ValueError(f"LAW25 parameters not representable in {prec.name}")
+
+
+def _validate_composite_pair(mat: Any, failure: Optional[FailureModel], prec: Precision) -> None:
+    """Check both embedded and separately registered limits before device allocation."""
+    if not isinstance(mat, CompositeShellMaterial):
+        raise ValueError("CompositeFailure requires LAW25")
+    if not isinstance(failure, CompositeFailure):
+        raise ValueError("LAW25 Ioff=6 requires CompositeFailure in block.failures")
+    if mat.failure is not None and failure is not mat.failure:
+        raise ValueError("LAW25 block.failures entry must match mat.failure")
+    mat.validate_failure(failure)
+    _check_precision(prec, failure.eps_f1, failure.eps_f2, failure.wp_max)
+    for axis, onset, limit in ((1, mat.eps_t1, failure.eps_f1),
+                               (2, mat.eps_t2, failure.eps_f2)):
+        if limit and prec.np_float(limit) <= prec.np_float(onset):
+            raise ValueError(f"LAW25 requires eps_f{axis} > eps_t{axis} at {prec.name} precision")
+
+
+@functools.lru_cache(maxsize=4)
+def make_composite_failure_spec(prec: Precision) -> FailureLawSpec:
+    """Ioff=6, NFIS3 in mat25_tsaiwu_c.F90 and sigeps25c.F.
+
+    Column 0 (n_fail_state=1) latches total ply rupture. The section keeps
+    the triggering stress, then reduces every component by 20% per cycle.
+    Reaching dmax alone counts toward deletion but retains directional
+    stiffness and does not start the 0.8 decay. Full deletion follows the
+    solver's immediate mass rebuild instead of the native OFF ramp.
+    """
+    f_t, m_t = prec.wp_float, prec.wp_mat33
+
+    @wp.struct
+    class CompositeFailParams:
+        eps_f1: f_t
+        eps_f2: f_t
+        wp_max: f_t
+
+    @wp.func
+    def check_failure(
+        sigma: m_t, state: wp.array2d(dtype=f_t), fail_state: wp.array2d(dtype=f_t),
+        ip: wp.int32, dt: f_t, fp: CompositeFailParams,
+    ) -> wp.int32:
+        if fail_state[ip, 0] >= f_t(1.0):
+            return wp.int32(1)
+        if dt > f_t(0.0):
+            if ((fp.wp_max > f_t(0.0) and state[ip, 0] >= fp.wp_max)
+                    or (fp.eps_f1 > f_t(0.0) and state[ip, 1] >= fp.eps_f1)
+                    or (fp.eps_f2 > f_t(0.0) and state[ip, 2] >= fp.eps_f2)):
+                fail_state[ip, 0] = f_t(1.0)
+                return wp.int32(1)
+            if state[ip, 5] >= f_t(1.0):
+                return wp.int32(2)
+        return wp.int32(0)
+
+    def pack_params(failure: CompositeFailure) -> CompositeFailParams:
+        if not isinstance(failure, CompositeFailure):
+            raise ValueError("LAW25 Ioff=6 requires CompositeFailure")
+        failure.validate()
+        _check_precision(prec, failure.eps_f1, failure.eps_f2, failure.wp_max)
+        p = CompositeFailParams()
+        p.eps_f1 = failure.eps_f1
+        p.eps_f2 = failure.eps_f2
+        p.wp_max = failure.wp_max
+        return p
+
+    return FailureLawSpec(
+        fail_type="fail_composite", n_fail_state=1, param_struct=CompositeFailParams,
+        pack_params=pack_params, check_failure=check_failure,
+        validate_material_pair=_validate_composite_pair, progressive_shell_rupture=True,
     )
 
 

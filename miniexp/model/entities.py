@@ -16,7 +16,7 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-from miniexp.model.materials import FailureModel, Material, PLANE_STRESS_LAWS
+from miniexp.model.material_base import FailureModel, Material
 
 
 def _check_int32_id(val: int, label: str, ctx: str = "") -> int:
@@ -62,11 +62,6 @@ def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
             raise ValueError(
                 f"{label} node index out of bounds [0, {n_nodes - 1}] (min={mn}, max={mx})"
             )
-
-
-# ---------------------------------------------------------------------------
-# Properties & Parts
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -164,6 +159,25 @@ class ShellProperty(Property):
     def has_orientation(self) -> bool:
         return bool(self.oriented or self.reference is not None or self.phi_ref or self.plies or self.dm)
 
+    def validate(self) -> None:
+        prop_id = self.prop_id
+        if not math.isfinite(self.thickness) or self.thickness <= 0.0:
+            raise ValueError(f"ShellProperty {prop_id} thickness must be finite and > 0")
+        self.integration_points()
+        if self.ishell not in (1, 24):
+            raise ValueError(f"ShellProperty {prop_id} unsupported ishell={self.ishell}")
+        if self.ish3n not in (1, 2):
+            raise ValueError(f"ShellProperty {prop_id} unsupported ish3n={self.ish3n}")
+        if self.iplas != 1:
+            raise ValueError(f"ShellProperty {prop_id} unsupported iplas={self.iplas}")
+        if not math.isfinite(self.ashear) or self.ashear <= 0.0:
+            raise ValueError(f"ShellProperty {prop_id} ashear must be finite and > 0")
+        for hname, hval in (("hm", self.hm), ("hf", self.hf), ("hr", self.hr)):
+            if not math.isfinite(hval) or hval < 0.0:
+                raise ValueError(f"ShellProperty {prop_id} {hname} must be finite and >= 0")
+        if not math.isfinite(self.vol_min_ratio) or not (0.0 <= self.vol_min_ratio < 1.0):
+            raise ValueError(f"ShellProperty {prop_id} vol_min_ratio must be in [0, 1)")
+
     def unit_reference(self) -> np.ndarray:
         """Normalize without squaring coordinates in the supplied length units."""
         if self.reference is None:
@@ -251,6 +265,23 @@ class ElementMesh:
     conn: np.ndarray  # shape (n_elem, nodes_per_elem), int32, 0-based node indices
     elem_ids: Optional[np.ndarray] = None  # optional 1-based original deck IDs
 
+    def validate_projection(self, nodes: np.ndarray, reference: np.ndarray) -> None:
+        """OpenCourant starter/source/elements/shell/coque/corthdir.F, lines 134-151."""
+        for start in range(0, len(self.conn), 65536):
+            xyz = nodes[self.conn[start:start + 65536]]
+            # Quad diagonal cross product has the same normal as the BT bisector frame.
+            a = xyz[:, 2] - xyz[:, 0]
+            b = xyz[:, 3] - xyz[:, 1] if self.elem_type == "shell4" else xyz[:, 0] - xyz[:, 1]
+            for edge in (a, b):
+                scale = np.max(np.abs(edge), axis=1, keepdims=True)
+                edge /= np.where(scale > 0, scale, 1)
+            normal = np.cross(a, b)
+            length = np.linalg.norm(normal, axis=1)
+            if np.any((length == 0) | (np.linalg.norm(np.cross(normal, reference), axis=1)
+                                       < 1e-3 * length)):
+                raise ValueError(f"Shell reference has insufficient in-plane projection "
+                                 f"in part {self.part_id}")
+
 
 @dataclass
 class ElementBlock:
@@ -269,16 +300,18 @@ class ElementBlock:
     failures: Dict[int, FailureModel] = field(default_factory=dict)
     formulation: int = 0
 
-    def shell_orientation_bytes(self, fsize: int) -> int:
-        """One convected axis per element and a fixed-capacity quadrature per property."""
-        if self.law_type not in PLANE_STRESS_LAWS:
-            return 0
-        vectors = 2 if self.law_type == "law25_composite" else 1
-        # Count the two integer fields without a pad, auxiliary sentinels and
-        # a separate failure struct (up to six Johnson-Cook scalars).
-        return (vectors * 3 * len(self.conn) * fsize
-                + (76 * fsize + 4) * len(self.properties)
-                + (7 * fsize + 4) * len(self.materials))
+    def fixed_material_bytes(self, fsize: int) -> int:
+        # Largest padded structs: 31 scalar slots for material, six for failure.
+        # Density is float64. Non-tabulated blocks keep two one-entry auxiliary arrays.
+        return len(self.materials) * ((31 + 6) * fsize + 8) + fsize + 4
+
+    def shell_property_bytes(self, fsize: int) -> int:
+        """Include struct alignment and any per-element orientation and viscosity."""
+        if not any(mat.is_plane_stress for mat in self.materials.values()):
+            return 7 * fsize * len(self.properties)  # six scalars and a padded int32
+        vectors = 2 if any(mat.has_membrane_viscosity for mat in self.materials.values()) else 1
+        # Oriented properties store 7 scalars, a vector, 18x4 quadrature and two int32.
+        return vectors * 3 * len(self.conn) * fsize + (82 * fsize + 8) * len(self.properties)
 
     def max_shell_ipts(self) -> int:
         """The per-element history stride must agree in both memory estimators."""
@@ -288,11 +321,6 @@ class ElementBlock:
                 raise ValueError(f"{self.elem_type} requires a ShellProperty")
             count = max(count, prop.integration_points())
         return count or 5
-
-
-# ---------------------------------------------------------------------------
-# Conditions & Output
-# ---------------------------------------------------------------------------
 
 
 @dataclass

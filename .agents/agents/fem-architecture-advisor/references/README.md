@@ -6,56 +6,41 @@
 
 Add focused Markdown notes here as milestones land (keep each concise and factual):
 
-- `elements_solid_shell.md` — `hex8` / `tet4` / `shell4` DOF layouts, rotational mass/inertia, hourglass conventions
+- `elements_solid_shell.md` — `hex8` / `tet4` / `shell4` / `tri3` DOF layouts, rotational mass/inertia, hourglass conventions
 - `contact_spatial.md` — Rigid wall LCP vs Gauss-Seidel, BVH / spatial hash broad-phase, penalty stiffness scaling
 - `warp_perf.md` — Warp JIT cache behavior, compile-time drivers, CPU vs CUDA crossover measurements
 - `opencourant_map.md` — Exact OpenCourant Fortran ↔ `miniexp` Python module correspondence and sign conventions
 
-## Baseline Architectural Snapshot (post-M3, commit `6dc843c`)
+## Current Architectural Baseline (post-M7 / Pre-M8)
 
-- **Total `miniexp/` size**: `6,302` lines across `25` modules.
-- **Test baseline**: `436/436` pytest passing (CPU + CUDA `RTX 3060 Laptop`, `float32`/`float64`, 6/6 native OpenCourant cross-checks within 2%).
+- **Milestones complete**: **M0–M7**
+  - Elements: `hex8` (`Isolid=1, 24`), `tet4` (`Itetra4=0, 1000`), `shell4` (`Ishell=1` BT, `Ishell=24` QEPH), `tri3` (`Ish3n=1, 2`), rigid wall (`/RWALL/PLANE`).
+  - Materials: `LAW1`, `LAW2` (Johnson-Cook + Zerilli-Armstrong), `LAW25` (Tsai-Wu composite shell), `LAW32` (Hill), `LAW34` / `/VISC/PRONY`, `LAW36`, `LAW42`, `LAW43` (Hill tab), `LAW44`, `LAW70`.
+  - Composable failures: `none`, `fail_plastic_strain`, `fail_johnson_cook`, `fail_composite`.
+  - Infrastructure: Warp-free `miniexp/model/` DAG (`material_base -> failures -> shell_materials -> materials -> entities -> core`), `miniexp/resources.py` pre-run memory planner (no silent precision downgrade), commercial OpenRadioss/LS-DYNA unit conversion (`miniexp/io/units.py`), modular `miniexp/io/rad/` package (acyclic via `_material_helpers.py`), `OutputSink` protocol (zero `solver -> io` imports), host/kernel separation protecting CUDA PTX caches, unique Warp modules with `fuse_fp=False` and `enable_backward=False`.
 - **One-way dependency contract (`AGENTS.md` §2)**:
-  `precision.py -> model.py -> materials/ -> elements/ -> contact/ -> solver.py -> io/`
+  `precision.py -> model/ -> materials/ -> elements/ -> contact/ -> resources.py -> solver.py -> io/`
+  Enforced across all runtime modules (zero upward imports, zero runtime import cycles, AST decoupling guardrails) in `tests/test_phase_c_infra.py`.
+- **Shared-layer decoupling (`AGENTS.md` §2)**:
+  - Shared layers (`elements/`, `model/core.py`, `model/entities.py`, `solver.py`, `_solver_kernels.py`, `resources.py`, `contact/`) contain zero concrete `Material`/`FailureModel` imports/references, zero `isinstance` chains, and zero hardcoded `law_type`/`fail_type` branches.
+  - `MaterialLawSpec` and `FailureLawSpec` live in `miniexp/materials/base.py`; `miniexp/materials/failure.py` imports zero `law*` modules.
+- **Independent governance**: `.codex/agents/design_auditor.toml` (`gpt-6.3-astra`, `xhigh`, read-only) audits layering, coupling, capability flags/hooks, Warp invariants, file-size budgets, and AST guardrails before milestone commits.
 
-| Lines | Module | Notes |
-|---:|---|---|
-| 877 | `miniexp/model.py` | **Over 800-line guideline** (`R2-L01`); Warp-free pure Python/NumPy IR |
-| 800 | `miniexp/solver.py` | **At 800-line guideline**; line 56 imports `EnergyHistory, VtkWriter` upward from `miniexp/io/vtk.py` (`R2-L01`) |
-| 779 | `miniexp/elements/hex8.py` | Uniform-strain 1-pt `hex8`, Hughes-Winget Jaumann, combined FB HG |
-| 375 | `miniexp/materials/law36_bracket.py` | Exact/scaled root-bracketing helper for multi-rate `LAW36` (`R6-H02`, `R6-H03`, `R6-M01`) |
-| 363 | `miniexp/io/rad/starter.py` | Currently hard-rejects non-SI `/BEGIN` units (commercial unit support planned in Phase C) |
-| 342 | `miniexp/io/vtk.py` | Contains both `EnergyRecord`/`EnergyHistory` (data model) and `VtkWriter` (I/O) |
-| 311 | `miniexp/io/rad/cards.py` | Auto-guesses fixed vs free format on ambiguous rows (`R6-H01`) |
-| 297 | `miniexp/materials/law36_plas_tab.py` | Tabulated multi-rate elasto-plasticity (`R6-H03`, `R6-M01`) |
-| 255 | `miniexp/io/rad/materials.py` | Radioss material/curve/failure parsers |
-| 250 | `miniexp/contact/rwall.py` | Planar rigid walls with `float64` work & impulse accounting |
-| 237 | `miniexp/materials/failure.py` | Composable `FailureLawSpec` (`eps_max`, `/FAIL/JOHNSON`) |
-| 192 | `miniexp/materials/law02_zerilli_armstrong.py` | Isothermal BCC Zerilli-Armstrong |
-| 181 | `miniexp/materials/law44_cowper_symonds.py` | Cowper-Symonds |
-| 177 | `miniexp/materials/law02_johnson_cook.py` | Johnson-Cook |
-| 170 | `miniexp/materials/return_mapping.py` | Shared safeguarded Newton-Raphson J2 return mapping |
-| 129 | `miniexp/precision.py` | `float32`/`float64` factory types + Warp device selection |
-| 115 | `miniexp/io/rad/engine.py` | Strict engine keyword allowlist |
-| 115 | `miniexp/materials/law01_elastic.py` | Linear elastic |
-| 88 | `miniexp/io/rad/__init__.py` | `.rad` loader entry point |
-| 78 | `miniexp/__init__.py` | Public top-level exports |
-| 75 | `miniexp/elements/__init__.py` | `ElementHandler` protocol & registry |
-| 37 | `miniexp/materials/base.py` | `MaterialLawSpec` contract |
-| 35 | `miniexp/materials/__init__.py` | Material law registry |
-| 12 | `miniexp/contact/__init__.py` | Contact package init |
-| 12 | `miniexp/io/__init__.py` | I/O package init |
+## Resolved Historical Debts
 
-## Active Tracked Debts (`docs/known_issues.md`)
+- **`R2-L01`** (resolved in Phase C): `solver.py -> io/vtk.py` upward import eliminated via `OutputSink` + `model/history.py`; `model.py` split into `miniexp/model/` package.
+- **M7 shared-layer coupling & Radioss parser cycle** (resolved pre-M8): `elements/`, `model/core.py`, `model/entities.py`, `materials/failure.py`, and `io/rad/` decoupled and guarded by AST tests.
 
-- **`R2-L01`** (Low, Phase C target): `solver.py:56` upward import of `EnergyHistory, VtkWriter` + `model.py` split (877 lines).
+## Active Tracked Notes (`docs/known_issues.md`)
+
 - **`R6-H01`** (High, synthetic): `io/rad/cards.py` ambiguous fixed vs free auto-guessing.
 - **`R6-H02` / `R6-H03` / `R6-M01`** (High/Medium, synthetic): `law36_bracket.py` & `law36_plas_tab.py` near-knot/rounding edge cases.
 
-## Upcoming Milestones Relevant to Architecture Review
+## Upcoming Milestones (M8–M13)
 
-- **Phase C**: `miniexp/resources.py` runtime memory pre-check & CPU fallback, commercial OpenRadioss/LS-DYNA unit systems & conversion, `R2-L01` cleanup, theory & architecture manuals (`docs/manual.html`).
-- **M4**: `tet4` element family.
-- **M5**: Hyperelastic / foam / viscoelastic laws (`LAW42`, `LAW70`, `LAW34`).
-- **M6**: `shell4` with **6-DOF rotational nodes** (`rx, ry, rz`, rotational mass/inertia, shell section/thickness properties).
-- **M9+**: Penalty contact, self-contact, tied constraints.
+- **M8**: 1D structural elements (`truss`, `beam`, `spring`, 6-DOF beam kinematics & section properties; separate rotational capability from shell-only assumptions).
+- **M9**: Node-to-surface penalty contact (`wp.HashGrid` / `wp.Bvh` broad phase, Coulomb friction, contact stiffness & memory scaling).
+- **M10**: Self-contact (adjacency exclusion, deletion-aware active surfaces, thin-walled crush stability).
+- **M11**: Tied contact (kinematic constraints, mass/inertia/BCS interactions).
+- **M12**: LS-DYNA `.k` reader (format-neutral IR & unit conversion reuse, zero Radioss leakage).
+- **M13**: Performance scaling (100k–1M elements on CPU/GPU, specialization-cache churn, precision profiling).

@@ -33,34 +33,23 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, List
 
 from miniexp.model import (
-    CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
-    JohnsonCookMaterial, MAX_OGDEN_TERMS, MAX_PRONY_TERMS, Model, TabulatedFoamMaterial,
-    TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
+    CowperSymondsMaterial, ElasticMaterial, JohnsonCookMaterial, Model,
+    TabulatedPlasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
+from ._material_helpers import _BLANK, _F, _I, _check_cards, _material_header
 from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
+from .materials_nonlinear import (
+    _PendingLaw70,
+    _PendingViscProny,
+    _parse_fail_johnson,
+    _parse_mat_law34,
+    _parse_mat_law42,
+    _parse_mat_law70,
+    _parse_visc_prony,
+)
 
 if TYPE_CHECKING:
     from .starter import _RadState
-
-_F = ("f", 20)
-_I = ("i", 10)
-_BLANK = ("blank", 10)
-
-
-def _check_cards(lines: List[str], minimum: int, maximum: int, ctx: str) -> None:
-    if len(lines) < minimum:
-        raise ValueError(f"Incomplete block in {ctx}, expected at least {minimum} cards")
-    if any(line.strip() for line in lines[maximum:]):
-        raise ValueError(f"Unexpected extra card in {ctx}")
-
-
-def _material_header(hdr: List[str], lines: List[str], ctx: str) -> tuple[int, str, float]:
-    if len(hdr) != 3:
-        raise ValueError(f"Expected /MAT/<law>/<mat_id> (unit IDs unsupported) in {ctx}")
-    mid = _parse_id(hdr[2], "mat_id", ctx)
-    name = lines[0].strip() or f"mat_{mid}"
-    rho, = _parse_row_floats(lines[1], 1, ctx=ctx)
-    return mid, name, rho
 
 
 def _parse_funct(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -229,15 +218,3 @@ def _parse_mat_plas_zeril(st: _RadState, hdr: List[str], lines: List[str], linen
         temp_ref=temp if temp > 0 else 300.0, sigma_max=sig_max,
         icc=int(icc or 1), eps_max=eps_max,
     ))
-
-
-
-from .materials_nonlinear import (
-    _PendingLaw70,
-    _PendingViscProny,
-    _parse_fail_johnson,
-    _parse_mat_law34,
-    _parse_mat_law42,
-    _parse_mat_law70,
-    _parse_visc_prony,
-)

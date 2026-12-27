@@ -23,7 +23,7 @@ from miniexp.model import (
     Model, _check_int32_id,
 )
 from .cards import _parse_mixed_row, _parse_row_floats
-from .materials import _BLANK, _F, _I, _check_cards, _material_header
+from ._material_helpers import _BLANK, _F, _I, _check_cards, _material_header
 
 if TYPE_CHECKING:
     from .starter import _RadState

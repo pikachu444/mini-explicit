@@ -8,10 +8,11 @@
 """Material law specification container and helpers."""
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 import warp as wp
 
+from miniexp.model.material_base import FailureModel
 from miniexp.precision import Precision
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
@@ -79,3 +80,20 @@ class MaterialLawSpec:
     yield_stress: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t
     hardening_modulus: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t
     is_plane_stress: bool = False  # Shell-only. The update directly enforces sigma_zz = 0.
+    has_membrane_viscosity: bool = False
+    # Output hook (state by element and fiber, packed block state, cell fields).
+    extract_shell_cell_fields: Optional[Callable[[Any, Any, Dict[str, Any]], None]] = None
+
+
+@dataclass(frozen=True)
+class FailureLawSpec:
+    """Precision-specialized failure criterion bound into element kernels."""
+
+    fail_type: str
+    n_fail_state: int
+    param_struct: Any
+    pack_params: Callable[[Optional[FailureModel]], Any]
+    # 0 keeps the point, 1 latches rupture, 2 counts a directional damage cap only.
+    check_failure: Any
+    validate_material_pair: Optional[Callable[[Any, Optional[Any], Precision], None]] = None
+    progressive_shell_rupture: bool = False

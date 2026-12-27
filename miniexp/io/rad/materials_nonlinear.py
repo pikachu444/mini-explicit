@@ -20,16 +20,12 @@ from miniexp.model import (
     ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure, MAX_OGDEN_TERMS,
     MAX_PRONY_TERMS, Model, TabulatedFoamMaterial, ViscoelasticMaterial, _check_int32_id,
 )
+from ._material_helpers import _BLANK, _F, _I, _check_cards, _material_header
 from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
 
 if TYPE_CHECKING:
     from .starter import _RadState
 
-_F = ("f", 20)
-_I = ("i", 10)
-_BLANK = ("blank", 10)
-
-from .materials import _check_cards, _material_header
 
 def _parse_mat_law34(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)

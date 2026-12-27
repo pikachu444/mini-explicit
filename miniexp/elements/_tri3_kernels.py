@@ -137,7 +137,7 @@ def _build_tri3_kernels(
     Result = wp.types.vector(length=8, dtype=f_t)
     mat_g = mat_spec.tangent_shear
     integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 0, rotate_stress=True)
-    has_dm = law_type == "law25_composite"
+    has_dm = mat_spec.has_membrane_viscosity
     add_viscosity = make_membrane_viscosity(prec, rotate_stress=True)
 
     @wp.func

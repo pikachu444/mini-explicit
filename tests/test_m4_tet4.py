@@ -761,7 +761,9 @@ def test_mixed_vtu_and_memory(tmp_path: Path, device: str) -> None:
     for name, size in (("float32", 4), ("float64", 8)):
         prec = get_precision(name)
         tet_bytes = get_element_handler("tet4").estimate_block_bytes(blocks[1], prec)
-        assert tet_bytes == 40 + 11*size + 32*size + 8 + 3*size
+        # Padded material and failure structs, float64 density and two auxiliary sentinels.
+        fixed = (31 + 6) * size + 8 + size + 4
+        assert tet_bytes == 40 + 11 * size + fixed + 3 * size
         expected = tet_bytes + get_element_handler("hex8").estimate_block_bytes(blocks[0], prec)
         # Both Warp-free fallback and handler-aware plan reserve three property
         # scalars for tet4 and five for hex8.

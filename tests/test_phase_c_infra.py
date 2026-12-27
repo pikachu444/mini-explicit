@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import ast
+from graphlib import TopologicalSorter
 import importlib.util
+import inspect
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Dict, List, Optional, Sequence
+from textwrap import dedent
+from typing import Dict, Iterator, List, Optional, Sequence
 
 import numpy as np
 import pytest
@@ -32,6 +35,7 @@ from miniexp import (
     plan_execution,
 )
 from miniexp.elements import get_element_handler
+from miniexp.model import Material
 from miniexp.io.rad import load_rad
 from miniexp.io.units import resolve_unit_scale
 from miniexp.resources import DeviceMemoryInfo, HostMemoryInfo, is_consumer_fp64_gpu
@@ -39,47 +43,260 @@ from miniexp.resources import DeviceMemoryInfo, HostMemoryInfo, is_consumer_fp64
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _imports_in_file(path: Path) -> List[str]:
+def _imports_in_file(path: Path, *, runtime_only: bool = False) -> List[str]:
+    """Resolve both 'from .lawX import f' and 'from . import lawX'."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+    return _imports_in_tree(tree, package, runtime_only=runtime_only)
+
+
+def _imports_in_tree(tree: ast.Module, package: str, *, runtime_only: bool) -> List[str]:
+    if runtime_only:
+        flags, modules = set(), set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "typing":
+                flags.update(a.asname or a.name for a in node.names if a.name == "TYPE_CHECKING")
+            if isinstance(node, ast.Import):
+                modules.update(a.asname or a.name for a in node.names if a.name == "typing")
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            test = node.test
+            if ((isinstance(test, ast.Name) and test.id in flags)
+                    or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+                        and isinstance(test.value, ast.Name) and test.value.id in modules)):
+                node.body.clear()  # The else branch is still a runtime dependency.
     found: List[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            found.append(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            module = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+            found.extend(f"{module}.{alias.name}" for alias in node.names)
     return found
+
+
+def _public_subclasses(base: type) -> set[type]:
+    """Private intermediate classes may have public descendants."""
+    classes = set()
+    for cls in base.__subclasses__():
+        if not cls.__name__.startswith("_"):
+            classes.add(cls)
+        classes.update(_public_subclasses(cls))
+    return classes
+
+
+def _without_docstrings(path: Path) -> ast.Module:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if ast.get_docstring(node, clean=False) is not None:
+                del node.body[0]
+    return tree
+
+
+def _referenced_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.alias):
+        return node.name.rsplit(".", 1)[-1]
+    return None
+
+
+def _bindings(target: ast.expr, value: ast.expr) -> Iterator[tuple[str, ast.expr]]:
+    if isinstance(target, ast.Name):
+        yield target.id, value
+    elif (isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List))
+          and len(target.elts) == len(value.elts)):
+        for left, right in zip(target.elts, value.elts, strict=True):
+            yield from _bindings(left, right)
+
+
+def _aliases(tree: ast.Module, names: set[str], *, strings: bool = False) -> set[str]:
+    """Resolve simple assignments, including collections and destructuring, to a fixed point."""
+    aliases = names.copy()
+    bindings = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.alias) and node.asname and _referenced_name(node) in names:
+            aliases.add(node.asname)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name, value in _bindings(target, node.value):
+                    if strings and _has_string(value):
+                        aliases.add(name)
+                    bindings.append((name, {_referenced_name(ref) for ref in ast.walk(value)}))
+    while True:
+        before = len(aliases)
+        for name, refs in bindings:
+            if refs & aliases:
+                aliases.add(name)
+        if len(aliases) == before:
+            return aliases
+
+
+def _has_string(node: ast.AST) -> bool:
+    return any(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in ast.walk(node))
+
+
+def _references(node: ast.AST, names: set[str]) -> bool:
+    return any(_referenced_name(n) in names for n in ast.walk(node))
+
+
+def _check_class_dispatch(tree: ast.Module, names: set[str], path: Path) -> None:
+    checks = _aliases(tree, {"isinstance"})
+    classes = _aliases(tree, names)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _referenced_name(node.func) in checks and len(node.args) == 2:
+            assert not _references(node.args[1], classes), f"{path}:{node.lineno} {ast.unparse(node)}"
+
+
+def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
+    ids = _aliases(tree, {"law_type", "fail_type", "failure_type"})
+    literals = _aliases(tree, set(), strings=True)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            for left, right in zip(operands, operands[1:]):
+                for key, other in ((left, right), (right, left)):
+                    if _references(key, ids):
+                        assert not (_has_string(other) or _references(other, literals)), (
+                            f"{path}:{node.lineno} {ast.unparse(node)}"
+                        )
+        elif isinstance(node, ast.Match) and _references(node.subject, ids):
+            for case in node.cases:
+                for pattern in ast.walk(case.pattern):
+                    if isinstance(pattern, ast.MatchValue):
+                        assert not _has_string(pattern.value), f"{path}:{pattern.lineno} literal case"
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    'kind = block.failure_type\nif kind == "none": pass',
+    'match block.law_type:\n    case "law99_future": pass',
+    'if mat.law_type == "future_plastic": pass',
+    'a, b = mat.law_type, block.failure_type\nALLOWED = {"law99_future"}\nif a in ALLOWED: pass',
+    'a, b = mat.law_type, block.failure_type\nkind = b\nif "unregistered" != kind: pass',
+    'kind = spec.fail_type\nmatch kind:\n    case "new" | "other": pass',
+])
+def test_id_dispatch_mutations(source: str) -> None:
+    with pytest.raises(AssertionError, match="solver.py"):
+        _check_id_dispatch(ast.parse(source), Path("solver.py"))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    "A, B = (ElasticMaterial, HillMaterial)\nchk = isinstance\nchk(mat, B)",
+    "BAD = (ElasticMaterial,)\nchk = isinstance\nchk(mat, BAD)",
+    "chk, cls = isinstance, HillMaterial\nchk(mat, cls)",
+])
+def test_class_dispatch_mutations(source: str) -> None:
+    with pytest.raises(AssertionError, match="materials.py"):
+        _check_class_dispatch(ast.parse(source), {"ElasticMaterial", "HillMaterial"}, Path("model/materials.py"))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(("statement", "flag"), [
+    ("from typing import TYPE_CHECKING", "TYPE_CHECKING"),
+    ("from typing import TYPE_CHECKING as TC", "TC"),
+    ("import typing as tp", "tp.TYPE_CHECKING"),
+])
+def test_type_checking_edges(statement: str, flag: str) -> None:
+    source = f"{statement}\nif {flag}:\n    import b\nelse:\n    import c"
+    imports = _imports_in_tree(ast.parse(source), "pkg", runtime_only=True)
+    edges = set(imports) & {"b", "c"}
+    assert edges == {"c"}
+    graph = {"a": edges, "b": {"a"}, "c": set()}
+    assert tuple(TopologicalSorter(graph).static_order()) == ("c", "a", "b")
+
+
+@pytest.mark.host
+def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
+    """Keep law-specific dispatch in the IR and specs, including future registry entries."""
+    from miniexp.model import FailureModel
+    from miniexp.materials import MATERIAL_FACTORIES
+    from miniexp.materials.failure import FAILURE_FACTORIES
+
+    concrete_ids = set(MATERIAL_FACTORIES) | (set(FAILURE_FACTORIES) - {"none"})
+    classes = _public_subclasses(Material) | _public_subclasses(FailureModel)
+    names = {cls.__name__ for cls in classes}
+    root = REPO_ROOT / "miniexp"
+    shared = [
+        *sorted((root / "elements").rglob("*.py")),
+        *sorted((root / "contact").rglob("*.py")),
+        root / "model/core.py", root / "model/entities.py",
+        root / "solver.py", root / "_solver_kernels.py", root / "resources.py",
+    ]
+    law_modules = {p.stem for p in (root / "materials").glob("law*.py")}
+    factories = {factory.__name__ for factory in MATERIAL_FACTORIES.values()}
+    for path in [*shared, root / "materials/base.py", root / "materials/failure.py"]:
+        for imported in _imports_in_file(path):
+            assert not imported.startswith("miniexp.materials.law"), f"{path} imports {imported}"
+        tree = _without_docstrings(path)
+        if path in shared:
+            _check_id_dispatch(tree, path)
+        for node in ast.walk(tree):
+            name = _referenced_name(node)
+            where = f"{path}:{getattr(node, 'lineno', 0)}"
+            assert name not in law_modules | factories, f"{where} references {name}"
+            if path not in shared:
+                continue
+            assert name not in names, f"{where} references {name}"
+            if isinstance(node, ast.Constant) and node.value in concrete_ids:
+                pytest.fail(f"{where} hardcodes {node.value!r}")
+
+    path = root / "model/materials.py"
+    _check_class_dispatch(_without_docstrings(path), names, path)
 
 
 @pytest.mark.host
 def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
-    """Enforce AGENTS.md §2 dependency order via AST inspection."""
-    model_dir = REPO_ROOT / "miniexp" / "model"
-    assert model_dir.is_dir()
-    assert not (REPO_ROOT / "miniexp" / "model.py").exists()
-    for py in model_dir.glob("*.py"):
-        imports = _imports_in_file(py)
-        for mod in imports:
-            assert not mod.startswith("warp"), f"{py.name} must not import warp (got {mod})"
-            for higher in ("miniexp.materials", "miniexp.elements", "miniexp.contact", "miniexp.solver", "miniexp.io"):
-                assert not mod.startswith(higher), f"{py.name} violates layering by importing {mod}"
+    """Check all import directions, including lazy imports, and the runtime DAG."""
+    root = REPO_ROOT / "miniexp"
+    assert (root / "model").is_dir() and not (root / "model.py").exists()
+    layers = ("precision", "model", "materials", "elements", "contact", "resources", "solver", "io")
+    rank = {name: i for i, name in enumerate(layers)}
+    rank["_solver_kernels"] = rank["solver"]
+    modules = {
+        ".".join(py.relative_to(REPO_ROOT).with_suffix("").parts).removesuffix(".__init__"): py
+        for py in root.rglob("*.py")
+    }
+    graph = {}
+    for module, py in modules.items():
+        layer = module.split(".")[1] if module != "miniexp" else None
+        assert layer is None or layer in rank, f"Unranked layer {module}"
+        runtime = set(_imports_in_file(py, runtime_only=True))
+        graph[module] = set()
+        for imported in _imports_in_file(py):
+            if layer == "model":
+                assert imported.split(".")[0] != "warp", f"{module} imports {imported}"
+            if imported.split(".")[0] != "miniexp":
+                continue
+            # From-imports can denote either a submodule or an exported symbol.
+            target = imported if imported in modules else imported.rpartition(".")[0]
+            assert target in modules, f"{module}: unresolved {imported}"
+            if layer is not None:
+                assert target != "miniexp" and rank[target.split(".")[1]] <= rank[layer], (
+                    f"{module} imports {imported}"
+                )
+            assert module != "miniexp.model.material_base", imported
+            if module == "miniexp.model.failures":
+                assert target == "miniexp.model.material_base", imported
+            if module == "miniexp.model.shell_materials":
+                assert target != "miniexp.model.materials", imported
+            if imported in runtime:
+                graph[module].add(target)
+    # CycleError includes the actual loop in its diagnostic.
+    assert len(tuple(TopologicalSorter(graph).static_order())) == len(modules)
 
-    solver_imports = _imports_in_file(REPO_ROOT / "miniexp" / "solver.py")
-    assert not any(m.startswith("miniexp.io") for m in solver_imports), (
-        f"solver.py must not import miniexp.io: {solver_imports}"
-    )
-    solver_kernel_imports = _imports_in_file(REPO_ROOT / "miniexp" / "_solver_kernels.py")
-    assert not any(m.startswith("miniexp.io") for m in solver_kernel_imports), (
-        f"_solver_kernels.py must not import miniexp.io: {solver_kernel_imports}"
-    )
-
-    res_imports = _imports_in_file(REPO_ROOT / "miniexp" / "resources.py")
-    top_level_tree = ast.parse((REPO_ROOT / "miniexp" / "resources.py").read_text(encoding="utf-8"))
-    for node in top_level_tree.body:
+    tree = ast.parse((root / "resources.py").read_text(encoding="utf-8"))
+    for node in tree.body:
         if isinstance(node, ast.Import):
             assert not any(a.name.startswith("warp") for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert not node.module.startswith("warp")
-    assert res_imports is not None
 
 
 @pytest.mark.host
@@ -557,36 +774,273 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
             handler.estimate_block_bytes(bad_fail, get_precision("float64"))
 
 
+def _material_law_type(cls: type) -> str:
+    """Read the IR identity without inventing valid parameters for every law."""
+    tree = ast.parse(dedent(inspect.getsource(cls.__post_init__)))
+    ids = [
+        node.value.value for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and any(ast.unparse(t) == "self.law_type" for t in node.targets)
+        and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+    ]
+    assert len(ids) == 1, f"Cannot identify a unique law_type for {cls.__name__}: {ids}"
+    return ids[0]
+
+
 @pytest.mark.host
-def test_state_col_tables_match_registries() -> None:
-    """Verify IR state-column tables stay in exact sync with material/failure specs."""
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_state_col_tables_match_registries(precision: str) -> None:
+    """Verify IR state-column tables and shell capabilities match the Warp specs."""
     from miniexp.materials import MATERIAL_FACTORIES, get_material_spec
     from miniexp.materials.failure import FAILURE_FACTORIES, get_failure_spec
-    from miniexp.model.materials import FAILURE_STATE_COLS, LAW_PLASTIC_STATE_COLS, LAW_STATE_COLS
+    from miniexp.model.materials import (
+        FAILURE_ALLOWED_LAWS, FAILURE_REQUIRED_PLASTIC_COLS, FAILURE_STATE_COLS,
+        LAW_PLASTIC_STATE_COLS, LAW_STATE_COLS, _validate_failure_state_cols,
+    )
+    from miniexp.model.shell_materials import PLANE_STRESS_LAWS
     from miniexp.precision import get_precision
 
-    prec = get_precision("float64")
+    prec = get_precision(precision)
+    specs = {law: get_material_spec(law, prec) for law in MATERIAL_FACTORIES}
     assert set(LAW_STATE_COLS) == set(MATERIAL_FACTORIES)
     assert set(LAW_PLASTIC_STATE_COLS) == set(MATERIAL_FACTORIES)
-    for law_type in MATERIAL_FACTORIES:
-        spec = get_material_spec(law_type, prec)
+    for law_type, spec in specs.items():
+        assert spec.law_type == law_type
         assert spec.n_state == LAW_STATE_COLS[law_type]
         assert spec.n_plastic_state == LAW_PLASTIC_STATE_COLS[law_type]
         assert 0 <= LAW_PLASTIC_STATE_COLS[law_type] <= LAW_STATE_COLS[law_type]
 
+    assert PLANE_STRESS_LAWS == {law for law, spec in specs.items() if spec.is_plane_stress}
+    laws = {cls: _material_law_type(cls) for cls in _public_subclasses(Material)}
+    assert set(laws.values()) == set(specs)
+    for cls, law_type in laws.items():
+        spec = specs[law_type]
+        assert cls.is_plane_stress == spec.is_plane_stress, cls.__name__
+        assert cls.has_membrane_viscosity == spec.has_membrane_viscosity, cls.__name__
+
     assert set(FAILURE_STATE_COLS) == set(FAILURE_FACTORIES)
+    assert set(FAILURE_REQUIRED_PLASTIC_COLS) == set(FAILURE_FACTORIES) - {"none"}
+    assert FAILURE_REQUIRED_PLASTIC_COLS == {
+        "fail_plastic_strain": 1, "fail_johnson_cook": 3, "fail_composite": 0,
+    }
+    assert FAILURE_ALLOWED_LAWS == {"fail_composite": frozenset({"law25_composite"})}
+    for law, cols in LAW_PLASTIC_STATE_COLS.items():
+        valid = {"none"}
+        if law == "law25_composite":
+            valid.add("fail_composite")
+        if cols >= 1:
+            valid.add("fail_plastic_strain")
+        if cols >= 3:
+            valid.add("fail_johnson_cook")
+        for failure in FAILURE_FACTORIES:
+            if failure in valid:
+                _validate_failure_state_cols(law, cols, failure)
+            else:
+                with pytest.raises(ValueError, match=failure):
+                    _validate_failure_state_cols(law, cols, failure)
+    # Registered laws currently expose either zero or three plastic columns.
+    for cols in (1, 2):
+        _validate_failure_state_cols("law02_johnson_cook", cols, "fail_plastic_strain")
+        with pytest.raises(ValueError, match="fail_johnson_cook"):
+            _validate_failure_state_cols("law02_johnson_cook", cols, "fail_johnson_cook")
     for fail_type in FAILURE_FACTORIES:
-        assert get_failure_spec(fail_type, prec).n_fail_state == FAILURE_STATE_COLS[fail_type]
+        spec = get_failure_spec(fail_type, prec)
+        assert spec.fail_type == fail_type
+        assert spec.n_fail_state == FAILURE_STATE_COLS[fail_type]
 
 
-def test_material_aux_bytes_estimate_covers_packed_buffers() -> None:
-    """Verify single-source aux estimator covers actual packed aux_f bytes for LAW36/70/42."""
+@pytest.mark.host
+@pytest.mark.parametrize("bad", [2**32, -2**32, np.uint64(2**64 - 1), True, 0.5])
+def test_model_rejects_indices_before_int32_cast(bad) -> None:
+    m = Model()
+    indices = np.asarray([bad])
+    with pytest.raises(ValueError, match="int32|integer"):
+        m.add_elements("tri3", 1, np.full((1, 3), bad, dtype=indices.dtype))
+    for add in (m.add_bc, m.add_load, m.add_inivel):
+        with pytest.raises(ValueError, match="int32|integer"):
+            add(indices)
+    with pytest.raises(ValueError, match="int32|integer"):
+        m.add_point_mass(indices, 1.)
+    with pytest.raises(ValueError, match="int32|integer"):
+        m.add_rwall((0., 0., 0.), (0., 0., 1.), node_indices=indices)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("name", ["D1", "D2", "D3", "D4", "eps0_dot", "eps_f_min"])
+@pytest.mark.parametrize("bad", [1e-50, 1e50])
+def test_johnson_failure_device_precision(name: str, bad: float) -> None:
+    from miniexp.materials.failure import get_failure_spec
+    from miniexp.precision import get_precision
+
+    failure = JohnsonCookFailure(1, 1, D1=.5, D4=.1)
+    setattr(failure, name, -bad if name == "D3" else bad)
+    failure.validate()
+    with pytest.raises(ValueError, match=f"{name}.*float32"):
+        get_failure_spec(failure.fail_type, get_precision("float32")).pack_params(failure)
+    packed = get_failure_spec(failure.fail_type, get_precision("float64")).pack_params(failure)
+    assert getattr(packed, name) == getattr(failure, name)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("family", ["shell4", "tri3"])
+def test_direct_hill_handler_rejects_incompatible_rate_and_section(family: str) -> None:
+    from miniexp.model import HillMaterial, ShellProperty
+    from miniexp.precision import get_precision
+
+    model = Model()
+    handler = get_element_handler(family)
+    model.add_nodes(np.zeros((handler.nodes_per_elem, 3)))
+    model.add_material(HillMaterial(1, "sheet", 2700., 70e9, .3, 2e8, .01, .25))
+    model.add_property(ShellProperty(1, thickness=.01))
+    model.add_part(Part(1, "part", 1, 1))
+    model.add_failure(JohnsonCookFailure(1, 1, D1=.5))
+    model.add_elements(family, 1, [list(range(handler.nodes_per_elem))])
+    block, = model.build_element_blocks()
+    block.failures[1].D4 = .1
+    with pytest.raises(ValueError, match="Rate-dependent"):
+        handler.init_block(block, model.nodes, "cpu", get_precision("float64"))
+    block.failures[1].D4 = 0.
+    block.properties[1].dm = .05
+    with pytest.raises(ValueError, match="viscosity"):
+        handler.init_block(block, model.nodes, "cpu", get_precision("float64"))
+
+
+@pytest.mark.host
+def test_failure_rate_capability_and_eps_max_conversion() -> None:
+    from miniexp.model import HillMaterial, HillTabMaterial, TabulatedPlasticMaterial
+
+    hill = HillMaterial(1, "sheet", 2700., 70e9, .3, 2e8, .01, .25)
+    failure = JohnsonCookFailure(1, 1, D1=.5)
+    hill.validate_with_failure(failure)
+    failure.D4 = .1
+    with pytest.raises(ValueError, match="Rate-dependent.*law32"):
+        hill.validate_with_failure(failure)
+    curves = [(0., np.array([0., .5]), np.array([1e8, 2e8]))]
+    softening = TabulatedPlasticMaterial(1, "softening", 7800., eps_max="0.25",
+                                          curves=[(0., np.array([0., .5]), np.array([2e8, 1e8]))])
+    assert softening.resolve_failure(None).eps_p_max == .25
+    tab = HillTabMaterial(1, "tab", 2700., 70e9, .3, curves)
+    tab.validate_with_failure(failure)
+    for mat in (JohnsonCookMaterial(1, "jc", 7800.), tab,
+                TabulatedPlasticMaterial(1, "tab", 7800., curves=curves)):
+        mat.eps_max = "0"
+        mat.validate()
+        assert mat.resolve_failure(None) is None
+        mat.eps_max = "0.25"
+        mat.validate()
+        assert mat.resolve_failure(None).eps_p_max == .25
+        with pytest.raises(ValueError, match="eps_max"):
+            mat.validate_with_failure(failure)
+        with pytest.raises(ValueError, match="eps_max"):
+            mat.resolve_failure(failure)
+        for bad in (None, True, "bad", "nan", -1., float("inf"), "1e-999", "-1e-999",
+                    np.array(True), np.array([.25])):
+            mat.eps_max = bad
+            with pytest.raises(ValueError, match="eps_max"):
+                mat.validate()
+            with pytest.raises(ValueError, match="eps_max"):
+                mat.resolve_failure(None)
+
+
+def _single_element(family: str, mat: Material) -> Model:
+    from miniexp.model import ShellProperty
+
+    model = Model()
+    nodes = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+             [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]
+    npe = get_element_handler(family).nodes_per_elem
+    model.add_nodes([nodes[i] for i in (0, 1, 3, 4)] if family == "tet4" else nodes[:npe])
+    model.add_material(mat)
+    model.add_property(ShellProperty(1, thickness=.01) if family in ("shell4", "tri3")
+                       else SolidProperty(1))
+    model.add_part(Part(1, "part", 1, 1))
+    model.add_elements(family, 1, [list(range(npe))])
+    model.output = OutputRequest(t_end=1e-7, max_cycles=1)
+    return model
+
+
+def _implicit_failure_cases() -> Iterator[tuple[str, Material]]:
+    from miniexp.model import HillTabMaterial, TabulatedPlasticMaterial
+
+    for family in ("hex8", "tet4", "shell4", "tri3"):
+        yield family, JohnsonCookMaterial(1, "jc", 7800., E=2e11, A=2e8, eps_max=.25)
+        yield family, TabulatedPlasticMaterial(
+            1, "tab", 7800., E=2e11, curves=[(0., np.array([0., .125]), np.array([2e8, 1e8]))],
+        )
+        if family in ("shell4", "tri3"):
+            yield family, HillTabMaterial(
+                1, "hill", 7800., 2e11, .3, [(0., np.array([0., .25]), np.array([2e8, 0.]))],
+            )
+
+
+@pytest.mark.host
+def test_explicit_failure_conflicts_at_build_and_pack() -> None:
+    from miniexp.model import PlasticStrainFailure
+    from miniexp.precision import get_precision
+
+    for family, mat in _implicit_failure_cases():
+        model = _single_element(family, mat)
+        block, = model.build_element_blocks()
+        assert block.failures[1] == PlasticStrainFailure(-1, 1, .25)
+        model.add_failure(PlasticStrainFailure(1, 1, .75))
+        with pytest.raises(ValueError, match="explicit failure"):
+            model.build_element_blocks()
+        for fid, threshold in ((1, .75), (-1, .75), (1, .25)):
+            block.failures[1] = PlasticStrainFailure(fid, 1, threshold)
+            with pytest.raises(ValueError, match="explicit failure"):
+                get_element_handler(family).init_block(block, model.nodes, "cpu", get_precision("float64"))
+
+
+def test_implicit_failures_pack_and_run() -> None:
+    from miniexp import STATUS_OK
+
+    for family, mat in _implicit_failure_cases():
+        model = _single_element(family, mat)
+        result = Solver(model, SolverConfig(device="cpu", precision="float64")).run()
+        assert result.status_code == STATUS_OK and result.cycles == 1, (family, mat.law_type)
+        np.testing.assert_array_equal(result.cell_fields["damage"], [0.])
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("family", ["hex8", "tet4", "shell4", "tri3"])
+def test_direct_handler_checks_connectivity(family: str) -> None:
+    from miniexp.precision import get_precision
+
+    handler = get_element_handler(family)
+    model = _single_element(family, ElasticMaterial(1, "el", 7800., E=2e11))
+    block, = model.build_element_blocks()
+    conn = block.conn.astype(np.int64)
+    for bad in (conn + 2**32, conn + .9, conn.astype(bool), conn - 1, conn + 1, conn.ravel(), conn[:, :-1]):
+        block.conn = bad
+        with pytest.raises(ValueError, match="ElementBlock.conn"):
+            handler.init_block(block, model.nodes, "cpu", get_precision("float64"))
+
+
+@pytest.mark.host
+def test_device_int32_rejects_narrowing() -> None:
+    from miniexp.elements._common import to_int32_device
+
+    for bad in ([0., 1.], [False], [0, True], [2**31], [-2**31 - 1], [np.uint64(2**64 - 1)]):
+        with pytest.raises(ValueError, match="integer|int32"):
+            to_int32_device(bad, "cpu")
+
+
+def test_material_aux_bytes_estimate_covers_packed_buffers(device: str) -> None:
+    """Include both the floating payload and int32 metadata in the table estimate."""
     from miniexp.materials import get_material_spec
     from miniexp.model import HyperelasticMaterial, TabulatedFoamMaterial, TabulatedPlasticMaterial
     from miniexp.model.materials import estimate_material_table_bytes
     from miniexp.precision import get_precision
 
     mats = [
+        TabulatedPlasticMaterial(
+            1, "dense", 7800., E=2e11,
+            curves=[(0., np.linspace(0., 1., 1000), np.linspace(3e8, 4e8, 1000))],
+        ),
+        TabulatedPlasticMaterial(
+            1, "extrapolated", 7800., E=2e11,
+            curves=[(rate, np.array([.2, .3, .4]) * rate, np.array([1e8, 3e8, 2e8]))
+                    for rate in (1., 10.)],
+        ),
         TabulatedPlasticMaterial(
             1, "t36", 7800.0, E=2e11, nu=0.3,
             curves=[
@@ -609,10 +1063,77 @@ def test_material_aux_bytes_estimate_covers_packed_buffers() -> None:
         for mat in mats:
             spec = get_material_spec(mat.law_type, prec)
             assert spec.pack_block_params is not None
-            _arr, aux_f, _aux_i = spec.pack_block_params([mat], "cpu", prec)
+            _arr, aux_f, aux_i = spec.pack_block_params([mat], device, prec)
             est = estimate_material_table_bytes({1: mat}, fsize)
-            actual = int(aux_f.size) * fsize
+            actual = aux_f.capacity + aux_i.capacity
             assert est >= actual, f"{mat.law_type}/{prec_name}: est={est} < actual={actual}"
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_persistent_block_and_wall_estimates(device: str, precision: str) -> None:
+    """Compare both planning paths with every supported law/family allocation."""
+    import warp as wp
+
+    from miniexp.contact.rwall import RigidWallHandler
+    from miniexp.materials import MATERIAL_FACTORIES, get_material_spec
+    from miniexp.model import (
+        CompositeFailure, CowperSymondsMaterial, HyperelasticMaterial, ShellPly, ShellProperty,
+        TabulatedFoamMaterial, TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
+    )
+    from miniexp.precision import get_precision
+    from miniexp.resources import _default_block_bytes
+    from test_m7_composite import _material
+    from test_m7_hill import _coupon
+
+    prec = get_precision(precision)
+    mats = [
+        ElasticMaterial(1, "el", 7800., E=2e11),
+        JohnsonCookMaterial(1, "jc", 7800., E=2e11, A=2e8),
+        ZerilliArmstrongMaterial(1, "za", 7800., E=2e11, C0=2e8),
+        _material(failure=CompositeFailure(1, 1, wp_max=1.e6)),
+        _coupon(32),
+        ViscoelasticMaterial(1, "visco", 1000., K_inf=1e9, G_inf=1e8),
+        TabulatedPlasticMaterial(1, "tab", 7800., E=2e11,
+                                 curves=[(0., np.linspace(0., 1., 1000), np.linspace(3e8, 4e8, 1000))]),
+        HyperelasticMaterial.from_neo_hookean(1, 1000., 1e6),
+        _coupon(43),
+        CowperSymondsMaterial(1, "cs", 7800., E=2e11, A=2e8, C=5000., P=5.),
+        TabulatedFoamMaterial(1, "foam", 100., E0=1e6,
+                              load_curve=(np.array([0., .5]), np.array([0., 1e5]))),
+    ]
+    assert {mat.law_type for mat in mats} == set(MATERIAL_FACTORIES)
+    for mat in mats:
+        spec = get_material_spec(mat.law_type, prec)
+        for family in ("hex8", "tet4", "shell4", "tri3"):
+            shell = family in ("shell4", "tri3")
+            if (shell and spec.needs_kinematics) or (not shell and spec.is_plane_stress):
+                continue
+            handler = get_element_handler(family)
+            model = Model()
+            model.add_nodes(np.zeros((handler.nodes_per_elem, 3)))
+            model.add_material(mat)
+            if spec.n_plastic_state:
+                model.add_failure(JohnsonCookFailure(1, 1, D1=.5))
+            plies = (ShellPly(0., .01),) if mat.requires_layered_shell else ()
+            model.add_property(ShellProperty(1, thickness=.01, n_ipts=1, plies=plies)
+                               if shell else SolidProperty(1))
+            model.add_part(Part(1, "part", 1, 1))
+            model.add_elements(family, 1, [list(range(handler.nodes_per_elem))])
+            block, = model.build_element_blocks()
+            state = handler.init_block(block, model.nodes, device, prec)
+            # The shared reference coordinate upload is budgeted once in temp_init_bytes.
+            actual = sum(a.capacity for k, a in vars(state).items()
+                         if isinstance(a, wp.array) and k != "_x0_init")
+            estimate = handler.estimate_block_bytes(block, prec)
+            assert estimate == _default_block_bytes(block, precision)
+            assert estimate >= actual, (family, mat.law_type, estimate, actual)
+
+    model = Model()
+    model.add_nodes(np.zeros((3, 3)))
+    model.add_rwall((0., 0., 0.), (0., 0., 1.))
+    wall = RigidWallHandler(model.rigid_walls[0], model.num_nodes, device, prec)
+    actual = sum(a.capacity for a in vars(wall).values() if isinstance(a, wp.array))
+    assert actual == estimate_model_memory(model, [], precision).contact_bytes == 3 * 4 + 48
 
 
 @pytest.mark.host

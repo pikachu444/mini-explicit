@@ -113,9 +113,8 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
             + hg_cols * fsize
         )
         total = n_elem * per_elem
-        total += len(block.materials) * (32 * fsize + 8)
-        total += len(block.properties) * (6 * fsize + 4)
-        total += block.shell_orientation_bytes(fsize)
+        total += block.fixed_material_bytes(fsize)
+        total += block.shell_property_bytes(fsize)
         total += estimate_material_table_bytes(block.materials, fsize)
         return int(total)
     hg_cols = 12 if block.elem_type == "hex8" else 0
@@ -129,7 +128,7 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
         + hg_cols * fsize  # hg_state
     )
     total = n_elem * per_elem
-    total += len(block.materials) * (32 * fsize + 8)
+    total += block.fixed_material_bytes(fsize)
     prop_floats = 3 if block.elem_type == "tet4" else 5
     total += len(block.properties) * (prop_floats * fsize)
     total += estimate_material_table_bytes(block.materials, fsize)
@@ -169,7 +168,7 @@ def estimate_model_memory(
     contact_bytes = 0
     for rw in model.rigid_walls:
         n_slaves = n_nodes if rw.node_indices is None else int(rw.node_indices.size)
-        contact_bytes += n_slaves * 4
+        contact_bytes += n_slaves * 4 + 2 * 3 * 8  # normal and friction impulses (vec3d)
     if len(model.rigid_walls) > 1:
         contact_bytes += n_nodes * 3 * fsize  # _rwall_v_ref
 

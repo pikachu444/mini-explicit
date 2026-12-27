@@ -65,6 +65,50 @@ def _plate(device: str, prec: str, mat: CompositeShellMaterial, angles=(0.,),
     return Solver(model, SolverConfig(device=device, precision=prec))
 
 
+@pytest.mark.host
+@pytest.mark.parametrize("family", ["shell4", "tri3"])
+def test_direct_handler_requires_canonical_failure_and_section(family: str) -> None:
+    from miniexp.elements import get_element_handler
+    from miniexp.model import ElementBlock
+    from miniexp.precision import get_precision
+
+    failure = CompositeFailure(1, 1, wp_max=4.)
+    mat = _material(failure=failure)
+    prop = ShellProperty(1, thickness=THICKNESS, n_ipts=1, ish3n=1,
+                         plies=(ShellPly(0., THICKNESS, material_id=1),))
+    handler = get_element_handler(family)
+    ids = np.ones(1, dtype=np.int32)
+    block = ElementBlock(
+        elem_type=family, formulation=1, law_type=mat.law_type, failure_type=failure.fail_type,
+        conn=np.arange(handler.nodes_per_elem, dtype=np.int32)[None, :],
+        mat_ids=ids, prop_ids=ids, part_ids=ids, elem_ids=ids.astype(np.int64),
+        materials={1: mat}, properties={1: prop},
+    )
+
+    def pack(**changes):
+        return handler.init_block(replace(block, **changes), SQUARE, "cpu", get_precision("float64"))
+
+    with pytest.raises(ValueError, match="block.failures"):
+        pack()
+    with pytest.raises(ValueError, match="block.failures"):
+        pack(failure_type=None)
+    for other in (replace(failure), replace(failure, wp_max=8.)):
+        with pytest.raises(ValueError, match="must match"):
+            pack(failures={1: other})
+    block.failures = {1: failure}
+    with pytest.raises(ValueError, match="layered shell"):
+        pack(properties={1: replace(prop, plies=())})
+    other_prop = replace(prop, prop_id=2, plies=(ShellPly(0., THICKNESS, material_id=2),))
+    with pytest.raises(ValueError, match="ply material_id"):
+        pack(properties={2: other_prop}, prop_ids=ids * 2)
+    # An unused section need not match this material.
+    state = pack(properties={1: prop, 2: other_prop})
+    values = np.zeros(state.state.shape)
+    values[0, 0] = 1.
+    state.state.assign(values)
+    assert handler.extract_cell_fields(state)["damage"][0] == pytest.approx(.25)
+
+
 def _qbar(mat: CompositeShellMaterial, angle: float) -> np.ndarray:
     """Reduced stiffness from the engineering compliance and work conjugacy."""
     s11, s22, s12 = 1 / mat.E11, 1 / mat.E22, -mat.nu12 / mat.E11
@@ -208,6 +252,21 @@ def test_tsai_wu_yield_onset(device, prec):
     _increment(sol, .004 * strain)
     assert np.all(state.state.numpy()[:, 0] > 0)
     assert not state.stress.numpy()[:, 2, 2].any()
+
+
+@PRECISIONS
+def test_damage_uses_packed_work_limit(device: str, prec: str) -> None:
+    failure = CompositeFailure(1, 1, wp_max=1e5)
+    mat = _material(sig_1yc=1200e6, sig_2yc=200e6, failure=failure)
+    sol = _plate(device, prec, mat)
+    shear = np.array([0., 0., mat.sig_12yt / mat.G12])
+    _increment(sol, .99 * shear)
+    _increment(sol, .02 * shear)
+    handler, state = sol.block_states[0]
+    before = handler.extract_cell_fields(state)["damage"].copy()
+    np.testing.assert_allclose(before, .396, rtol=1e-5)
+    failure.wp_max *= 2
+    np.testing.assert_array_equal(handler.extract_cell_fields(state)["damage"], before)
 
 
 @PRECISIONS

@@ -40,12 +40,13 @@ SI parameters:
 
 import functools
 import math
+from typing import Any
 
 import numpy as np
 import warp as wp
 
 from miniexp.materials.base import MaterialLawSpec, midpoint_work
-from miniexp.model import CompositeFailure, CompositeShellMaterial
+from miniexp.model import CompositeShellMaterial
 from miniexp.precision import Precision
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
@@ -59,14 +60,22 @@ def _check_precision(prec: Precision, *values: float) -> None:
         raise ValueError(f"LAW25 parameters not representable in {prec.name}")
 
 
-def check_rupture_precision(mat: CompositeShellMaterial, failure: CompositeFailure,
-                            prec: Precision) -> None:
-    """A rounded rupture threshold must not latch at zero damage onset."""
-    f = prec.np_float
-    for axis, onset, limit in ((1, mat.eps_t1, failure.eps_f1),
-                               (2, mat.eps_t2, failure.eps_f2)):
-        if limit and f(limit) <= f(onset):
-            raise ValueError(f"LAW25 requires eps_f{axis} > eps_t{axis} at {prec.name} precision")
+def _extract_law25_shell_fields(st: Any, block_state: Any, fields: dict) -> None:
+    # SIGEPS25C (engine/source/materials/mat/mat025/sigeps25c.F)
+    # reports progressive damage even before a total rupture latches.
+    damage = np.max(st[:, :, 3:5], axis=(1, 2))
+    work = np.max(st[:, :, 0], axis=1)
+    if block_state.n_fail_state >= 1:
+        # Use the same material slots and precision-rounded rupture limits as the kernel.
+        params = block_state.fail_params_arr.numpy()
+        if "wp_max" in (params.dtype.names or ()):
+            mat_idx = np.asarray(block_state.elem_mat_idx.numpy(), dtype=np.int64)
+            limits = np.asarray(params["wp_max"], dtype=np.float64)[mat_idx]
+            mask = limits > 0.0
+            ratio = work[mask] / limits[mask]
+            damage[mask] = np.maximum(damage[mask], np.minimum(1.0, ratio))
+    fields["damage"] = np.maximum(damage, fields.get("damage", 0.0))
+    fields["plastic_work_density"] = work
 
 
 @functools.lru_cache(maxsize=4)
@@ -253,65 +262,17 @@ def make_law25_spec(prec: Precision) -> MaterialLawSpec:
             if t and f(t) >= f(m):
                 raise ValueError(f"LAW25 softening interval collapses at {prec.name} precision")
         if mat.failure is not None:
-            check_rupture_precision(mat, mat.failure, prec)
+            # Direct pack_params callers do not pass through the block pair validator.
+            _check_precision(prec, mat.failure.eps_f1, mat.failure.eps_f2, mat.failure.wp_max)
+            for axis, onset, limit in ((1, mat.eps_t1, mat.failure.eps_f1),
+                                       (2, mat.eps_t2, mat.failure.eps_f2)):
+                if limit and f(limit) <= f(onset):
+                    raise ValueError(f"LAW25 requires eps_f{axis} > eps_t{axis} at {prec.name} precision")
         return p
 
     return MaterialLawSpec(
         law_type="law25_composite", n_state=6, param_struct=Law25Params,
         pack_params=pack_params, update_stress=update_stress, sound_speed=sound_speed,
         tangent_shear=tangent_shear, is_plane_stress=True,
-    )
-
-
-@functools.lru_cache(maxsize=4)
-def make_composite_failure_spec(prec: Precision):
-    """Ioff=6, NFIS3 in mat25_tsaiwu_c.F90 and sigeps25c.F.
-
-    Column 0 (n_fail_state=1) latches total ply rupture. The section keeps
-    the triggering stress, then reduces every component by 20% per cycle.
-    Reaching dmax alone counts toward deletion but retains directional
-    stiffness and does not start the 0.8 decay. Full deletion follows the
-    solver's immediate mass rebuild instead of the native OFF ramp.
-    """
-    from miniexp.materials.failure import FailureLawSpec
-
-    f_t, m_t = prec.wp_float, prec.wp_mat33
-
-    @wp.struct
-    class CompositeFailParams:
-        eps_f1: f_t
-        eps_f2: f_t
-        wp_max: f_t
-
-    @wp.func
-    def check_failure(
-        sigma: m_t, state: wp.array2d(dtype=f_t), fail_state: wp.array2d(dtype=f_t),
-        ip: wp.int32, dt: f_t, fp: CompositeFailParams,
-    ) -> wp.int32:
-        if fail_state[ip, 0] >= f_t(1.0):
-            return wp.int32(1)
-        if dt > f_t(0.0):
-            if ((fp.wp_max > f_t(0.0) and state[ip, 0] >= fp.wp_max)
-                    or (fp.eps_f1 > f_t(0.0) and state[ip, 1] >= fp.eps_f1)
-                    or (fp.eps_f2 > f_t(0.0) and state[ip, 2] >= fp.eps_f2)):
-                fail_state[ip, 0] = f_t(1.0)
-                return wp.int32(1)
-            if state[ip, 5] >= f_t(1.0):
-                return wp.int32(2)
-        return wp.int32(0)
-
-    def pack_params(failure: CompositeFailure) -> CompositeFailParams:
-        if not isinstance(failure, CompositeFailure):
-            raise ValueError("LAW25 Ioff=6 requires CompositeFailure")
-        failure.validate()
-        _check_precision(prec, failure.eps_f1, failure.eps_f2, failure.wp_max)
-        p = CompositeFailParams()
-        p.eps_f1 = failure.eps_f1
-        p.eps_f2 = failure.eps_f2
-        p.wp_max = failure.wp_max
-        return p
-
-    return FailureLawSpec(
-        fail_type="fail_composite", n_fail_state=1, param_struct=CompositeFailParams,
-        pack_params=pack_params, check_failure=check_failure,
+        has_membrane_viscosity=True, extract_shell_cell_fields=_extract_law25_shell_fields,
     )

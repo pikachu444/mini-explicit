@@ -14,10 +14,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from numbers import Integral
+from typing import ClassVar, Optional
 
 import numpy as np
 
-from miniexp.model.material_base import FailureModel, Material
+from miniexp.model.failures import CompositeFailure, PlasticStrainFailure
+from miniexp.model.material_base import FailureModel, Material, _checked_eps_max, _StrainLimitMaterial
 
 PLANE_STRESS_LAWS = frozenset({"law25_composite", "law32_hill", "law43_hill_tab"})
 
@@ -45,6 +47,10 @@ class HillMaterial(Material):
     to thickness strain ratios in tension along 0, 45 and 90 degrees.
     """
 
+    is_plane_stress: ClassVar[bool] = True
+    # m32plas.F uses a component maximum, while our rate is a principal rate.
+    supports_rate_dependent_failure: ClassVar[bool] = False
+
     E: float
     nu: float
     A: float
@@ -68,11 +74,13 @@ class HillMaterial(Material):
 
 
 @dataclass
-class HillTabMaterial(Material):
+class HillTabMaterial(_StrainLimitMaterial):
     """LAW43. Curves hold (rate, equivalent plastic strain, yield stress).
 
     With eps_max=0, only a terminal zero on the first curve implies failure.
     """
+
+    is_plane_stress: ClassVar[bool] = True
 
     E: float
     nu: float
@@ -89,8 +97,7 @@ class HillTabMaterial(Material):
 
     def validate(self) -> None:
         _validate_hill(self)
-        if not 0 <= self.eps_max < math.inf:
-            raise ValueError("LAW43 eps_max must be finite and nonnegative")
+        _checked_eps_max(self.mat_id, self.eps_max)
         if not 1 <= len(self.curves) <= 10:
             raise ValueError("LAW43 requires 1..10 yield curves")
         previous = -1.0
@@ -106,23 +113,27 @@ class HillTabMaterial(Material):
                 raise ValueError("LAW43 requires increasing strain from zero and nonnegative "
                                  "finite yield stresses with positive initial yield")
 
+    def estimate_table_bytes(self, fsize: int) -> int:
+        n_pts = sum(len(c[1]) for c in self.curves)
+        return (2 * n_pts + len(self.curves)) * fsize + 8 * len(self.curves)
 
-@dataclass
-class CompositeFailure(FailureModel):
-    """LAW25 Ioff=6. Zero disables each rupture limit, leaving directional damage."""
-
-    eps_f1: float = 0.0
-    eps_f2: float = 0.0
-    wp_max: float = 0.0
-
-    def __post_init__(self) -> None:
-        self.fail_type = "fail_composite"
-        self.validate()
-
-    def validate(self) -> None:
-        limits = (self.eps_f1, self.eps_f2, self.wp_max)
-        if not all(0 <= v < math.inf for v in limits):
-            raise ValueError("LAW25 requires nonnegative finite rupture limits")
+    def resolve_failure(self, explicit: Optional[FailureModel]) -> Optional[FailureModel]:
+        eps_max = self._strain_limit(explicit)
+        if eps_max == 0.0:
+            # engine/source/materials/mat/mat043/sigeps43c.F:119-126,384-386.
+            # No extrapolated zero. Shared deletion uses >=, SIGEPS43C uses >.
+            _, strain, strength = self.curves[0]
+            if strength[-1] == 0.0:
+                if explicit is not None:
+                    raise ValueError(
+                        f"LAW43 material {self.mat_id} has both a terminal zero and explicit failure"
+                    )
+                eps_max = float(strain[-1])
+        if explicit is not None:
+            return explicit
+        if eps_max > 0.0:
+            return PlasticStrainFailure(fail_id=-self.mat_id, mat_id=self.mat_id, eps_p_max=eps_max)
+        return None
 
 
 @dataclass
@@ -133,6 +144,10 @@ class CompositeShellMaterial(Material):
     wp_max are work per volume. Paired eps_t/eps_m activate directional
     tensile softening. A separate failure criterion controls ply rupture.
     """
+
+    is_plane_stress: ClassVar[bool] = True
+    has_membrane_viscosity: ClassVar[bool] = True
+    requires_layered_shell: ClassVar[bool] = True
 
     E11: float
     E22: float
@@ -191,3 +206,18 @@ class CompositeShellMaterial(Material):
         for onset, limit in ((self.eps_t1, failure.eps_f1), (self.eps_t2, failure.eps_f2)):
             if limit and not 0 < onset < limit:
                 raise ValueError("LAW25 directional failure requires 0 < eps_t < eps_f")
+
+    def resolve_failure(self, explicit: Optional[FailureModel]) -> Optional[FailureModel]:
+        if explicit is not None and self.failure is not None:
+            raise ValueError(f"Duplicate LAW25 failure for material {self.mat_id}")
+        failure = explicit or self.failure
+        if failure is not None:
+            self.validate_failure(failure)
+        return failure
+
+    def validate_with_failure(self, explicit: Optional[FailureModel]) -> None:
+        self.resolve_failure(explicit)
+
+    def validate_block_failure(self, failure: Optional[FailureModel]) -> None:
+        # A resolved embedded criterion is not a second registration.
+        super().validate_block_failure(None if failure is self.failure else failure)

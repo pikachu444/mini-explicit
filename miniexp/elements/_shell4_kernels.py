@@ -209,7 +209,7 @@ def _build_shell4_kernels(
     PropParams = _get_prop_struct(prec, oriented)
     Result = wp.types.vector(length=8, dtype=f_t)
     integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 5)
-    has_dm = law_type == "law25_composite"
+    has_dm = mat_spec.has_membrane_viscosity
     add_viscosity = make_membrane_viscosity(prec)
     local_frame, shape_derivs_and_area, init_shell4_geom, shell4_reassemble_active_mass = (
         make_quad_geometry(prec, 9.0, oriented)

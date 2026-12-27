@@ -100,7 +100,7 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
     History = wp.types.matrix(shape=(18 if oriented else 9, 9 + n_state + n_fail), dtype=f_t)
     Result = wp.types.vector(length=8, dtype=f_t)
     mat_g, fail_check = mat_spec.tangent_shear, fail_spec.check_failure
-    progressive = fail_spec.fail_type == "fail_composite"
+    progressive = fail_spec.progressive_shell_rupture
     physical_hg = hg_cols == 12
     plastic_hg = physical_hg and mat_spec.n_plastic_state > 0
     flow_stress = mat_spec.yield_stress
