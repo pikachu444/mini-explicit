@@ -206,19 +206,20 @@ def test_line_block_layouts_and_rotation(precision: str, size: int) -> None:
         m.add_elements(kind, pid, [[0, 1]])
     m.add_elements("beam", 1, [[1, 0]], orientations=np.arange(6, dtype=np.float32)[None, ::2])
     m.validate()
-    beam, truss, axial, torsion = m.build_element_blocks()
+    beam, truss, axial_lin, axial_tab, torsion = m.build_element_blocks()
     assert beam.orientations.dtype == np.float64 and beam.orientations.flags.c_contiguous
     np.testing.assert_array_equal(beam.orientations, [[0, 0, 0], [0, 2, 4]])
     assert truss.orientations is None
-    assert (axial.formulation, torsion.formulation) == (4, 13)
-    for block in (axial, torsion):
+    assert (axial_lin.formulation, axial_tab.formulation, torsion.formulation) == (4, 4, 13)
+    for block in (axial_lin, axial_tab, torsion):
         assert block.law_type is block.failure_type is None
         assert not block.materials and not block.failures and not block.mat_ids.any()
     fixed = 7 * size + 4 + 8 + size + 4  # elastic, no-failure, density and two dummy arrays
     for block, rotational, expected in [
         (beam, True, 2 * (32 + 11 * size) + fixed + 8 + 10 * size + 8),
         (truss, False, 32 + 4 * size + fixed + 3 * size),
-        (axial, False, 2 * (36 + 2 * size) + 2 * 7 * size + 6 * size + 3 * 4),
+        (axial_lin, False, (36 + 2 * size) + 7 * size),
+        (axial_tab, False, (36 + 2 * size) + 7 * size + 6 * size + 2 * 4),
         (torsion, True, 36 + 15 * size + 18 * size),
     ]:
         est = estimate_model_memory(m, [block], precision)
@@ -233,10 +234,14 @@ def test_line_block_layouts_and_rotation(precision: str, size: int) -> None:
     with pytest.raises(ValueError, match="material_id"):
         m.validate()
     beam.materials.clear()
-    axial.mat_ids[0] = 1
-    for block in (beam, axial):
+    axial_lin.mat_ids[0] = 1
+    for block in (beam, axial_lin):
         with pytest.raises(ValueError, match="materials"):
             _default_block_bytes(block, precision)
+    # Manually mixing linear and tabulated TYPE4 properties in one block must fail fast.
+    mixed = replace(axial_tab, properties={3: m.properties[3], 4: m.properties[4]})
+    with pytest.raises(ValueError, match="Cannot mix linear and tabulated"):
+        get_element_handler("spring").init_block(mixed, m.nodes, "cpu", get_precision(precision))
 
 
 def test_orientation_validation() -> None:

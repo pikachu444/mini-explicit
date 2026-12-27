@@ -102,6 +102,9 @@ class Property:
         self.validate_for_element(elem_type)
         return 0
 
+    def block_group_key(self, elem_type: str) -> Any:
+        return self.formulation_for(elem_type)
+
     def estimate_block_bytes(self, block: Any, fsize: int) -> int:
         raise NotImplementedError
 
@@ -348,6 +351,10 @@ class SpringProperty(Property):
     def formulation_for(self, elem_type: str) -> int:
         self.validate_for_element(elem_type)
         return 4
+
+    def block_group_key(self, elem_type: str) -> Any:
+        # Separate linear and tabulated kernels so response selection stays compile-time.
+        return (self.formulation_for(elem_type), self.force_curve is not None)
 
     def estimate_curve_bytes(self, fsize: int) -> int:
         """Packed abscissae and ordinates. CSR offsets are shared by the block."""

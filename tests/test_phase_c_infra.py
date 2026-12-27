@@ -310,7 +310,6 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     """Check all import directions, including lazy imports, and the runtime DAG."""
     root = REPO_ROOT / "miniexp"
     assert (root / "model").is_dir() and not (root / "model.py").exists()
-    assert len((root / "model/properties.py").read_text(encoding="utf-8").splitlines()) <= 400
     layers = ("precision", "model", "materials", "elements", "contact", "resources", "solver", "io")
     rank = {name: i for i, name in enumerate(layers)}
     rank["_solver_kernels"] = rank["solver"]
@@ -790,7 +789,15 @@ def test_unique_element_modules(device: str, precision: str, family: str) -> Non
     }[family]
     prec = get_precision(precision)
     names = ("init_geom", "reassemble_active_mass", "internal_forces")
-    if family in ("spring4", "spring13"):
+    if family == "spring4":
+        linear = factory(prec, False)
+        tabulated = factory(prec, True)
+        for name in ("init_geom", "reassemble_active_mass"):
+            assert linear[name] is tabulated[name], name
+        assert linear["internal_forces"].module is not tabulated["internal_forces"].module
+        kernels = {name: linear[name] for name in names}
+        kernels["tabulated internal_forces"] = tabulated["internal_forces"]
+    elif family == "spring13":
         spring = factory(prec)
         kernels = {name: spring[name] for name in names}
         assert all(factory(prec)[name] is kernel for name, kernel in kernels.items())

@@ -130,7 +130,10 @@ class SpringHandler:
         elif block.formulation == 4:
             if block.orientations is not None:
                 raise ValueError("TYPE4 spring does not support orientations")
-            kernels = _build_spring4_kernels(prec)
+            tabulated_flags = {p.force_curve is not None for p in block.properties.values()}
+            if len(tabulated_flags) != 1:
+                raise ValueError("Cannot mix linear and tabulated TYPE4 SpringProperty in one ElementBlock")
+            kernels = _build_spring4_kernels(prec, tabulated=next(iter(tabulated_flags)))
             width = 1
         else:
             raise ValueError(f"Unsupported spring formulation {block.formulation}")

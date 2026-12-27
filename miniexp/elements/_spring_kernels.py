@@ -119,8 +119,8 @@ def _spring_geometry(prec: Precision, rotational: bool):
     return Params, init_geom, reassemble_active_mass
 
 
-@functools.lru_cache(maxsize=2)
-def _build_spring4_kernels(prec: Precision):
+@functools.lru_cache(maxsize=4)
+def _build_spring4_kernels(prec: Precision, tabulated: bool = False):
     f_t, vec = prec.wp_float, prec.wp_vec3
     Params, init_geom, mass_kernel = _spring_geometry(prec, False)
 
@@ -145,26 +145,27 @@ def _build_spring4_kernels(prec: Precision):
     ):
         """Return current elastic force and its signed integral over physical extension."""
         half = wp.float64(0.5)
-        if offsets.shape[0] == 0 or offsets[pid] == offsets[pid + 1]:
+        if wp.static(not tabulated):
             k = wp.float64(p.k) / scale
             return k * new, half * k * (old + new) * (new - old)
-        first, end = offsets[pid], offsets[pid + 1]
-        stride = scale * wp.float64(p.a_scale)
-        low, high = wp.min(old, new), wp.max(old, new)
-        left, lo = curve_point(table, first, end, low / stride)
-        right, hi = curve_point(table, first, end, high / stride)
-        # Walk only crossed interior knots, in the same order for both directions.
-        # At the two extrapolated ends the adjacent segment slope is unchanged.
-        area = wp.float64(0.0)
-        x, y = low, left
-        for knot in range(lo + 1, hi + 1):
-            xk, yk = stride * wp.float64(table[knot, 0]), wp.float64(table[knot, 1])
-            area += half * (y + yk) * (xk - x)
-            x, y = xk, yk
-        area += half * (y + right) * (high - x)
-        if new < old:
-            return left, -area
-        return right, area
+        else:
+            first, end = offsets[pid], offsets[pid + 1]
+            stride = scale * wp.float64(p.a_scale)
+            low, high = wp.min(old, new), wp.max(old, new)
+            left, lo = curve_point(table, first, end, low / stride)
+            right, hi = curve_point(table, first, end, high / stride)
+            # Walk only crossed interior knots, in the same order for both directions.
+            # At the two extrapolated ends the adjacent segment slope is unchanged.
+            area = wp.float64(0.0)
+            x, y = low, left
+            for knot in range(lo + 1, hi + 1):
+                xk, yk = stride * wp.float64(table[knot, 0]), wp.float64(table[knot, 1])
+                area += half * (y + yk) * (xk - x)
+                x, y = xk, yk
+            area += half * (y + right) * (high - x)
+            if new < old:
+                return left, -area
+            return right, area
 
     @wp.func
     def free_mobility(

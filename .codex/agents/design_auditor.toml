@@ -28,8 +28,8 @@ Audit each item below.
    keys, no postponed annotations in Warp-decorated modules, fuse_fp=False and
    enable_backward=False on regular and unique modules. Keep host-only modules
    free of Warp decorators to preserve PTX cache reuse.
-5. Check line limits of 400 for material, failure, model and I/O submodules
-   and 800 for element families and solver.py.
+5. Check module cohesion: flag unrelated responsibilities or mixed keyword
+   families without enforcing arbitrary numeric line limits.
 6. Probe AST guardrail coverage for aliases, relative imports, executable literals,
    indirect subclasses and new registry entries. Identify M8-M13 risks for 1D
    elements, penalty, self and tied contact, LS-DYNA input and CPU/GPU scaling.

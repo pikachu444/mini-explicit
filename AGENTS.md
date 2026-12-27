@@ -27,10 +27,9 @@ precision.py
 ```
 Lower layers must never import higher layers.
 
-### File-size budgets & package splitting
-- Individual material/failure modules & I/O submodules: **target `<= 400` lines**.
-- Element families (`hex8.py`, `tet4.py`, `shell4.py`) and `solver.py`: **target `<= 800` lines**.
-- When a file exceeds ~800 lines or accumulates multiple distinct keyword families, split cleanly into a cohesive package (e.g., `miniexp/io/rad/{__init__,cards,starter,materials,engine}.py`). Keep re-exports clean in `__init__.py`.
+### Module cohesion & package splitting
+- Keep each module focused on a single cohesive responsibility; do **not** artificially split cohesive code just to hit a numeric line count.
+- When a file accumulates multiple distinct responsibilities or keyword families, split cleanly into a cohesive package (e.g., `miniexp/io/rad/{__init__,cards,starter,materials,engine}.py`). Keep re-exports clean in `__init__.py`.
 
 ### Extension contracts
 - **Constitutive laws**: Implement `MaterialLawSpec` (`miniexp/materials/base.py`), register in `miniexp/materials/__init__.py`. Use optional `pack_block_params` for tabulated/CSR laws.
@@ -89,7 +88,7 @@ Lower layers must never import higher layers.
 - **Codex-first execution (Antigravity quota-saving default)**:
   - **Builder (`gpt-6.3-astra`, `high`, `workspace-write`)**: When Codex CLI is available, delegate OpenCourant Fortran source inspection, core/I/O/CLI/test implementation, post-audit fixes (including small multi-file edits), and milestone documentation/manual updates (`docs/*.md`, `README.md`, `docs/build_manual.py`) in consolidated batches. Builder verifies with `pytest` before returning and never commits or pushes.
   - **Independent Auditor (`gpt-6.3-astra`, `xhigh`, `-s read-only`)**: Always runs in a **brand-new thread** with zero shared context from Builder (capped at 1–2 rounds), auditing `git diff`, `AGENTS.md` compliance, numerical invariants, and running read-only adversarial probes. Pair with optional `duet` (`duet_direct`) formula/sign/dimension cross-checks when useful.
-  - **Independent Design & Coupling Auditor (`.codex/agents/design_auditor.toml`, `gpt-6.3-astra`, `xhigh`, `-s read-only`)**: Runs alongside correctness auditing in a brand-new thread with zero shared context from Builder before committing milestones or architectural changes, auditing `git diff`, one-way layering, shared-layer decoupling, `isinstance` chains, `MaterialLawSpec`/`FailureLawSpec` capability flags/hooks, file-size budgets, and AST guardrails.
+  - **Independent Design & Coupling Auditor (`.codex/agents/design_auditor.toml`, `gpt-6.3-astra`, `xhigh`, `-s read-only`)**: Runs alongside correctness auditing in a brand-new thread with zero shared context from Builder before committing milestones or architectural changes, auditing `git diff`, one-way layering, shared-layer decoupling, `isinstance` chains, `MaterialLawSpec`/`FailureLawSpec` capability flags/hooks, file cohesion, and AST guardrails.
 - **Orchestrator (Antigravity — minimal-turn role)**: Owns `AGENTS.md`, concise high-level spec/prompt authoring (avoid bulk-reading OpenCourant Fortran files directly), launching Builder/Auditor, lightweight final sanity check (`git status`, `git diff --stat`, key numbers), `git commit`/`push`, and concise user reporting. Optional non-confidential advisory or drafting work may be delegated to verified external skills (`gemini-web` / `duet`).
 - **Portable Architecture Advisor (`fem-architecture-advisor`)** — reserve for milestones introducing new architectural layers, protocols, or major structural refactors (do not invoke by default on routine law/element additions); aligned to the **M8–M13** roadmap (truss/beam/spring, penalty/self/tied contact, LS-DYNA `.k` reader, 100k–1M performance scaling) with 3-tier fallback across any machine or server:
   1. **Antigravity workspace**: `.agents/agents/fem-architecture-advisor/agent.md` on `Gemini Carbon (High)` (read-only).

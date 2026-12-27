@@ -196,3 +196,27 @@ def test_shared_beam_truss_node_can_rotate(device: str, precision: str) -> None:
     solver = Solver(m, SolverConfig(device=device, precision=precision))
     np.testing.assert_array_equal(solver.omega.numpy()[1], [0, 0, 7])
     assert solver.rot_mass.numpy()[0] == 0 < solver.rot_mass.numpy()[1]
+
+
+def test_spring4_mixed_linear_and_tabulated_blocks(device: str, precision: str) -> None:
+    """Linear and tabulated TYPE4 parts split into distinct formulation=4 blocks and solve identically."""
+    k = 100.0
+    m = Model("mixed_spring4")
+    m.add_nodes([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]])
+    m.add_property(SpringProperty(1, mass=2.0, k=k))
+    m.add_property(SpringProperty(2, mass=2.0, force_curve=(np.array([0.0, 1.0]), np.array([0.0, k]))))
+    m.add_part(Part(1, "lin", None, 1))
+    m.add_part(Part(2, "tab", None, 2))
+    m.add_elements("spring", 1, [[0, 1]])
+    m.add_elements("spring", 2, [[2, 3]])
+    m.add_bc([0, 2], fix_x=True, fix_y=True, fix_z=True)
+    m.add_bc([1, 3], fix_y=True, fix_z=True)
+    m.add_inivel([1, 3], vx=0.1)
+    m.output = OutputRequest(t_end=0.5, cfl=0.5)
+    blocks = m.build_element_blocks()
+    assert len(blocks) == 2 and all(b.formulation == 4 for b in blocks)
+    res = Solver(m, SolverConfig(device=device, precision=precision)).run()
+    assert res.status_code == STATUS_OK and res.reached_t_end
+    tol = 1e-12 if precision == "float64" else 1e-5
+    assert res.x[1, 0] == pytest.approx(res.x[3, 0], rel=tol, abs=tol)
+    assert res.cell_fields["axial_force"][0] == pytest.approx(res.cell_fields["axial_force"][1], rel=tol, abs=tol)

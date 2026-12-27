@@ -22,9 +22,8 @@ and portable Windows and Linux hosts.
 ## Review dimensions
 
 1. Trace precision -> model -> materials -> elements -> contact -> resources
-   -> solver -> io. Reject upward imports and cycles. Check limits of 400
-   lines for material, failure, model and I/O submodules and 800 lines for
-   element families and solver.py.
+   -> solver -> io. Reject upward imports and cycles. Check module cohesion
+   without enforcing arbitrary numeric line limits.
 2. Keep shared layers free of concrete law and failure imports, subclass
    references, isinstance chains and hardcoded ID branches. Delegate behavior
    to polymorphic methods in the Warp-free IR and capability flags and hooks

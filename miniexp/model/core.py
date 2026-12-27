@@ -243,8 +243,8 @@ class Model:
         return mat
 
     def build_element_blocks(self) -> List[ElementBlock]:
-        """Group element meshes by (elem_type, material_law_type, failure_type, formulation)."""
-        groups: dict[tuple[str, str | None, str | None, int], list[tuple[ElementMesh, Material | None]]] = {}
+        """Group element meshes by (elem_type, material_law_type, failure_type, block_group_key)."""
+        groups: dict[tuple[str, str | None, str | None, Any], tuple[int, list[tuple[ElementMesh, Material | None]]]] = {}
         resolved: Dict[int, Optional[FailureModel]] = {}
         max_explicit_id = 0
         for mesh in self.element_meshes:
@@ -256,16 +256,19 @@ class Model:
             if mesh.conn.shape[0] == 0:
                 continue
             formulation = prop.formulation_for(mesh.elem_type)
+            group_key = prop.block_group_key(mesh.elem_type)
             if mat is not None and mat.mat_id not in resolved:
                 resolved[mat.mat_id] = self._resolve_material_failure(mat)
             fail_obj = resolved[mat.mat_id] if mat is not None else None
             law_key = mat.law_type if mat is not None else None
-            key = (mesh.elem_type, law_key, fail_obj.fail_type if fail_obj else None, formulation)
-            groups.setdefault(key, []).append((mesh, mat))
+            key = (mesh.elem_type, law_key, fail_obj.fail_type if fail_obj else None, group_key)
+            if key not in groups:
+                groups[key] = (formulation, [])
+            groups[key][1].append((mesh, mat))
 
         blocks: List[ElementBlock] = []
         next_eid = max_explicit_id + 1
-        for (elem_type, law_type, fail_type, formulation), meshes in groups.items():
+        for (elem_type, law_type, fail_type, _group_key), (formulation, meshes) in groups.items():
             conns, pids, mids, prids, eids = [], [], [], [], []
             orientations = [] if any(m.orientations is not None for m, _ in meshes) else None
             block_mats: Dict[int, Material] = {}
