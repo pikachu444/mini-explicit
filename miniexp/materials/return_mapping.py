@@ -7,7 +7,8 @@
 
 """Isotropic J2 return mapping shared by rate-dependent plastic laws.
 
-Solve s_eq - 3 G d_ep - sigma_y(ep + d_ep, rate) = 0. The law supplies
+Solve s_eq - M d_ep - sigma_y(ep + d_ep, rate) = 0. M is 3G in 3D
+and E after eliminating the free transverse strains. The law supplies
 sigma_y and its partial derivatives with respect to strain and rate. The
 rate derivative contributes only when rate = d_ep / dt.
 
@@ -25,7 +26,8 @@ from miniexp.materials.base import midpoint_work
 from miniexp.precision import Precision
 
 
-def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval: Any = None) -> Any:
+def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval: Any = None,
+                   *, uniaxial: bool = False) -> Any:
     """Specialize the update at law construction time in the cached law factory."""
     f_t = prec.wp_float
     m_t = prec.wp_mat33
@@ -52,10 +54,19 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
         eye = wp.identity(n=3, dtype=f_t)
         third = f_t(1.0) / f_t(3.0)
         trD = wp.trace(D)
-        sigma_tr = sigma + (params.lam * (trD * dt)) * eye + (f_t(2.0) * params.G * dt) * D
-        mean_sig = wp.trace(sigma_tr) * third
-        s_tr = sigma_tr - mean_sig * eye
-        s_eq = wp.sqrt(f_t(1.5) * wp.ddot(s_tr, s_tr))
+        if wp.static(uniaxial):
+            # With free sides the axial plastic strain is signed d_ep. Eliminate
+            # lateral elasticity before rounding the nearly cancelling Lamé terms.
+            sigma_tr = m_t()
+            sigma_tr[0, 0] = sigma[0, 0] + params.E * (D[0, 0] * dt)
+            s_eq = wp.abs(sigma_tr[0, 0])
+            modulus = params.E
+        else:
+            sigma_tr = sigma + (params.lam * (trD * dt)) * eye + (f_t(2.0) * params.G * dt) * D
+            mean_sig = wp.trace(sigma_tr) * third
+            s_tr = sigma_tr - mean_sig * eye
+            s_eq = wp.sqrt(f_t(1.5) * wp.ddot(s_tr, s_tr))
+            modulus = f_t(3.0) * params.G
 
         # mstrain_rate.F:57-79 uses tensor shear components in the norms.
         fixed_rate = f_t(0.0)
@@ -77,16 +88,15 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
 
         # At the upper bracket the trial deviator is exhausted. This remains
         # a valid bound even for softening and nonmonotone tabulations.
-        three_G = f_t(3.0) * params.G
         d_ep_lo = f_t(0.0)
-        d_ep_hi = s_eq / three_G
+        d_ep_hi = s_eq / modulus
         # Here s_eq > sy0 >= 0. A fixed stress floor would depend on the work units.
         tol = f_t(nr_tol) * s_eq
         d_ep = f_t(0.5) * d_ep_hi
         if wp.static(segmented):
             # LAW36 may have several roots. Restrict the solve to the first.
             d_ep_lo, d_ep_hi, d_ep = first_interval(
-                ep_old, fixed_rate, dt, s_eq, three_G, d_ep_hi, tol, params, aux_f, aux_i)
+                ep_old, fixed_rate, dt, s_eq, modulus, d_ep_hi, tol, params, aux_f, aux_i)
             if d_ep < f_t(0.0):
                 return sigma, f_t(0.0), wp.int32(0)
         dx_old = d_ep_hi - d_ep_lo
@@ -96,7 +106,7 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
         for _ in range(128):
             rate = d_ep / dt if params.rate_mode == 1 else fixed_rate
             sy, h, dr = eval_yield(ep_old + d_ep, rate, params, aux_f, aux_i)
-            f_val = s_eq - three_G * d_ep - sy
+            f_val = s_eq - modulus * d_ep - sy
             if wp.isfinite(f_val) and wp.abs(f_val) <= tol:
                 converged = wp.int32(1)
                 break
@@ -107,7 +117,7 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
 
             # Press et al., rtsafe. Bound the Newton step by half the
             # previous span to avoid stalling on steep rate factors.
-            df = -three_G - h
+            df = -modulus - h
             if params.rate_mode == 1:
                 df = df - dr / dt
             candidate = f_t(-1.0)
@@ -150,7 +160,7 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
                 if x > f_t(0.0):
                     rate = x / dt if params.rate_mode == 1 else fixed_rate
                     sy_end, _h, _dr = eval_yield(ep_old + x, rate, params, aux_f, aux_i)
-                    residual = s_eq - three_G * x - sy_end
+                    residual = s_eq - modulus * x - sy_end
                     if wp.isfinite(residual) and wp.abs(residual) <= tol:
                         d_ep = x
                         converged = wp.int32(1)
@@ -162,12 +172,34 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
         if not wp.isfinite(d_ep) or not wp.isfinite(ep_dot):
             return sigma, f_t(0.0), wp.int32(0)
 
-        scale = wp.max(f_t(0.0), f_t(1.0) - (three_G * d_ep) / s_eq)
-        sigma_new = scale * s_tr + mean_sig * eye
+        if wp.static(uniaxial):
+            # Close to complete relaxation, trial - E*d_ep loses the entire
+            # flow stress. Read it at the accepted root, including endpoints.
+            flow, _h, _dr = eval_yield(ep_old + d_ep, mat_rate, params, aux_f, aux_i)
+            sigma_new = m_t()
+            sigma_new[0, 0] = wp.sign(sigma_tr[0, 0]) * flow
+        else:
+            scale = wp.max(f_t(0.0), f_t(1.0) - (modulus * d_ep) / s_eq)
+            sigma_new = scale * s_tr + mean_sig * eye
         state[ip, 0] = ep_old + d_ep
         state[ip, 1] = ep_dot
         state[ip, 2] = mat_rate
         d_ie = f_t(midpoint_work(sigma, sigma_new, D, dt))
         return sigma_new, d_ie, wp.int32(1)
 
-    return update_stress
+    if not uniaxial:
+        return update_stress
+
+    @wp.func
+    def uniaxial_update(
+        sigma: m_t, D: m_t, dt: f_t, params: Params,
+        state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[m_t, f_t, f_t, wp.int32]:
+        axial, work, ok = update_stress(sigma, D, dt, params, state, ip, aux_f, aux_i)
+        # Isochoric plastic flow contributes half its signed axial rate to each free side.
+        trial = sigma[0, 0] + params.E * (D[0, 0] * dt)
+        lateral = -params.nu * D[0, 0] + (params.nu - f_t(0.5)) * wp.sign(trial) * state[ip, 1]
+        return axial, lateral, work, ok
+
+    return uniaxial_update

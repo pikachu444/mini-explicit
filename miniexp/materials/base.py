@@ -19,6 +19,12 @@ wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.func
+def packed_young_modulus(params: Any):
+    """Use the input modulus directly, even when K is tiny compared with G."""
+    return params.E
+
+
+@wp.func
 def midpoint_work(sigma: Any, sigma_new: Any, D: Any, dt: Any) -> wp.float64:
     # The stress power can overflow float32 even when its time integral fits.
     stress_sum = wp.mat33d(sigma) + wp.mat33d(sigma_new)
@@ -83,6 +89,11 @@ class MaterialLawSpec:
     has_membrane_viscosity: bool = False
     # Output hook (state by element and fiber, packed block state, cell fields).
     extract_shell_cell_fields: Optional[Callable[[Any, Any, Dict[str, Any]], None]] = None
+    young_modulus: Any = None  # @wp.func(params) for truss and beam wave speeds
+    # Truss update (sigma, D, dt, params, state, ip, aux_f, aux_i)
+    # returns (axial stress tensor, lateral rate, work density, conv_ok).
+    uniaxial_update: Any = None
+    beam_work_factor: Any = None  # Optional @wp.func(params, material_rate) multiplying plastic work / yield
 
 
 @dataclass(frozen=True)

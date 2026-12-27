@@ -168,21 +168,17 @@ class Solver:
         # Build element blocks BEFORE device allocation so memory pre-check is exact.
         self.element_blocks: List[ElementBlock] = model.build_element_blocks()
         block_handlers = [get_element_handler(b.elem_type) for b in self.element_blocks]
-        self.has_rotational_dofs: bool = any(h.has_rotational_dofs for h in block_handlers)
-        if not self.has_rotational_dofs:
-            if np.any(bc_np & 56):
-                raise ValueError(
-                    "Rotational boundary conditions (fix_rx/fix_ry/fix_rz) require shell elements "
-                    "with rotational DOFs."
-                )
-            if any(
-                iv.set_rot and (iv.wx != 0.0 or iv.wy != 0.0 or iv.wz != 0.0)
-                for iv in model.initial_velocities
-            ):
-                raise ValueError(
-                    "Non-zero initial rotational velocity (wx/wy/wz) requires shell elements "
-                    "with rotational DOFs."
-                )
+        rotational_blocks = [b for b in self.element_blocks if b.has_rotational_dofs]
+        self.has_rotational_dofs = bool(rotational_blocks)
+        # A junction can rotate if any incident element supplies rotational DOFs.
+        rotational_nodes = np.zeros(self.num_nodes, dtype=bool)
+        for block in rotational_blocks:
+            rotational_nodes[block.conn] = True
+        if np.any(((bc_np & 56) != 0) & ~rotational_nodes):
+            raise ValueError("Rotational boundary conditions require rotational DOFs at every selected node")
+        for iv in model.initial_velocities:
+            if iv.set_rot and any((iv.wx, iv.wy, iv.wz)) and not rotational_nodes[iv.node_indices].all():
+                raise ValueError("Non-zero initial rotational velocity requires rotational DOFs at every selected node")
 
         def _estimate_block(block: ElementBlock, prec_name: str) -> int:
             h = get_element_handler(block.elem_type)
@@ -227,7 +223,7 @@ class Solver:
         self.node_elem_count = wp.zeros(self.num_nodes, dtype=wp.int32, device=self.device)
         self.bc_mask = wp.array(bc_np, dtype=wp.int32, device=self.device)
 
-        # Lazily allocate 6-DOF rotational arrays only when shell/beam elements exist
+        # Lazily allocate 6-DOF rotational arrays only when a property requires them
         if self.has_rotational_dofs:
             w0_np = np.zeros((self.num_nodes, 3), dtype=np_f)
             for iv in model.initial_velocities:
@@ -283,6 +279,11 @@ class Solver:
             x0_f64_dev = wp.array(self._x0_host, dtype=wp.vec3d, device=self.device)
             for block, handler in zip(self.element_blocks, block_handlers):
                 bstate = handler.init_block(block, x0_f64_dev, self.device, self.prec)
+                # Optional predictors retain references to live nodal buffers,
+                # including mass changes during active-element reassembly.
+                bind_dynamics = getattr(handler, "bind_nodal_dynamics", None)
+                if bind_dynamics is not None:
+                    bind_dynamics(bstate, self.mass, self.bc_mask)
                 handler.assemble_mass(
                     bstate, self.mass, self.node_elem_count, rot_mass_dev=self.rot_mass
                 )

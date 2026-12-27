@@ -21,31 +21,49 @@ precision.py
 
 ### 반드시 유지해야 하는 성능 불변식
 1. **디바이스 상주 핫 루프**: 매 사이클 Host↔Device 전송은 스칼라 `dt_min_buf[0]` 및 `status_buf[4]`로 제한합니다.
-2. **요소 커널 내 무분기 실행**: `(elem_type, law_type, failure_type, precision)` 단위로 `ElementBlock`을 묶고, Warp 클로저 캡처 + `functools.lru_cache`로 특화합니다.
+2. **요소 커널 특화** — `Model.build_element_blocks()`가 `(elem_type, law_type, failure_type, formulation)`별로 묶습니다. 호스트는 블록과 정밀도에 맞는 Warp 커널을 `functools.lru_cache`에서 선택합니다. 요소별로 재료·파손 법칙을 분기하지 않습니다.
 3. **Warp 모듈 제약**: `@wp.kernel`, `@wp.func`, `@wp.struct`가 있는 파일에는 절대 `from __future__ import annotations`를 쓰지 않습니다.
 
 ---
 
 ## 2. 모듈 맵 및 메모리 설계
 
-- **`miniexp/model/`**: `core.py`(`Model`), `materials.py`(재료·커브·파손 IR + **단일 진실 공급원** `resolve_state_cols()`·`estimate_material_table_bytes()`), `entities.py`(`Property`/`SolidProperty`/`ShellProperty`, `ROTATIONAL_ELEM_TYPES={"shell4","tri3"}`, `shell_hourglass_columns`, `ElementBlock(formulation=...)`, `max_shell_ipts`, BC/하중/강체벽, 비파괴 `InitialVelocity.set_trans`/`set_rot`), `history.py`(`EnergyRecord`/`EnergyHistory`). Warp 없이 임포트 가능.
+- **`miniexp/model/`** — `core.py`에 `Model`, `properties.py`에 단면과 메모리 산정식, `entities.py`에 `Part`·`ElementMesh`·`ElementBlock`과 경계조건·하중, `history.py`에 에너지 이력을 둡니다. `materials.py`가 `resolve_state_cols()`와 `estimate_material_table_bytes()`를 제공합니다. 이 패키지는 Warp 없이 임포트할 수 있습니다.
 - **`miniexp/materials/`**: `base.py`(`MaterialLawSpec` + 선택적 `@wp.func` `yield_stress`/`hardening_modulus`, `make_j2_yield_stress`/`make_j2_hardening`), `return_mapping.py`(단위 불변 J2 허용오차 `tol = nr_tol * s_eq`), 구성 방정식(`law01`, `law02_jc`, `law02_za`, `law34`, `law36`, `law42`, `law44`, `law70`), `failure.py`.
 - **`miniexp/_solver_kernels.py` / `miniexp/solver.py`**: 순수 Warp 절점 커널(`@wp.kernel`, 병진 + M6 6-DOF 회전 6개 커널)과 호스트 `RESOL` 루프 오케스트레이션을 물리 분리했습니다. `solver.py`는 `@wp.*` 데코레이터 0개를 유지하며 `has_rotational_dofs`일 때만 `omega`/`alpha`/`moment`/`rot_mass`를 지연 할당하고, `OutputSink` 프로토콜(`write_frame`, `finalize`)로 `solver -> io` 역방향 의존을 완전히 제거했습니다.
 - **`miniexp/elements/` (커널/호스트 분리)**:
-  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — 6-DOF 선택 인자), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`, `shell4.py`(공통 `_ShellHandler` 기반 BT `Ishell=1` / QEPH `Ishell=24` 디스패치), `tri3.py`(`Tri3Handler`, `Ish3n=1/2`).
-  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`, `_shell_common.py`(Gauss-Legendre `1..9`, `Shell4PropParams`, 정밀도별 평면응력 secant), `_shell_section.py`(원자적 `History` 스냅샷/원복, `N=1` 막 전용 처리, `H/(H+E)` 접선계수·라이브 파이버 집계), `_shell4_kernels.py`(BT 4절점 쉘), `_shell4_qeph_kernels.py`(QEPH `Ishell=24` 무차원 스핀 투영 + 12열 물리적/점성 안정화), `_tri3_kernels.py`(C0 `/SH3N`, 극회전 응력 이송, 연성 안정시간 상한).
+  - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — 6-DOF 선택 인자), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`, `shell4.py`(공통 `_ShellHandler` 기반 BT `Ishell=1` / QEPH `Ishell=24` 디스패치), `tri3.py`(`Tri3Handler`, `Ish3n=1/2`), `truss.py`, `beam.py`, `spring.py`.
+  - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`, `_shell_common.py`(Gauss-Legendre `1..9`, `Shell4PropParams`, 정밀도별 평면응력 secant), `_shell_section.py`(원자적 `History` 스냅샷/원복, `N=1` 막 전용 처리, `H/(H+E)` 접선계수·라이브 파이버 집계), `_shell4_kernels.py`(BT 4절점 쉘), `_shell4_qeph_kernels.py`(QEPH `Ishell=24` 무차원 스핀 투영 + 12열 물리적/점성 안정화), `_tri3_kernels.py`(C0 `/SH3N`, 극회전 응력 이송, 연성 안정시간 상한), `_bar1d_common.py`, `_truss_kernels.py`, `_beam_kernels.py`, `_spring_kernels.py`.
   - 호스트 코드 수정 시 CUDA PTX 캐시가 무효화되지 않습니다(AST 테스트로 강제).
-- **`miniexp/resources.py`**: 모델 바이트 추정(`estimate_model_memory`)과 OS 가용 RAM 조회(`query_host_memory`)는 Warp 없이 동작합니다. `_default_block_bytes`와 요소 핸들러는 `model.materials.estimate_material_table_bytes()`를 공유합니다.
+- **`miniexp/resources.py`** — `estimate_model_memory()`와 `query_host_memory()`는 Warp 없이 동작합니다. 기본 추정기와 요소 핸들러가 `ElementBlock.estimate_block_bytes()`를 통해 같은 단면별 산정식을 사용합니다.
   - **정밀도 비타협 원칙**: `device="auto"`에서 VRAM이 부족하면 `float64`를 유지한 채 CPU RAM으로 폴백하며(`ResourceWarning`), 명시적 `device="cuda:0"` 지정 시에는 즉시 `MemoryError`를 발생시킵니다.
-- **`miniexp/io/rad/`**: `cards.py`, `starter.py`(카드 파서), `properties.py`(`/PROP/SOLID`, `/PROP/SHELL` 분리 파서 — `Ishell=1/24`, `Ish3n=1/2`, QEPH `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부), `resolve.py`(전역 참조 해결 & 단위 변환 — 모든 `Pending`은 스케일 전 해결 불변식), `materials.py`(탄성·금속 J2 소성), `materials_nonlinear.py`(M5 `LAW34`/`PRONY`/`LAW70`/`LAW42`/`FAIL/JOHNSON`), `engine.py`.
+- **`miniexp/io/rad/`**: `cards.py`, `starter.py`(카드 파서), `properties.py`(`/PROP/SOLID`, `/PROP/SHELL` 분리 파서 — `Ishell=1/24`, `Ish3n=1/2`, QEPH `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부), `properties_1d.py`(TYPE2/3/4/13), `resolve.py`(전역 참조 해결), `unit_scale.py`(참조 해결 후 단위 환산), `materials.py`(탄성·금속 J2 소성), `materials_nonlinear.py`(M5 `LAW34`/`PRONY`/`LAW70`/`LAW42`/`FAIL/JOHNSON`), `engine.py`.
 - **`miniexp/io/units.py`**: 상용 OpenRadioss/LS-DYNA 단위계 환산표(`unit_code.F` 접두사 + `t`/`tonne`/`in`/`ft`). 모호한 토큰(`ton`, `KG`)은 `ValueError`로 명시 거부합니다.
 
 ### 2.1 M7 쉘 전용 물성과 적층 데이터 흐름
 
 1. **입력과 단위** — `model/material_base.py`가 `Material`과 `FailureModel`을 정의하고, `model/shell_materials.py`가 Hill·복합재 입력을 검증합니다. `io/rad/materials_shell.py`에서 읽은 LAW43의 함수 ID는 `resolve.py`에서 모든 `/FUNCT`를 읽은 뒤 해소합니다. 이후 강도·일 밀도·속도·층 두께와 위치를 작업 단위로 한 번 환산합니다. `Model`은 Python 입력에도 같은 파손 한계와 요소 호환성 검사를 적용합니다.
-2. **단면 패킹** — `properties.py`가 TYPE9의 기준 벡터와 각도, TYPE10/11의 아래쪽부터 정렬한 `ShellPly`를 `ShellProperty`에 저장합니다. `entities.py`의 `section_points()`가 물리 좌표와 가중치, 각도의 cos/sin을 만들고 `elements/shell4.py`가 BT와 C0에 공통으로 패킹합니다. 블록의 최대 적분점 수를 기준으로 이력을 할당하며, 요소별 방향 벡터와 LAW25 막 점성 이력은 `resources.py`의 메모리 추정에도 포함됩니다.
+2. **단면 패킹** — `io/rad/properties.py`가 TYPE9의 기준 벡터와 각도, TYPE10/11의 아래쪽부터 정렬한 `ShellPly`를 `ShellProperty`에 저장합니다. `model/properties.py`의 `ShellProperty.section_points()`가 물리 좌표와 가중치, 각도의 cos/sin을 만들고 `elements/shell4.py`가 BT와 C0에 공통으로 패킹합니다. 블록의 최대 적분점 수를 기준으로 이력을 할당하며, 요소별 방향 벡터와 LAW25 막 점성 이력은 `resources.py`의 메모리 추정에도 포함됩니다.
 3. **재료 호출** — `MaterialLawSpec.is_plane_stress=True`이면 `_shell_section.py`가 재료축에서 직접 평면응력 업데이트를 호출합니다. `law32_hill.py`의 멱법칙과 `law43_hill_tab.py`의 가변 길이 표는 `_hill.py`의 연관 유동 복귀 사상과 상태 3열을 공유합니다. `law25_composite.py`는 소성일·변형률·손상 6열과 별도 `CompositeFailure` 파단 이력 1열을 사용합니다. 3D 재료의 secant 반복은 기존 경로를 따릅니다.
 4. **결과 반영** — `integrate()`는 비수렴 시 단면 이력을 복원하고 상태 코드 4를 기록합니다(`ok=0`). 정상 단면은 합력과 모멘트를 조립합니다(`ok=1`). 전 단면 파손 시(`ok=2`) BT·C0·QEPH는 유한한 구성 일만 내부에너지에 한 번 더하고 힘·점성·hourglass 계산을 종료합니다. 삭제 플래그가 활성 질량 재조립을 요청합니다.
+
+### 2.2 M8 단면별 검증과 1차원 요소 블록
+
+`Property`가 요소 호환성(`validate_for_element`), 재료 필요 여부(`requires_material`), 정식화(`formulation_for`), 회전 자유도(`has_rotational_dofs`)와 블록 메모리(`estimate_block_bytes`)를 결정합니다. 예를 들어 `spring`이라는 요소 이름만으로는 회전 관성이 필요한지 알 수 없습니다.
+
+| 단면 | 블록 키의 요소·정식화 | 절점 자유도 | 주요 요소별 저장량 |
+|---|---|---|---|
+| `TrussProperty` | `truss`, 0 | 병진 3 | 축응력, 현재 단면적, 재료·파손 이력 |
+| `BeamProperty` | `beam`, 0 | 병진 3 + 회전 3 | 합력·모멘트 6성분, 국소 y축, 재료·파손 이력 |
+| `SpringProperty` | `spring`, 4 | 병진 3 | 신장, 축력 |
+| `SpringBeamProperty` | `spring`, 13 | 병진 3 + 회전 3 | 변형 6성분, 합력·모멘트 6성분, 국소 y축 |
+
+1. **입력 검증** — `Model._section_material()`은 재료가 필요한 단면에서 `Material.validate_section()`을 호출합니다. 스프링은 `Part.material_id=None` 또는 0만 받으며 재료·파손 키가 모두 `None`입니다. `io/rad/resolve.py`는 TYPE4의 `fct_ID11` 참조를 단위 변환 전에 해소합니다. 방향 절점은 `orientations` 배열에 벡터로 저장하므로 두 끝점만 연결성 배열에 들어갑니다.
+2. **메모리 계획** — 블록은 모든 단면이 같은 형식과 정식화를 사용하는지 확인한 뒤 단면에 크기 계산을 위임합니다. 초기 길이는 두 정밀도에서 모두 `float64`입니다. TYPE4는 곡선을 쓰는 경우에만 점 좌표와 단면별 CSR 오프셋을 더합니다. `tests/test_phase_c_infra.py`에서 추정치와 실제 Warp 배열의 크기를 대조합니다.
+3. **조립과 시간 적분** — `Solver`와 자원 계획기는 `ElementBlock.has_rotational_dofs`를 확인합니다. 보·TYPE13·쉘이 하나라도 있으면 회전 배열을 할당합니다. 회전 구속과 0이 아닌 초기 각속도는 이 블록들이 참조하는 절점에만 지정할 수 있습니다. 보와 트러스의 공통 절점도 여기에 포함됩니다. 기하와 질량 커널은 재료·파손 법칙과 독립적으로 캐시합니다. 요소가 삭제되면 활성 블록만 순회해 절점 질량과 회전 관성을 `float64`로 다시 조립합니다.
+
+TYPE4와 TYPE13의 커널은 블록별로 분리합니다. 같은 TYPE4 블록에 선형 단면과 표 형식 단면이 섞일 수 있으므로 각 단면의 표 구간이 비어 있으면 선형식을 사용합니다. 재료 법칙과 파손 기준은 커널 생성 시 결정합니다.
+4. **출력** — 네 단면을 모두 `VTK_LINE`으로 씁니다. 공통 필드는 `active`, `axial_force`입니다. 트러스의 `axial_stress`·`area`, 보의 `shear_y`·`shear_z`·`torque`·`moment_y`·`moment_z`, 두 스프링의 `elongation`, TYPE13의 `moment_mag`를 블록 순서로 병합합니다. 해당 필드가 없는 블록은 0으로 채우므로 혼합 모델의 결과는 `RunResult.cell_blocks`와 함께 읽습니다.
 
 ---
 
@@ -60,17 +78,17 @@ precision.py
 1. `miniexp/model/materials.py`에 `FailureModel` 하위 데이터클래스 추가, `_validate_failure_state_cols`에 필요 상태 열 수 등록.
 2. `miniexp/materials/failure.py`에 `FailureLawSpec` 팩토리 작성 후 `FAILURE_FACTORIES`에 등록.
 
-### 3.3 새 요소 패밀리 추가 (예: M4 `tet4`, M6 `shell4`)
-1. `miniexp/elements/<elem>.py`에 `ElementHandler` 프로토콜 구현:
-   - 클래스 속성: `elem_type`, `nodes_per_elem`, `has_rotational_dofs`
+### 3.3 새 요소 패밀리 추가
+1. `model/properties.py`에 절점 수와 §2.2의 단면 계약을 구현하고, `miniexp/elements/<elem>.py`에 `ElementHandler`를 구현합니다.
+   - 핸들러의 클래스 속성은 `elem_type`, `nodes_per_elem`입니다. 회전 자유도는 단면이 결정하며 `block.has_rotational_dofs`로 조회합니다.
    - 메서드: `estimate_block_bytes`, `init_block`(무상태 유지!), `assemble_mass`, `reassemble_active_mass`, `launch_internal_forces`, `extract_cell_fields`
 2. `miniexp/elements/__init__.py`의 `_load_default_handlers()`에 등록.
-3. `miniexp/io/vtk.py`의 `VTK_CELL_TYPES`에 VTK 셀 타입 코드 확인(이미 `tet4: 10`, `shell4: 9`, `tri3: 5`, `hex8: 12` 준비됨).
+3. `miniexp/io/vtk.py`의 `VTK_CELL_TYPES`에 셀 코드를 등록합니다. 2절점 선 요소의 코드는 3입니다.
 
 ### 3.4 새 Radioss `.rad` 키워드 추가
 1. 모든 행 파싱은 반드시 `miniexp/io/rad/cards.py`의 `_parse_row_floats`, `_parse_row_ints`, `_parse_mixed_row`만 사용합니다.
 2. 미지원 옵션·플래그는 침묵 무시하지 말고 즉시 `ValueError`로 거부합니다.
-3. 단위 환산이 필요한 물성/하중은 `miniexp/io/rad/resolve.py`의 `_apply_unit_scale()`에 추가합니다.
+3. 단위 환산이 필요한 물성·하중을 `miniexp/io/rad/unit_scale.py`의 `_apply_unit_scale()`에 추가합니다.
 
 ---
 

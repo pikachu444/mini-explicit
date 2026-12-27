@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -17,23 +18,10 @@ import numpy as np
 from miniexp.model.entities import (
     BoundaryCondition, ConcentratedLoad, ELEM_NODE_COUNTS, ElementBlock, ElementMesh,
     InitialVelocity, OutputRequest, Part, PointMass, Property, RigidWall,
-    ROTATIONAL_ELEM_TYPES, ShellProperty, _check_int32_id, _validate_node_indices,
+    _as_checked_int32, _check_int32_id, _explicit_ids, _validate_node_indices,
 )
 from miniexp.model.material_base import Curve
 from miniexp.model.materials import FailureModel, LAW_PLASTIC_STATE_COLS, Material, _validate_failure_state_cols
-
-
-def _as_checked_int32(values: Sequence | np.ndarray, label: str, *, copy: bool = True) -> np.ndarray:
-    arr = np.asarray(values)
-    if arr.dtype.kind not in "iu":
-        raise ValueError(f"{label} must have integer dtype, got {arr.dtype}")
-    if not isinstance(values, np.ndarray):  # NumPy promotes mixed bool/int sequences to integers.
-        if any(isinstance(x, (bool, np.bool_)) for x in np.asarray(values, dtype=object).flat):
-            raise ValueError(f"{label} must contain integers, got a boolean")
-    if arr.size:
-        _check_int32_id(int(arr.min()), label)
-        _check_int32_id(int(arr.max()), label)
-    return arr.astype(np.int32, order="C", copy=copy)
 
 
 def _node_indices(values: Sequence[int] | np.ndarray, label: str) -> np.ndarray:
@@ -92,21 +80,14 @@ class Model:
         if not np.all(np.isfinite(arr)):
             raise ValueError("Node coordinates must be finite")
         start = self.num_nodes
-        self._nodes.append(arr)
         if node_ids is not None:
-            ids = np.asarray(node_ids, dtype=np.int64)
-            if ids.ndim != 1 or ids.shape[0] != arr.shape[0]:
-                raise ValueError(
-                    f"node_ids length {ids.shape} does not match coords count {arr.shape[0]}"
-                )
-            previous = self._node_ids
-            if previous is None:
-                previous = np.arange(1, start + 1, dtype=np.int64)
-            self._node_ids = np.concatenate([previous, ids]) if start else ids
+            ids = _explicit_ids(node_ids, len(arr), "node_ids")
+            self._node_ids = np.concatenate([self.node_ids, ids]) if start else ids
         elif self._node_ids is not None:
             next_id = int(self._node_ids.max()) + 1 if self._node_ids.size > 0 else 1
             extra = np.arange(next_id, next_id + arr.shape[0], dtype=np.int64)
             self._node_ids = np.concatenate([self._node_ids, extra])
+        self._nodes.append(arr)
         return np.arange(start, start + arr.shape[0], dtype=np.int32)
 
     def add_node(self, x: float, y: float, z: float, node_id: Optional[int] = None) -> int:
@@ -114,6 +95,7 @@ class Model:
         return int(self.add_nodes([[x, y, z]], node_ids=ids)[0])
 
     def add_material(self, mat: Material) -> int:
+        mat.mat_id = _check_int32_id(mat.mat_id, "material_id")
         if mat.mat_id in self.materials:
             raise ValueError(f"Duplicate material_id={mat.mat_id}")
         self.materials[mat.mat_id] = mat
@@ -121,40 +103,50 @@ class Model:
 
     def add_curve(self, curve_id: int, x: Sequence[float] | np.ndarray,
                   y: Sequence[float] | np.ndarray, name: str = "") -> int:
+        curve_id = _check_int32_id(curve_id, "curve_id")
         if curve_id in self.curves:
             raise ValueError(f"Duplicate curve_id={curve_id}")
         self.curves[curve_id] = Curve.from_arrays(curve_id, name, x, y)
         return curve_id
 
     def add_failure(self, fail: FailureModel) -> int:
+        fail.fail_id = _check_int32_id(fail.fail_id, "fail_id")
+        fail.mat_id = _check_int32_id(fail.mat_id, "material_id")
         if fail.mat_id in self.failures:
             raise ValueError(f"Duplicate failure model for material_id={fail.mat_id}")
         self.failures[fail.mat_id] = fail
         return fail.fail_id
 
     def add_property(self, prop: Property) -> int:
+        prop.prop_id = _check_int32_id(prop.prop_id, "property_id")
         if prop.prop_id in self.properties:
             raise ValueError(f"Duplicate property_id={prop.prop_id}")
         self.properties[prop.prop_id] = prop
         return prop.prop_id
 
     def add_part(self, part: Part) -> int:
+        part.part_id = _check_int32_id(part.part_id, "part_id")
+        part.property_id = _check_int32_id(part.property_id, "property_id")
+        if part.material_id is not None:
+            part.material_id = _check_int32_id(part.material_id, "material_id")
         if part.part_id in self.parts:
             raise ValueError(f"Duplicate part_id={part.part_id}")
         self.parts[part.part_id] = part
         return part.part_id
 
     def add_elements(self, elem_type: str, part_id: int, conn: Sequence[Sequence[int]] | np.ndarray,
-                     elem_ids: Optional[Sequence[int]] = None) -> None:
+                     elem_ids: Optional[Sequence[int]] = None,
+                     orientations: Optional[Sequence[Sequence[float]] | np.ndarray] = None) -> None:
+        part_id = _check_int32_id(part_id, "part_id")
         c = _as_checked_int32(conn, "Connectivity")
         if c.ndim != 2:
             raise ValueError(f"Connectivity must be 2D, got shape {c.shape}")
-        eids = np.asarray(elem_ids, dtype=np.int64) if elem_ids is not None else None
-        if eids is not None and (eids.ndim != 1 or eids.shape[0] != c.shape[0]):
-            raise ValueError(
-                f"elem_ids shape {eids.shape} does not match element count {c.shape[0]}"
-            )
-        self.element_meshes.append(ElementMesh(elem_type, part_id, c, eids))
+        eids = _explicit_ids(elem_ids, len(c), "elem_ids") if elem_ids is not None else None
+        mesh = ElementMesh(elem_type, part_id, c, eids)
+        if orientations is not None:
+            mesh.orientations = np.ascontiguousarray(orientations, dtype=np.float64)
+            mesh.validate_orientations()
+        self.element_meshes.append(mesh)
 
     def add_point_mass(self, node_indices: Sequence[int] | np.ndarray,
                        masses: float | Sequence[float] | np.ndarray) -> None:
@@ -208,9 +200,9 @@ class Model:
         n_unit = tuple((n_vec / norm).tolist())
         nidx = _node_indices(node_indices, "RigidWall") if node_indices is not None else None
         if wall_id is None:
-            assigned_id = (max((rw.wall_id for rw in self.rigid_walls), default=0) + 1)
+            assigned_id = _check_int32_id(max((rw.wall_id for rw in self.rigid_walls), default=0) + 1, "wall_id")
         else:
-            assigned_id = int(wall_id)
+            assigned_id = _check_int32_id(wall_id, "wall_id")
             if any(rw.wall_id == assigned_id for rw in self.rigid_walls):
                 raise ValueError(f"Duplicate RigidWall wall_id={assigned_id}")
         self.rigid_walls.append(RigidWall(
@@ -218,63 +210,95 @@ class Model:
             friction=float(friction), node_indices=nidx, radius=radius, wall_id=assigned_id,
         ))
 
+    def _mesh_section(self, mesh: ElementMesh) -> tuple[Part, Property]:
+        # Mutable IDs can alias dictionary keys (True == 1 == 1.0).
+        pid = _check_int32_id(mesh.part_id, "part_id")
+        if pid not in self.parts:
+            raise ValueError(f"ElementMesh references unknown part_id={pid}")
+        part = self.parts[pid]
+        if _check_int32_id(part.part_id, "part_id") != pid:
+            raise ValueError(f"Part {pid} has inconsistent part_id={part.part_id}")
+        prop_id = _check_int32_id(part.property_id, "property_id")
+        if prop_id not in self.properties:
+            raise ValueError(f"Part {pid} references unknown property_id={prop_id}")
+        prop = self.properties[prop_id]
+        if _check_int32_id(prop.prop_id, "property_id") != prop_id:
+            raise ValueError(f"Property {prop_id} has inconsistent property_id={prop.prop_id}")
+        return part, prop
+
+    def _section_material(self, part: Part, prop: Property, elem_type: str) -> Optional[Material]:
+        mid = None if part.material_id is None else _check_int32_id(part.material_id, "material_id")
+        if not prop.requires_material:
+            if mid not in (None, 0):
+                raise ValueError(f"Part {part.part_id} with {prop.prop_type} property cannot use material_id={mid}")
+            return None
+        if mid is not None and mid <= 0:
+            raise ValueError(f"Part {part.part_id} requires a positive material_id, got material_id={mid}")
+        if mid is None or mid not in self.materials:
+            raise ValueError(f"Part {part.part_id} references unknown material_id={mid}")
+        mat = self.materials[mid]
+        if _check_int32_id(mat.mat_id, "material_id") != mid:
+            raise ValueError(f"Material {mid} has inconsistent material_id={mat.mat_id}")
+        mat.validate_section(elem_type, prop)
+        return mat
+
     def build_element_blocks(self) -> List[ElementBlock]:
         """Group element meshes by (elem_type, material_law_type, failure_type, formulation)."""
-        groups: Dict[Tuple[str, str, Optional[str], int], List[ElementMesh]] = {}
+        groups: dict[tuple[str, str | None, str | None, int], list[tuple[ElementMesh, Material | None]]] = {}
         resolved: Dict[int, Optional[FailureModel]] = {}
         max_explicit_id = 0
         for mesh in self.element_meshes:
             if mesh.elem_ids is not None and mesh.elem_ids.size > 0:
-                max_explicit_id = max(max_explicit_id, int(mesh.elem_ids.max()))
+                ids = _explicit_ids(mesh.elem_ids, len(mesh.conn), "elem_ids")
+                max_explicit_id = max(max_explicit_id, int(ids.max()))
+            part, prop = self._mesh_section(mesh)
+            mat = self._section_material(part, prop, mesh.elem_type)
             if mesh.conn.shape[0] == 0:
                 continue
-            part = self.parts[mesh.part_id]
-            mat = self.materials[part.material_id]
-            mat.validate_section(mesh.elem_type, self.properties[part.property_id])
-            if mat.mat_id not in resolved:
+            formulation = prop.formulation_for(mesh.elem_type)
+            if mat is not None and mat.mat_id not in resolved:
                 resolved[mat.mat_id] = self._resolve_material_failure(mat)
-            fail_obj = resolved[mat.mat_id]
-            formulation = 0
-            if mesh.elem_type in ROTATIONAL_ELEM_TYPES:
-                prop = self.properties[part.property_id]
-                if not isinstance(prop, ShellProperty):
-                    raise ValueError(f"{mesh.elem_type} requires a ShellProperty")
-                formulation = int(prop.ishell if mesh.elem_type == "shell4" else prop.ish3n)
-            key = (mesh.elem_type, mat.law_type, fail_obj.fail_type if fail_obj else None, formulation)
-            groups.setdefault(key, []).append(mesh)
+            fail_obj = resolved[mat.mat_id] if mat is not None else None
+            law_key = mat.law_type if mat is not None else None
+            key = (mesh.elem_type, law_key, fail_obj.fail_type if fail_obj else None, formulation)
+            groups.setdefault(key, []).append((mesh, mat))
 
         blocks: List[ElementBlock] = []
         next_eid = max_explicit_id + 1
         for (elem_type, law_type, fail_type, formulation), meshes in groups.items():
             conns, pids, mids, prids, eids = [], [], [], [], []
+            orientations = [] if any(m.orientations is not None for m, _ in meshes) else None
             block_mats: Dict[int, Material] = {}
             block_props: Dict[int, Property] = {}
             block_fails: Dict[int, FailureModel] = {}
-            for mesh in meshes:
+            for mesh, mat in meshes:
                 n = mesh.conn.shape[0]
                 part = self.parts[mesh.part_id]
-                mat = self.materials[part.material_id]
                 prop = self.properties[part.property_id]
-                fail_obj = resolved[mat.mat_id]
-                conns.append(mesh.conn)
-                pids.append(np.full(n, _check_int32_id(part.part_id, "part_id"), dtype=np.int32))
-                mids.append(np.full(n, _check_int32_id(mat.mat_id, "mat_id"), dtype=np.int32))
-                prids.append(np.full(n, _check_int32_id(prop.prop_id, "prop_id"), dtype=np.int32))
+                mid = mat.mat_id if mat is not None else 0
+                if orientations is not None:
+                    orientations.append(mesh.orientations if mesh.orientations is not None else np.zeros((n, 3)))
+                conns.append(_as_checked_int32(mesh.conn, "Connectivity", copy=False))
+                pids.append(np.full(n, part.part_id, dtype=np.int32))
+                mids.append(np.full(n, mid, dtype=np.int32))
+                prids.append(np.full(n, prop.prop_id, dtype=np.int32))
                 if mesh.elem_ids is not None:
-                    eids.append(mesh.elem_ids.astype(np.int64, copy=True))
+                    eids.append(mesh.elem_ids.astype(np.int64, copy=False))
                 else:
                     eids.append(np.arange(next_eid, next_eid + n, dtype=np.int64))
                     next_eid += n
-                block_mats[mat.mat_id] = mat
                 block_props[prop.prop_id] = prop
-                if fail_obj is not None:
-                    block_fails[mat.mat_id] = fail_obj
+                if mat is not None:
+                    block_mats[mid] = mat
+                    if (failure := resolved[mid]) is not None:
+                        block_fails[mid] = failure
             blocks.append(ElementBlock(
                 elem_type=elem_type, law_type=law_type, failure_type=fail_type, formulation=formulation,
                 conn=np.ascontiguousarray(np.vstack(conns), dtype=np.int32),
                 part_ids=np.concatenate(pids), mat_ids=np.concatenate(mids),
                 prop_ids=np.concatenate(prids), elem_ids=np.concatenate(eids),
                 materials=block_mats, properties=block_props, failures=block_fails,
+                orientations=np.vstack(orientations) if orientations is not None else None,
             ))
         return blocks
 
@@ -291,40 +315,32 @@ class Model:
         if self._node_ids is not None and np.unique(self._node_ids).size != self._node_ids.size:
             raise ValueError("Duplicate node IDs detected")
 
+        for prop in self.properties.values():
+            prop.validate()
+
+        @cache
+        def get_nodes() -> np.ndarray:
+            return self.nodes
+
         seen_eids: set[int] = set()
-        coordinates = None
         for mesh in self.element_meshes:
-            if mesh.part_id not in self.parts:
-                raise ValueError(f"ElementMesh references unknown part_id={mesh.part_id}")
-            part = self.parts[mesh.part_id]
-            if part.material_id not in self.materials:
-                raise ValueError(f"Part {part.part_id} references unknown material_id={part.material_id}")
-            if part.property_id not in self.properties:
-                raise ValueError(f"Part {part.part_id} references unknown property_id={part.property_id}")
-            prop = self.properties[part.property_id]
-            self.materials[part.material_id].validate_section(mesh.elem_type, prop)
-            if mesh.elem_type in ROTATIONAL_ELEM_TYPES and not isinstance(prop, ShellProperty):
-                raise ValueError(f"{mesh.elem_type} requires a ShellProperty")
-            if mesh.elem_type in ("hex8", "tet4") and isinstance(prop, ShellProperty):
-                raise ValueError(f"{mesh.elem_type} requires a solid property")
+            part, prop = self._mesh_section(mesh)
+            self._section_material(part, prop, mesh.elem_type)
             expected_npe = ELEM_NODE_COUNTS.get(mesh.elem_type)
-            if expected_npe is not None and mesh.conn.shape[1] != expected_npe:
+            if expected_npe is not None and mesh.conn.shape[1:] != (expected_npe,):
                 raise ValueError(f"Element type {mesh.elem_type!r} requires {expected_npe} nodes per "
-                                 f"element, got {mesh.conn.shape[1]} in part {mesh.part_id}")
-            if mesh.conn.size > 0:
-                if int(mesh.conn.min()) < 0 or int(mesh.conn.max()) >= n_nodes:
+                                 f"element, got shape {mesh.conn.shape} in part {mesh.part_id}")
+            conn = _as_checked_int32(mesh.conn, "Connectivity", copy=False)
+            if conn.size > 0:
+                if conn.min() < 0 or conn.max() >= n_nodes:
                     raise ValueError(
                         f"Element connectivity out of bounds [0, {n_nodes - 1}] "
                         f"in part {mesh.part_id}"
                     )
-                if isinstance(prop, ShellProperty) and prop.reference is not None:
-                    if coordinates is None:
-                        coordinates = self.nodes
-                    mesh.validate_projection(coordinates, prop.unit_reference())
+            prop.validate_for_element(mesh.elem_type, mesh, get_nodes)
+            mesh.validate_orientations()
             if mesh.elem_ids is not None:
-                if mesh.elem_ids.ndim != 1 or mesh.elem_ids.shape[0] != mesh.conn.shape[0]:
-                    raise ValueError(f"Invalid elem_ids length in part {mesh.part_id}")
-                for eid in mesh.elem_ids:
+                for eid in _explicit_ids(mesh.elem_ids, len(mesh.conn), "elem_ids"):
                     ei = int(eid)
                     if ei in seen_eids:
                         raise ValueError(f"Duplicate element ID {ei}")
@@ -345,10 +361,6 @@ class Model:
 
         for bc in self.bcs:
             _validate_node_indices(bc.node_indices, n_nodes, "BoundaryCondition")
-
-        for prop in self.properties.values():
-            if isinstance(prop, ShellProperty):
-                prop.validate()
 
         for iv in self.initial_velocities:
             _validate_node_indices(iv.node_indices, n_nodes, "InitialVelocity")
@@ -384,16 +396,4 @@ class Model:
                 raise ValueError(f"RigidWall radius must be positive and finite, got {rw.radius}")
 
         if self.output is not None:
-            out = self.output
-            if not math.isfinite(out.t_end) or out.t_end < 0.0:
-                raise ValueError(f"OutputRequest.t_end must be finite and >= 0, got {out.t_end}")
-            if not math.isfinite(out.cfl) or out.cfl <= 0.0:
-                raise ValueError(f"OutputRequest.cfl must be finite and > 0, got {out.cfl}")
-            for name in ("dt_init", "dt_max", "dt_min_abort"):
-                value = getattr(out, name)
-                if value is None and name != "dt_min_abort":
-                    continue
-                if not math.isfinite(value) or value <= 0.0:
-                    raise ValueError(f"OutputRequest.{name} must be finite and > 0, got {value}")
-            if out.max_cycles is not None and out.max_cycles < 0:
-                raise ValueError(f"OutputRequest.max_cycles must be >= 0, got {out.max_cycles}")
+            self.output.validate()

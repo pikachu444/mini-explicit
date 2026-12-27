@@ -1460,12 +1460,10 @@ def test_m3_rad_id_range(tmp_path: Path, card: str) -> None:
 @pytest.mark.parametrize("part,material,prop", [(2**31, 1, 1), (1, 2**31, 1), (1, 1, 2**31)])
 def test_m3_block_id_range(part: int, material: int, prop: int) -> None:
     model = Model()
-    model.add_material(ElasticMaterial(material, "steel", 7800, E=2e11))
-    model.add_property(SolidProperty(prop))
-    model.add_part(Part(part, "solid", material, prop))
-    model.add_elements("hex8", part, [range(8)])
     with pytest.raises(ValueError, match="int32"):
-        model.build_element_blocks()
+        model.add_material(ElasticMaterial(material, "steel", 7800, E=2e11))
+        model.add_property(SolidProperty(prop))
+        model.add_part(Part(part, "solid", material, prop))
 
 
 @pytest.mark.host

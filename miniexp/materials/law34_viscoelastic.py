@@ -22,7 +22,7 @@ Governing equations (corotational / Hughes-Winget objective rate):
               + 2 * G_k * dt * phi1(beta_k * dt) * dev(D)
     q_k^{n+1} = exp(-beta_kk * dt) * q_k^n
               + K_k * dt * phi1(beta_kk * dt) * tr(D)
-  where phi1(x) = (1 - exp(-x)) / x (Taylor-guarded for x < 1e-4).
+  where phi1(x) = (1 - exp(-x)) / x (Taylor-guarded near zero).
 
   Instantaneous moduli used for the Courant bound:
     G_0 = G_inf + sum G_k,   K_0 = K_inf + sum K_k
@@ -93,18 +93,17 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
     phi1_thresh = 1.0e-3 if prec.name == "float64" else 0.1
 
     @wp.func
-    def phi1(x: f_t) -> f_t:
-        # Use 4th-order Taylor below a precision-aware threshold to avoid
-        # catastrophic cancellation in (1 - exp(-x)) / x (especially in float32).
-        if x < f_t(phi1_thresh):
-            return f_t(1.0) - x * (
-                f_t(0.5)
+    def phi1(x: Any, threshold: Any):
+        # Precision-aware threshold avoids cancellation in (1 - exp(-x)) / x.
+        if x < threshold:
+            return type(x)(1.0) - x * (
+                type(x)(0.5)
                 - x * (
-                    f_t(1.0) / f_t(6.0)
-                    - x * (f_t(1.0) / f_t(24.0) - x * (f_t(1.0) / f_t(120.0)))
+                    type(x)(1.0) / type(x)(6.0)
+                    - x * (type(x)(1.0) / type(x)(24.0) - x * (type(x)(1.0) / type(x)(120.0)))
                 )
             )
-        return (f_t(1.0) - wp.exp(-x)) / x
+        return (type(x)(1.0) - wp.exp(-x)) / x
 
     @wp.func
     def update_stress(
@@ -149,7 +148,7 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
                 h_rot = f_t(0.5) * (h_rot + wp.transpose(h_rot))
                 x = params.beta_k[k] * dt
                 decay = wp.exp(-x)
-                fac = f_t(2.0) * gk * dt * phi1(x)
+                fac = f_t(2.0) * gk * dt * phi1(x, f_t(phi1_thresh))
                 h_new = decay * h_rot + fac * D_dev
                 h_new = h_new - (wp.trace(h_new) * third) * eye
                 d_sig = d_sig + (h_new - h_rot)
@@ -167,7 +166,7 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
                 q_old = state[ip, off + 6]
                 xk = params.beta_kk[k] * dt
                 decay_k = wp.exp(-xk)
-                fack = kk * dt * phi1(xk)
+                fack = kk * dt * phi1(xk, f_t(phi1_thresh))
                 q_new = decay_k * q_old + fack * trD
                 d_sig = d_sig + (q_new - q_old) * eye
                 if not (wp.isfinite(q_new) and wp.isfinite(d_sig)):
@@ -180,6 +179,70 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
         if not (wp.isfinite(sig_new) and wp.isfinite(d_ie)):
             return sigma, f_t(0.0), wp.int32(0)
         return sig_new, d_ie, wp.int32(1)
+
+    Terms = wp.types.vector(length=MAX_PRONY_TERMS, dtype=wp.float64)
+
+    @wp.func
+    def uniaxial_update(
+        sigma: m_t, D: m_t, dt: f_t, params: Law34Params,
+        state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[m_t, f_t, f_t, wp.int32]:
+        # Axisymmetry gives h_yy = h_zz = -h_xx/2 in the truss frame.
+        # First collect the step moduli and changes due to history alone.
+        step, rate = wp.float64(dt), wp.float64(D[0, 0])
+        bulk = wp.float64(params.K_inf) * step
+        shear = wp.float64(params.G_inf) * step
+        dq, dh = wp.float64(0.0), wp.float64(0.0)
+        g, b, decay_g, decay_b = Terms(), Terms(), Terms(), Terms()
+        for k in range(params.n_terms):
+            off = 7 * k
+            x = wp.float64(params.beta_k[k]) * step
+            y = wp.float64(params.beta_kk[k]) * step
+            pg = phi1(x, wp.float64(1.e-3))
+            pb = phi1(y, wp.float64(1.e-3))
+            g[k] = wp.float64(params.G_k[k]) * step * pg
+            b[k] = wp.float64(params.K_k[k]) * step * pb
+            shear += g[k]
+            bulk += b[k]
+            # x*phi1(x) resolves tiny decay increments even when exp(-x) rounds to one.
+            dh -= x * pg * wp.float64(state[ip, off])
+            dq -= y * pb * wp.float64(state[ip, off + 6])
+            decay_g[k] = wp.exp(-x)
+            decay_b[k] = wp.exp(-y)
+
+        # T = Dxx + 2 Dlat, U = Dxx - Dlat. Solve both independently:
+        # T + 2U = 3 Dxx and bulk*T + dq = (2/3)*shear*U + dh/2.
+        # Reconstructing U by subtraction loses the auxetic limit, T the stiff bulk limit.
+        two, three = wp.float64(2.0), wp.float64(3.0)
+        denom = two * (bulk + shear / three)
+        trace = (two * shear * rate - two * dq + dh) / denom
+        diff = (three * bulk * rate + dq - dh / two) / denom
+        lateral = f_t((trace - diff) / three)
+        axial = m_t()
+        # Eliminate T from 3*(bulk*T + dq) and normalize before multiplying moduli.
+        delta = (two * shear / denom) * (three * bulk * rate + dq) + (three * bulk / denom) * dh
+        axial[0, 0] = f_t(wp.float64(sigma[0, 0]) + delta)
+        work = f_t(midpoint_work(sigma, axial, D, dt))
+        if not (wp.isfinite(axial) and wp.isfinite(lateral) and wp.isfinite(work)):
+            return sigma, f_t(0.0), f_t(0.0), wp.int32(0)
+        for k in range(params.n_terms):
+            off = 7 * k
+            h = f_t(decay_g[k] * wp.float64(state[ip, off]) + (wp.float64(4.0) / three) * g[k] * diff)
+            q = f_t(decay_b[k] * wp.float64(state[ip, off + 6]) + b[k] * trace)
+            if not (wp.isfinite(h) and wp.isfinite(q)):
+                # The truss kernel restores the point's original history on failure.
+                return sigma, f_t(0.0), f_t(0.0), wp.int32(0)
+            state[ip, off] = h
+            state[ip, off + 1] = -f_t(0.5) * h
+            state[ip, off + 2] = -f_t(0.5) * h
+            state[ip, off + 6] = q
+        return axial, lateral, work, wp.int32(1)
+
+    @wp.func
+    def young_modulus(params: Law34Params) -> f_t:
+        bulk, shear = wp.float64(params.K0), wp.float64(params.G0)
+        return f_t(wp.float64(9.0) * (bulk / (wp.float64(3.0) * bulk + shear)) * shear)
 
     @wp.func
     def sound_speed(params: Law34Params) -> f_t:
@@ -271,5 +334,7 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
         update_stress=update_stress,
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
+        young_modulus=young_modulus,
+        uniaxial_update=uniaxial_update,
         needs_kinematics=True,
     )

@@ -46,10 +46,11 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, make_j2_hardening, make_j2_yield_stress
+from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, make_j2_hardening, make_j2_yield_stress
 from miniexp.materials.law36_bracket import log_ratio_64, make_first_interval, two_prod_64, two_sum_64
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, TabulatedPlasticMaterial
+from miniexp.model._plastic_table import plastic_knots
 from miniexp.precision import Precision
 
 
@@ -243,7 +244,6 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
             aux_i_list.append(rate_off)
             aux_f_list.extend(rates)
 
-            knots = set()
             for rate, eps_arr, sig_arr in mat.curves:
                 with np.errstate(over="ignore"):
                     xa = np.asarray(eps_arr, dtype=prec_arg.np_float)
@@ -260,15 +260,6 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
                     )
                 if ya[0] <= 0.0 or np.any(ya < 0.0):
                     raise ValueError(f"LAW36 mat {mat.mat_id} yield stresses must be >= 0 and start > 0")
-                # Include extrapolated zero crossings of each curve. Inside
-                # the table all ordinates are nonnegative by construction.
-                knots.update(xa.tolist())
-                for i, j in ((0, 1), (-1, -2)):
-                    if ya[j] > ya[i]:
-                        dx = float(xa[j]) - float(xa[i])
-                        zero = float(xa[i]) - float(ya[i]) * dx / (float(ya[j]) - float(ya[i]))
-                        if 0 < zero < np.finfo(prec_arg.np_float).max:
-                            knots.add(zero)
                 pts_off = len(aux_f_list)
                 aux_i_list.append(pts_off)
                 aux_i_list.append(int(xa.size))
@@ -276,6 +267,7 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
                     aux_f_list.append(xv)
                     aux_f_list.append(yv)
 
+            knots = plastic_knots(mat.curves, prec_arg.np_float)
             p.knots_offset = len(aux_f_list)
             p.n_knots = len(knots)
             aux_f_list.extend(sorted(knots))
@@ -295,6 +287,8 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
         update_stress=update_stress,
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
+        young_modulus=packed_young_modulus,
+        uniaxial_update=make_j2_update(prec, Law36Params, eval_yield, first_interval, uniaxial=True),
         pack_block_params=pack_block_params,
         n_plastic_state=3,
         yield_stress=make_j2_yield_stress(prec, Law36Params, eval_yield),

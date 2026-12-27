@@ -23,16 +23,12 @@ from miniexp.elements._common import (
     _lookup_sorted_indices,
     pack_block_materials_and_failures,
     to_int32_device,
-    upload_conn_int32,
+    upload_block_indices,
 )
 from miniexp.elements._shell4_kernels import _build_shell4_kernels
-from miniexp.model import ElementBlock, ShellProperty
+from miniexp.model import ElementBlock
 from miniexp.model.entities import shell_hourglass_columns
-from miniexp.model.materials import (
-    LAW_PLASTIC_STATE_COLS,
-    estimate_material_table_bytes,
-    resolve_state_cols,
-)
+from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
 from miniexp.precision import Precision
 
 _SHELL_PROP_FLOAT_FIELDS = ("thickness", "ashear", "hm", "hf", "hr", "vol_min_ratio")
@@ -77,33 +73,20 @@ class _ShellHandler:
     elem_type: str
     nodes_per_elem: int
     state_type = Shell4BlockState
-    formulation_field = "ishell"
-    has_rotational_dofs = True
 
     @classmethod
     def _hg_cols(cls, block: ElementBlock) -> int:
         return shell_hourglass_columns(cls.elem_type, block.formulation)
 
     def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
-        fsize = np.dtype(prec.np_float).itemsize
-        n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
-        max_ipts = block.max_shell_ipts()
-        per_elem = (
-            self.nodes_per_elem * 4  # conn
-            + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
-            + 8  # area0 (float64)
-            + max_ipts * (9 + max(1, n_state) + max(1, n_fail)) * fsize
-            + self._hg_cols(block) * fsize
-        )
-        total = int(block.conn.shape[0]) * per_elem
-        total += block.fixed_material_bytes(fsize)
-        total += block.shell_property_bytes(fsize)
-        total += estimate_material_table_bytes(block.materials, fsize)
-        return int(total)
+        return block.estimate_block_bytes(np.dtype(prec.np_float).itemsize)
 
     def init_block(
         self, block: ElementBlock, nodes: Any, device: str, prec: Precision
     ) -> Shell4BlockState:
+        conn, elem_ids = upload_block_indices(block, self.elem_type, len(nodes), device)
+        if block.orientations is not None:
+            raise ValueError(f"{self.elem_type} does not support per-element orientations")
         for mid, pid in set(zip(block.mat_ids, block.prop_ids, strict=True)):
             block.materials[mid].validate_section(block.elem_type, block.properties[pid])
         kernels = self._kernels(block, prec)
@@ -118,7 +101,7 @@ class _ShellHandler:
         max_ipts = 1
         for pid in pids:
             pr = block.properties[pid]
-            if not isinstance(pr, ShellProperty) or getattr(pr, self.formulation_field) != block.formulation:
+            if pr.formulation_for(self.elem_type) != block.formulation:
                 raise ValueError(f"Inconsistent {self.elem_type} formulation for property {pid}")
             if pr.iplas != 1:
                 raise ValueError(f"Unsupported Iplas={pr.iplas}")
@@ -156,7 +139,6 @@ class _ShellHandler:
             _lookup_sorted_indices(pids, block.prop_ids, "property"), device
         )
 
-        conn = upload_conn_int32(block.conn, len(nodes), device)
         n_elem = int(conn.shape[0])
         n_ip_total = n_elem * max_ipts
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
@@ -165,7 +147,7 @@ class _ShellHandler:
             block=block, device=device, prec=prec, kernels=kernels,
             n_elem=n_elem, max_ipts=max_ipts,
             conn=conn,
-            elem_ids=to_int32_device(block.elem_ids, device),
+            elem_ids=elem_ids,
             elem_mat_idx=elem_mat_idx, elem_prop_idx=elem_prop_idx,
             mat_params_arr=mat_params_arr, aux_f=aux_f, aux_i=aux_i,
             fail_params_arr=fail_params_arr, prop_params_arr=prop_params_arr,

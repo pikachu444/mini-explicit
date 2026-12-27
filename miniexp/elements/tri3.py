@@ -22,7 +22,6 @@ class Tri3Handler(_ShellHandler):
     elem_type = "tri3"
     nodes_per_elem = 3
     state_type = Tri3BlockState
-    formulation_field = "ish3n"
 
     @staticmethod
     def _kernels(block: ElementBlock, prec: Precision) -> Dict[str, Any]:

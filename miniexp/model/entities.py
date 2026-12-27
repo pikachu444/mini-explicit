@@ -5,49 +5,71 @@
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
-"""Pure-Python property, mesh block, boundary condition, and output IR (Warp-free)."""
+"""Pure-Python mesh block, boundary condition, and output IR (Warp-free)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
 from numbers import Integral
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
+from miniexp.model import properties as _properties
 from miniexp.model.material_base import FailureModel, Material
+from miniexp.model.properties import ELEM_NODE_COUNTS, Property, shell_hourglass_columns
+
+
+__all__ = [
+    *_properties.__all__, "Part", "ElementMesh", "ElementBlock", "PointMass", "BoundaryCondition",
+    "InitialVelocity", "ConcentratedLoad", "RigidWall", "OutputRequest", "Material", "FailureModel",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Keep legacy property imports working without coupling entities to subclasses."""
+    if name in _properties.__all__:
+        return getattr(_properties, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _check_int32_id(val: int, label: str, ctx: str = "") -> int:
+    if isinstance(val, bool) or not isinstance(val, Integral):
+        raise ValueError(f"{label} must be an integer, got {val!r}")
+    val = int(val)
     if not -2147483648 <= val <= 2147483647:
         raise ValueError(f"{label}={val} outside signed int32 range{f' in {ctx}' if ctx else ''}")
     return val
 
 
-# Topology-specific required node count per element
-ELEM_NODE_COUNTS: Dict[str, int] = {
-    "hex8": 8,
-    "tet4": 4,
-    "shell4": 4,
-    "quad4": 4,
-    "tri3": 3,
-    "line2": 2,
-    "truss": 2,
-    "beam": 2,
-    "spring": 2,
-}
-
-ROTATIONAL_ELEM_TYPES = frozenset({"shell4", "tri3"})
+def _integer_array(values: Sequence | np.ndarray, label: str) -> np.ndarray:
+    if not isinstance(values, np.ndarray):  # Mixed bool/int sequences promote to integers.
+        for x in np.asarray(values, dtype=object).flat:
+            if isinstance(x, (bool, np.bool_)) or (isinstance(x, np.ndarray) and x.dtype.kind == "b"):
+                raise ValueError(f"{label} must contain integers, got a boolean")
+    arr = np.asarray(values)
+    if arr.dtype.kind not in "iu":
+        raise ValueError(f"{label} must have integer dtype, got {arr.dtype}")
+    return arr
 
 
-def shell_hourglass_columns(elem_type: str, formulation: int) -> int:
-    """Use the same validated history width for planning and allocation."""
-    if elem_type == "shell4" and formulation in (1, 24):
-        return 12 if formulation == 24 else 5
-    if elem_type == "tri3" and formulation in (1, 2):
-        return 0
-    raise ValueError(f"Unsupported {elem_type} formulation={formulation}")
+def _as_checked_int32(values: Sequence | np.ndarray, label: str, *, copy: bool = True) -> np.ndarray:
+    arr = _integer_array(values, label)
+    if arr.size:
+        _check_int32_id(int(arr.min()), label)
+        _check_int32_id(int(arr.max()), label)
+    return arr.astype(np.int32, order="C", copy=copy)
+
+
+def _explicit_ids(values: Sequence[int] | np.ndarray, count: int, label: str) -> np.ndarray:
+    """Preserve original deck IDs as signed int64 without truncation or wraparound."""
+    arr = _integer_array(values, label)
+    if arr.shape != (count,):
+        raise ValueError(f"{label} must have shape ({count},), got {arr.shape}")
+    if arr.dtype.kind == "u" and arr.size and int(arr.max()) > np.iinfo(np.int64).max:
+        raise ValueError(f"{label} outside signed int64 range")
+    return arr.astype(np.int64, copy=False)
 
 
 def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
@@ -65,194 +87,12 @@ def _validate_node_indices(arr: np.ndarray, n_nodes: int, label: str) -> None:
 
 
 @dataclass
-class Property:
-    """Base element property definition (extended by SolidProperty, future ShellProperty)."""
-
-    prop_id: int
-    name: str = ""
-    prop_type: str = field(init=False, default="generic")
-
-
-@dataclass
-class SolidProperty(Property):
-    """Solid element property card (OpenCourant /PROP/SOLID).
-
-    Implemented hex8 formulation is 1-point reduced integration with combined
-    Flanagan-Belytschko viscous + stiffness hourglass control (matching Radioss
-    Isolid=1 / Isolid=24 family; NOT full-integration Isolid=14).
-    """
-
-    hg_visc: float = 0.05
-    hg_stiff: float = 0.15
-    q1_quad: float = 1.5
-    q2_lin: float = 0.06
-    vol_min_ratio: float = 0.05
-    isolid: int = 24
-    itetra4: int = 0
-
-    def __post_init__(self) -> None:
-        self.prop_type = "solid"
-
-
-@dataclass(frozen=True)
-class ShellPly:
-    """One bottom-to-top layer, angle in degrees and optional physical centroid z.
-
-    OpenCourant starter/source/properties/shell/hm_read_prop11.F.
-    """
-
-    angle: float
-    thickness: float
-    z: Optional[float] = None
-    material_id: Optional[int] = None
-
-    def __post_init__(self) -> None:
-        if not math.isfinite(self.angle) or not 0 < self.thickness < math.inf:
-            raise ValueError("Shell ply requires a finite angle and positive finite thickness")
-        if self.z is not None and not math.isfinite(self.z):
-            raise ValueError("Shell ply z must be finite")
-        mid = self.material_id
-        if mid is not None and (not isinstance(mid, Integral) or isinstance(mid, bool)
-                                or not 0 < mid <= 2147483647):
-            raise ValueError("Shell ply material_id must be a positive int32")
-
-
-@dataclass
-class ShellProperty(Property):
-    """Shell element property card (OpenCourant /PROP/SHELL, /PROP/TYPE1).
-
-    BT (1), QEPH (24), and C0 triangles (1/2) share 1..9 Gauss points.
-    Oriented BT and C0 laminates use one midpoint per ply on native cards,
-    or two Gauss points per ply for exact elastic bending in the Python API.
-    The initial global reference projects onto the shell. Angles are degrees
-    about its positive normal. A missing Python reference uses local axis 1.
-    For QEPH, hm, hf and hr weight membrane, transverse and rotational
-    viscosity respectively. Zero coefficients leave the physical stiffness
-    intact. Imported QEPH cards set all three to Dn (default 0.015).
-    Stabilization limits Poisson's ratio to [-0.999, 0.499] and retains
-    the sign of the off-diagonal elastic stiffness.
-    """
-
-    thickness: float = 0.0
-    n_ipts: int = 5
-    ishell: int = 1
-    ismstr: int = 2
-    ashear: float = 5.0 / 6.0
-    hm: float = 0.01
-    hf: float = 0.01
-    hr: float = 0.01
-    vol_min_ratio: float = 1.0e-3
-    ish3n: int = 2
-    iplas: int = 1
-    reference: Optional[Tuple[float, float, float]] = None
-    phi_ref: float = 0.0
-    plies: Tuple[ShellPly, ...] = ()
-    oriented: bool = False
-    dm: float = 0.0
-
-    def __post_init__(self) -> None:
-        self.prop_type = "shell"
-        if self.has_orientation:
-            self.integration_points()
-
-    @property
-    def has_orientation(self) -> bool:
-        return bool(self.oriented or self.reference is not None or self.phi_ref or self.plies or self.dm)
-
-    def validate(self) -> None:
-        prop_id = self.prop_id
-        if not math.isfinite(self.thickness) or self.thickness <= 0.0:
-            raise ValueError(f"ShellProperty {prop_id} thickness must be finite and > 0")
-        self.integration_points()
-        if self.ishell not in (1, 24):
-            raise ValueError(f"ShellProperty {prop_id} unsupported ishell={self.ishell}")
-        if self.ish3n not in (1, 2):
-            raise ValueError(f"ShellProperty {prop_id} unsupported ish3n={self.ish3n}")
-        if self.iplas != 1:
-            raise ValueError(f"ShellProperty {prop_id} unsupported iplas={self.iplas}")
-        if not math.isfinite(self.ashear) or self.ashear <= 0.0:
-            raise ValueError(f"ShellProperty {prop_id} ashear must be finite and > 0")
-        for hname, hval in (("hm", self.hm), ("hf", self.hf), ("hr", self.hr)):
-            if not math.isfinite(hval) or hval < 0.0:
-                raise ValueError(f"ShellProperty {prop_id} {hname} must be finite and >= 0")
-        if not math.isfinite(self.vol_min_ratio) or not (0.0 <= self.vol_min_ratio < 1.0):
-            raise ValueError(f"ShellProperty {prop_id} vol_min_ratio must be in [0, 1)")
-
-    def unit_reference(self) -> np.ndarray:
-        """Normalize without squaring coordinates in the supplied length units."""
-        if self.reference is None:
-            return np.zeros(3)  # Sentinel for the convected local first axis.
-        ref = np.asarray(self.reference, dtype=float)
-        if ref.shape != (3,) or not np.all(np.isfinite(ref)) or not np.any(ref):
-            raise ValueError("Shell reference vector must have three finite components and be nonzero")
-        ref = ref / np.max(np.abs(ref))
-        return ref / np.linalg.norm(ref)
-
-    def integration_points(self) -> int:
-        """Validate before narrowing to the device integer. N=1 disables bending."""
-        if self.has_orientation:
-            self.unit_reference()
-            if not math.isfinite(self.phi_ref) or self.dm not in (0.0, 0.05):
-                raise ValueError("Shell phi_ref must be finite and Dm must be 0 or 0.05")
-        if isinstance(self.n_ipts, bool) or not isinstance(self.n_ipts, Integral):
-            raise ValueError("Shell n_ipts must be an integer")
-        if self.plies:
-            if len(self.plies) > 9 or self.n_ipts not in (len(self.plies), 2 * len(self.plies)):
-                raise ValueError("Laminate requires 1..9 plies and 1 or 2 points per ply")
-            if not 0 < self.thickness < math.inf:
-                raise ValueError("Laminate thickness must be finite and positive")
-            bottom = -0.5 * self.thickness
-            for ply in self.plies:
-                if not isinstance(ply, ShellPly):
-                    raise ValueError("Laminate layers must be ShellPly instances")
-                center = bottom + 0.5 * ply.thickness
-                if ply.z is not None and not math.isclose(
-                        ply.z, center, abs_tol=1e-12*self.thickness, rel_tol=0):
-                    raise ValueError("Ply z offsets must describe contiguous, centered layers")
-                bottom += ply.thickness
-            if not math.isclose(bottom, 0.5 * self.thickness, rel_tol=1e-12):
-                raise ValueError("Sum of ply thicknesses must equal shell thickness")
-        elif self.n_ipts not in range(1, 10):
-            raise ValueError(f"ShellProperty {self.prop_id} n_ipts must be an integer in 1..9, got {self.n_ipts}")
-        return int(self.n_ipts)
-
-    def section_points(self) -> np.ndarray:
-        """Return physical z, weight and material-axis cos/sin for each fiber.
-
-        One point reproduces the default midpoint of OpenCourant TYPE10/11.
-        Two Gauss points per ply integrate z^2 exactly for elastic CLT.
-        Positive angles follow starter/source/elements/shell/coque/corthini.F.
-        """
-        count = self.integration_points()
-        points = np.empty((count, 4))
-        if self.plies:
-            per_ply = count // len(self.plies)
-            bottom = -0.5 * self.thickness
-            for i, ply in enumerate(self.plies):
-                half = 0.5 * ply.thickness
-                center = bottom + half
-                angle = math.radians(self.phi_ref % 360 + ply.angle % 360)
-                for j, sign in enumerate((0,) if per_ply == 1 else (-1, 1)):
-                    points[per_ply*i+j] = (center + sign*half/math.sqrt(3),
-                                           ply.thickness / per_ply,
-                                           math.cos(angle), math.sin(angle))
-                bottom += ply.thickness
-        else:
-            z, w = np.polynomial.legendre.leggauss(count)
-            angle = math.radians(self.phi_ref % 360)
-            points[:, 0] = z * (0.5 * self.thickness)
-            points[:, 1] = w * (0.5 * self.thickness)
-            points[:, 2:] = math.cos(angle), math.sin(angle)
-        return points
-
-
-@dataclass
 class Part:
-    """Links a group of elements to a property and material."""
+    """Links a group of elements to a property and its optional material."""
 
     part_id: int
     name: str
-    material_id: int
+    material_id: Optional[int]
     property_id: int
 
 
@@ -264,6 +104,13 @@ class ElementMesh:
     part_id: int
     conn: np.ndarray  # shape (n_elem, nodes_per_elem), int32, 0-based node indices
     elem_ids: Optional[np.ndarray] = None  # optional 1-based original deck IDs
+    orientations: Optional[np.ndarray] = None
+
+    def validate_orientations(self) -> None:
+        if self.orientations is not None:
+            shape = (len(self.conn), 3)
+            if self.orientations.shape != shape or not np.isfinite(self.orientations).all():
+                raise ValueError(f"orientations must be finite with shape {shape} in part {self.part_id}")
 
     def validate_projection(self, nodes: np.ndarray, reference: np.ndarray) -> None:
         """OpenCourant starter/source/elements/shell/coque/corthdir.F, lines 134-151."""
@@ -288,7 +135,7 @@ class ElementBlock:
     """Elements grouped by (elem_type, material_law_type, failure_type, formulation) for zero-branch kernels."""
 
     elem_type: str
-    law_type: str
+    law_type: Optional[str]
     failure_type: Optional[str]
     conn: np.ndarray  # (N_block, npe), int32
     part_ids: np.ndarray  # (N_block,), int32
@@ -299,6 +146,28 @@ class ElementBlock:
     elem_ids: np.ndarray  # (N_block,), int64
     failures: Dict[int, FailureModel] = field(default_factory=dict)
     formulation: int = 0
+    orientations: Optional[np.ndarray] = None
+
+    @property
+    def has_rotational_dofs(self) -> bool:
+        return any(p.has_rotational_dofs for p in self.properties.values())
+
+    def estimate_block_bytes(self, fsize: int) -> int:
+        """Validate the shared layout once before sizing the whole block."""
+        if not self.properties:
+            raise ValueError(f"ElementBlock {self.elem_type!r} has no properties")
+        first = next(iter(self.properties.values()))
+        for prop in self.properties.values():
+            if type(prop) is not type(first):
+                raise ValueError(f"Mixed property types in {self.elem_type} block")
+            if prop.formulation_for(self.elem_type) != self.formulation:
+                raise ValueError(f"Inconsistent {self.elem_type} formulation for property {prop.prop_id}")
+        if not first.requires_material and (
+            self.law_type is not None or self.failure_type is not None
+            or self.materials or self.failures or np.any(self.mat_ids)
+        ):
+            raise ValueError(f"{self.elem_type} formulation {self.formulation} cannot use materials or failures")
+        return first.estimate_block_bytes(self, fsize)
 
     def fixed_material_bytes(self, fsize: int) -> int:
         # Largest padded structs: 31 scalar slots for material, six for failure.
@@ -312,15 +181,6 @@ class ElementBlock:
         vectors = 2 if any(mat.has_membrane_viscosity for mat in self.materials.values()) else 1
         # Oriented properties store 7 scalars, a vector, 18x4 quadrature and two int32.
         return vectors * 3 * len(self.conn) * fsize + (82 * fsize + 8) * len(self.properties)
-
-    def max_shell_ipts(self) -> int:
-        """The per-element history stride must agree in both memory estimators."""
-        count = 0
-        for prop in self.properties.values():
-            if not isinstance(prop, ShellProperty):
-                raise ValueError(f"{self.elem_type} requires a ShellProperty")
-            count = max(count, prop.integration_points())
-        return count or 5
 
 
 @dataclass
@@ -397,3 +257,17 @@ class OutputRequest:
     dt_history: Optional[float] = None
     output_dir: Optional[str] = None
     max_cycles: Optional[int] = None
+
+    def validate(self) -> None:
+        if not math.isfinite(self.t_end) or self.t_end < 0.0:
+            raise ValueError(f"OutputRequest.t_end must be finite and >= 0, got {self.t_end}")
+        if not math.isfinite(self.cfl) or self.cfl <= 0.0:
+            raise ValueError(f"OutputRequest.cfl must be finite and > 0, got {self.cfl}")
+        for name in ("dt_init", "dt_max", "dt_min_abort"):
+            value = getattr(self, name)
+            if value is None and name != "dt_min_abort":
+                continue
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"OutputRequest.{name} must be finite and > 0, got {value}")
+        if self.max_cycles is not None and self.max_cycles < 0:
+            raise ValueError(f"OutputRequest.max_cycles must be >= 0, got {self.max_cycles}")

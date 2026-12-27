@@ -20,13 +20,11 @@ import numpy as np
 import warp as wp
 
 from miniexp.elements._common import (
-    estimate_solid_block_bytes,
     extract_solid_cell_fields,
     pack_block_materials_and_failures,
-    pack_solid_properties,
+    pack_scalar_properties,
     run_block_init_geom,
-    to_int32_device,
-    upload_conn_int32,
+    upload_block_indices,
 )
 from miniexp.elements._hex8_kernels import _build_hex8_kernels
 from miniexp.model import ElementBlock
@@ -70,33 +68,32 @@ class Hex8Handler:
 
     elem_type = "hex8"
     nodes_per_elem = 8
-    has_rotational_dofs = False
 
     def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
-        return estimate_solid_block_bytes(
-            block, prec, nodes_per_elem=8, hg_cols=12, prop_floats=5
-        )
+        return block.estimate_block_bytes(np.dtype(prec.np_float).itemsize)
 
     def init_block(
         self, block: ElementBlock, nodes: Any, device: str, prec: Precision
     ) -> Hex8BlockState:
+        conn, elem_ids = upload_block_indices(block, self.elem_type, len(nodes), device)
+        if block.orientations is not None:
+            raise ValueError("hex8 does not support per-element orientations")
         kernels = _build_hex8_kernels(block.law_type, block.failure_type, prec)
         mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
         elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density = (
             pack_block_materials_and_failures(block, mat_spec, fail_spec, device, prec)
         )
-        elem_prop_idx, prop_params_arr = pack_solid_properties(
+        elem_prop_idx, prop_params_arr = pack_scalar_properties(
             block, kernels["prop_struct"], device, prec,
             elem_type="hex8", field_names=_HEX8_PROP_FIELDS,
         )
-        conn = upload_conn_int32(block.conn, len(nodes), device)
         n_elem = int(conn.shape[0])
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
         f_t, m_t = prec.wp_float, prec.wp_mat33
         return Hex8BlockState(
             block=block, device=device, prec=prec, kernels=kernels, n_elem=n_elem,
             conn=conn,
-            elem_ids=to_int32_device(block.elem_ids, device),
+            elem_ids=elem_ids,
             elem_mat_idx=elem_mat_idx, elem_prop_idx=elem_prop_idx,
             mat_params_arr=mat_params_arr, aux_f=aux_f, aux_i=aux_i,
             fail_params_arr=fail_params_arr, prop_params_arr=prop_params_arr,

@@ -15,13 +15,12 @@ from typing import Any, Dict, Protocol
 class ElementHandler(Protocol):
     """Unified interface required for every element family (hex8, tet4, shell4, bar1d).
 
-    Optional `rot_mass_dev`, `omega`, and `moment` parameters reserve the M6
-    6-DOF shell contract without adding overhead to pure solid handlers.
+    `block.has_rotational_dofs` determines whether a section needs
+    `rot_mass_dev`, `omega`, and `moment`. A handler may serve both kinds.
     """
 
     elem_type: str
     nodes_per_elem: int
-    has_rotational_dofs: bool
 
     def estimate_block_bytes(self, block: Any, prec: Any) -> int: ...
 
@@ -98,7 +97,13 @@ def _load_default_handlers() -> None:
     from miniexp.elements.shell4 import Shell4Handler
 
     from miniexp.elements.tri3 import Tri3Handler
+    from miniexp.elements.truss import TrussHandler
+    from miniexp.elements.beam import BeamHandler
+    from miniexp.elements.spring import SpringHandler
 
     register_element_handler(Shell4Handler())
     register_element_handler(Tri3Handler())
+    register_element_handler(TrussHandler())
+    register_element_handler(BeamHandler())
+    register_element_handler(SpringHandler())
     _LOADED_DEFAULTS = True

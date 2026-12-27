@@ -27,10 +27,7 @@ from typing import Callable, List, Optional, Sequence
 import warnings
 
 from miniexp.model.core import Model
-from miniexp.model.entities import (
-    ELEM_NODE_COUNTS, ROTATIONAL_ELEM_TYPES, ElementBlock, shell_hourglass_columns,
-)
-from miniexp.model.materials import estimate_material_table_bytes, resolve_state_cols
+from miniexp.model.entities import ElementBlock
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
 _DATACENTER_GPU_TOKENS = ("a100", "h100", "h200", "v100", "p100", "b100", "b200", "gh200", "tesla")
@@ -99,40 +96,7 @@ def _format_bytes(n: int) -> str:
 
 def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     fsize = 8 if precision_name == "float64" else 4
-    n_elem = int(block.conn.shape[0])
-    npe = ELEM_NODE_COUNTS.get(block.elem_type, int(block.conn.shape[1]) if block.conn.ndim == 2 else 8)
-    n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
-    if block.elem_type in ROTATIONAL_ELEM_TYPES:
-        hg_cols = shell_hourglass_columns(block.elem_type, block.formulation)
-        max_ipts = block.max_shell_ipts()
-        per_elem = (
-            npe * 4  # conn
-            + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
-            + 8  # area0 (float64)
-            + max_ipts * (9 + max(1, n_state) + max(1, n_fail)) * fsize
-            + hg_cols * fsize
-        )
-        total = n_elem * per_elem
-        total += block.fixed_material_bytes(fsize)
-        total += block.shell_property_bytes(fsize)
-        total += estimate_material_table_bytes(block.materials, fsize)
-        return int(total)
-    hg_cols = 12 if block.elem_type == "hex8" else 0
-    per_elem = (
-        npe * 4  # conn
-        + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active
-        + 8  # vol0 (float64)
-        + 9 * fsize  # stress
-        + max(1, n_state) * fsize  # state
-        + max(1, n_fail) * fsize  # fail_state
-        + hg_cols * fsize  # hg_state
-    )
-    total = n_elem * per_elem
-    total += block.fixed_material_bytes(fsize)
-    prop_floats = 3 if block.elem_type == "tet4" else 5
-    total += len(block.properties) * (prop_floats * fsize)
-    total += estimate_material_table_bytes(block.materials, fsize)
-    return int(total)
+    return block.estimate_block_bytes(fsize)
 
 
 def estimate_model_memory(
@@ -153,7 +117,7 @@ def estimate_model_memory(
         raise ValueError(f"Unsupported precision {precision_name!r}")
 
     n_nodes = model.num_nodes
-    has_rot = any(b.elem_type in ROTATIONAL_ELEM_TYPES for b in blocks)
+    has_rot = any(b.has_rotational_dofs for b in blocks)
     # x0, x, v, a, f (5 * vec3) + mass, base_point_mass (2 * float64) + node_elem_count, bc_mask (2 * int32)
     nodal_bytes = n_nodes * (5 * 3 * fsize + 2 * 8 + 2 * 4)
     if has_rot:

@@ -142,6 +142,34 @@ class UnitScale:
         return self.length / self.time
 
     @property
+    def area(self) -> float:
+        return self.length ** 2
+
+    @property
+    def second_moment(self) -> float:
+        return self.length ** 4
+
+    @property
+    def inertia(self) -> float:
+        return self.mass * self.area
+
+    @property
+    def stiffness(self) -> float:
+        return self.force / self.length
+
+    @property
+    def damping(self) -> float:
+        return self.stiffness * self.time
+
+    @property
+    def rot_stiffness(self) -> float:
+        return self.force * self.length
+
+    @property
+    def rot_damping(self) -> float:
+        return self.rot_stiffness * self.time
+
+    @property
     def density(self) -> float:
         return self.mass / (self.length ** 3)
 

@@ -16,6 +16,7 @@ from typing import Any
 
 from miniexp.io.vtk import VtkWriter
 from miniexp.model import (
+    BeamProperty,
     BoundaryCondition,
     ConcentratedLoad,
     CompositeFailure,
@@ -45,8 +46,11 @@ from miniexp.model import (
     ShellPly,
     ShellProperty,
     SolidProperty,
+    SpringBeamProperty,
+    SpringProperty,
     TabulatedFoamMaterial,
     TabulatedPlasticMaterial,
+    TrussProperty,
     ViscoelasticMaterial,
     ZerilliArmstrongMaterial,
 )
@@ -92,6 +96,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "BeamProperty",
     "BoundaryCondition",
     "ConcentratedLoad",
     "CompositeFailure",
@@ -133,8 +138,11 @@ __all__ = [
     "SolidProperty",
     "Solver",
     "SolverConfig",
+    "SpringBeamProperty",
+    "SpringProperty",
     "TabulatedFoamMaterial",
     "TabulatedPlasticMaterial",
+    "TrussProperty",
     "ViscoelasticMaterial",
     "ZerilliArmstrongMaterial",
     "estimate_model_memory",

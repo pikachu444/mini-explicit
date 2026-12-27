@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M7)
+## 지원 범위 및 한계 (M0–M8)
 
 - **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -67,6 +67,7 @@ $env:MINIEXP_PRECISION="float32"
   - `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`): 4절점 Belytschko-Tsay (`Ishell=1`, `0->1`) 및 QEPH 물리 안정화 쉘(`Ishell=24`, 무차원 스핀 투영, 12열 물리 `IE` vs 점성 `HG`, `Dn=0.015` 기본 점성, 고정 속도 `H/(H+E)` 소성 안정화, 전역 항복 판정, 음의 포아송비 부호 보존), 6-DOF 지연 할당 회전 적분(`cinmas.F` $I = m(t^2/12 + A/9)$), 두께 방향 Gauss-Legendre $N=1..9$ (`0->5`, `N=1` 막 전용) 원자적 단면 적분 및 정밀도별 평면응력 secant, 파손 IP 응력 `0` 래치 및 전 IP 파손 삭제, `Iplas=0` 경고(`->1`) 및 `Iplas=2`/`Ishell=12`/축퇴 `/SHELL`/`FAILIP=1` 명시 거부
   - `tri3` (`/SH3N`, `Ish3n=1/2`, `0->2`): 3절점 C0 삼각형 쉘(무-hourglass `hg_cols=0`, 투영 횡전단 가상일률 쌍대, 중간시점 극회전 응력 이송으로 순환 노드 번호 불변, 전단–회전 연성 안정시간 상한, `N=1` 막 전용)
   - **방향성 쉘** — M7 세 법칙은 BT `shell4`와 C0 `tri3` 전용입니다. 솔리드와 QEPH는 거부합니다. Hill은 `/PROP/TYPE9`(`SH_ORTH`) 또는 등두께 `TYPE10`(`SH_COMP`), LAW25는 `TYPE10` 또는 층별 두께를 받는 `TYPE11`(`SH_SANDW`)을 사용합니다. 덱은 층당 중점 1개, Python API는 층당 Gauss 2점도 지원합니다(최대 9층). 전체 1점은 막 전용입니다.
+  - **2절점 구조 요소** — `/TRUSS`는 축력, `/BEAM`은 축력·전단력·비틀림·굽힘을 전달합니다. `/SPRING`은 단면 카드로 축방향 `TYPE4`와 6자유도 `TYPE13`을 선택합니다. 아래 표에서 재료와 단면의 조합을 확인하세요.
 - **결정적 부동소수점 (`fuse_fp: False`)**: 모든 Warp 커널/함수 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
 - **`/PROP/SOLID` 요소 옵션**:
   - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
@@ -74,8 +75,8 @@ $env:MINIEXP_PRECISION="float32"
   - `Isolid=0`은 순수 `/TETRA4` 파트에서만 허용(`/BRICK` 파트는 `Isolid=1, 24` 필수)하며 `Itetra4`는 `0`/`1000`만 허용합니다.
   - `Isolid=14` (HA8 8점 완전적분)는 **지원하지 않으며** 리더에서 명시적으로 거부합니다. 아래 비교표의 `Isolid=14` 수치는 외부 네이티브 OpenCourant 참고 관측치입니다.
   - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
-- **모듈형 `.rad` 리더 (`miniexp/io/rad/`)** — `cards.py`, `starter.py`, `properties.py`(솔리드·쉘·적층), `resolve.py`(전역 참조 해결·단위 변환), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `materials_shell.py`(Hill·복합재), `engine.py`로 분리했습니다. 엔진은 `/RUN`, `/ANIM/DT`, `/TFILE`, `/DT`(`Tmin=0`), `/PRINT`, `/END`만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
-- **커널/호스트 분리 (PTX 캐시 보호)**: `elements/_hex8_kernels.py`, `elements/_tet4_kernels.py`, `elements/_shell_common.py`, `elements/_shell_section.py`, `elements/_shell4_kernels.py`, `elements/_shell4_qeph_kernels.py`, `elements/_tri3_kernels.py`, `elements/_kernel_common.py`, `_solver_kernels.py`에만 `@wp.kernel`/`@wp.func`를 두고 `hex8.py`, `tet4.py`, `shell4.py`, `tri3.py`, `_common.py`, `solver.py`는 호스트 전용(`@wp.*` 0개)으로 분리해 호스트 수정 시 CUDA PTX 재컴파일을 제거했습니다(AST 테스트 강제).
+- **모듈형 `.rad` 리더 (`miniexp/io/rad/`)** — `cards.py`, `starter.py`, `properties.py`(솔리드·쉘·적층), `properties_1d.py`(트러스·보·스프링), `resolve.py`(전역 참조 해결), `unit_scale.py`(단위 환산), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `materials_shell.py`(Hill·복합재), `engine.py`로 분리했습니다. 엔진은 `/RUN`, `/ANIM/DT`, `/TFILE`, `/DT`(`Tmin=0`), `/PRINT`, `/END`만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
+- **커널/호스트 분리 (PTX 캐시 보호)** — `elements/`의 각 요소 핸들러와 `solver.py`는 호스트에서만 실행됩니다. Warp 함수와 커널은 `_bar1d_common.py` 등 공통 모듈과 `_*_kernels.py`에 두고, AST 테스트로 분리를 확인합니다.
 - **강체벽 (`/RWALL/PLANE`)**: 수직 충격 소산(`rwall_normal_work`), 마찰 소산(`rwall_friction_work`), 벽별 반력 충격량(`rwall_impulses`)을 `float64` `energy_buf`에 별도 기록합니다. 다중 비직교 강체벽이 동일 슬레이브 절점을 공유할 경우 순차 Gauss-Seidel 투영으로 순서 의존성이 있습니다.
 - **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`), 재료 비수렴(`4`, `STATUS_MATERIAL_NONCONVERGENCE`)을 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
 
@@ -93,7 +94,42 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M6**: `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`, `Ishell=1`) Belytschko-Tsay / Mindlin-Reissner 쉘 + 6-DOF 지연 할당 회전 적분 + `/BCS` 회전 자유도·`/INIVEL/ROT` 비파괴 합성(`495ff5e`, `18/18` M6 tests + `393/393` M3 + `11/11` Phase C infra + `7/7` M2 PASS; 네이티브 OpenCourant `IE 3.6221% / KE_E0 2.4944% / tip_z 0.4682%`)
 - [x] **M6.5**: `tri3` (`/SH3N`, `Ish3n=1/2`) + `shell4` QEPH (`Ishell=24`, 물리 안정화 `IE`/점성 `HG` 분리, `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부, `N=1` 막 전용) (`c0e337f`; 독립 2차 감사 지적 P0 7+2건·P1 2건 전량 해소, `567/567` 검증 통과; 네이티브 OpenCourant `/SH3N` `IE 0.9296% / tip_z 0.0600%`, QEPH `ν=0.3` `IE 0.3305% / tip_z 0.0040%`)
 - [x] **M7**: Hill 이방성 소성(`LAW32`/`LAW43`), 직교이방성 복합재(`LAW25`), 쉘 재료축과 적층 단면(`TYPE9/10/11`), 네이티브 OpenCourant 9건 교차검증
-- [ ] **M8–M13**: 트러스·보·스프링부터 순차 진행
+- [x] **M8** — 트러스, 보, 축방향·6자유도 스프링, `.rad` 단면 입력 및 VTK 선 요소 출력
+- [ ] **M9–M13** — 절점-면 접촉부터 순차 진행
+
+### M8 트러스·보·스프링 입력
+
+| 요소 카드 | 단면 카드와 별칭 | Python 단면 | 허용 재료 |
+|---|---|---|---|
+| `/TRUSS` | `/PROP/TYPE2`, `TYPE02`, `TRUS`, `TRUSS` | `TrussProperty` | LAW1, LAW2, PLAS_ZERIL, LAW34/PRONY, LAW36, LAW44 |
+| `/BEAM` | `/PROP/TYPE3`, `TYPE03`, `BEAM` | `BeamProperty` | LAW1, LAW2, LAW44 |
+| `/SPRING` | `/PROP/TYPE4`, `TYPE04`, `SPRING` | `SpringProperty` | `/PART` 재료 ID 0 |
+| `/SPRING` | `/PROP/TYPE13`, `SPR_BEAM` | `SpringBeamProperty` | `/PART` 재료 ID 0 |
+
+- 보는 양의 단면적과 단면 2차 모멘트 `Iyy`, `Izz`, 비틀림 상수 `Ixx`가 필요합니다. `Ishear=0`은 전단 유연성을 포함하며 `Ishear=1`은 이를 생략합니다. 덱에서 `Df`를 비우거나 0으로 쓰면 0.01이 적용됩니다. 양 끝의 회전 자유도를 해제하는 `Wdof`는 0만 허용합니다.
+- 보와 TYPE13의 국소 y축은 방향 절점 `N3`로 지정할 수 있습니다. 보에 `(Vx,Vy,Vz)`를 함께 입력하면 이 벡터가 우선합니다. Python에서는 요소별 `orientations`가 단면의 `reference`보다 우선합니다. 방향을 생략하면 전역 Y축을 먼저 사용합니다. 부재축이 전역 Y축과 거의 평행하면 보는 전역 Z축, TYPE13은 전역 X축을 사용합니다. 명시한 방향이 부재축과 거의 평행하거나 두 끝점이 겹치면 오류가 발생합니다.
+- TYPE4는 선형 강성·점성 감쇠, 선택적 `H1=0` 힘 곡선과 신장 한계 파단을 지원합니다. TYPE4에는 방향 절점을 지정할 수 없습니다. TYPE13은 국소 x·y·z 병진과 x·y·z 회전에 각각 선형 강성과 감쇠를 지정합니다. 비선형 곡선과 파단 옵션은 TYPE13에서 지원하지 않습니다.
+
+아래 예에서는 질량 2 kg을 두 끝점에 절반씩 배분합니다. 왼쪽 끝을 고정하면 자유단 질량은 1 kg이고, 강성이 100 N/m일 때 고유주기는 약 0.628 s입니다.
+
+```python
+from miniexp import Model, OutputRequest, Part, Solver, SpringProperty
+
+model = Model()
+left, right = model.add_nodes([[0, 0, 0], [1, 0, 0]])
+model.add_property(SpringProperty(prop_id=1, mass=2.0, k=100.0))
+model.add_part(Part(part_id=1, name="oscillator", material_id=None, property_id=1))
+model.add_elements("spring", 1, [[left, right]])
+model.add_bc([left], fix_x=True, fix_y=True, fix_z=True)
+model.add_inivel([right], vx=0.1)
+model.output = OutputRequest(t_end=1.0, dt_max=0.001)
+result = Solver(model).run()
+print(result.cell_fields["elongation"], result.cell_fields["axial_force"])
+```
+
+네 단면 모두 VTK의 `VTK_LINE`(3)으로 저장합니다. 초기 프레임(`t=0`)은 첫 내력 계산 전에 기록하므로 TYPE4의 힘 곡선에 초기 하중이 있어도 `axial_force`는 0입니다. 첫 가속도 계산에는 초기 하중이 반영됩니다.
+
+[이론 매뉴얼 §13](docs/theory.md)에서 `Ileng`별 입력 단위와 안정 시간 증분을 설명합니다. [해석해 비교](tests/test_m8_bar1d.py)는 스프링 주기에는 0.5%, 트러스 탄성파 속도와 외팔보 1차 고유진동수에는 2% 오차 기준을 적용합니다. [네이티브 대조](tests/test_m8_native.py)는 두 솔버에 같은 덱을 사용합니다.
 
 ### M7 검증 및 네이티브 OpenCourant 대조
 

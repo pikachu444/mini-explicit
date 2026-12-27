@@ -21,6 +21,9 @@ from miniexp.model.history import EnergyHistory, EnergyRecord
 VTK_CELL_TYPES: Dict[str, int] = {
     "vertex": 1,
     "line2": 3,
+    "truss": 3,
+    "beam": 3,
+    "spring": 3,
     "tri3": 5,
     "quad4": 9,
     "shell4": 9,

@@ -5,9 +5,9 @@
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
-"""Host-only shared helpers for solid element block handlers (ZERO Warp decorators).
+"""Host-only shared helpers for element block handlers (ZERO Warp decorators).
 
-Keeping host estimation, packing, launch, and cell-field extraction here avoids
+Keeping host packing, launch, and cell-field extraction here avoids
 touching pure-Warp kernel modules (`_*_kernels.py`), preserving CUDA PTX caches.
 """
 
@@ -19,42 +19,13 @@ from typing import Any, Dict, Sequence, Tuple
 import numpy as np
 import warp as wp
 
-from miniexp.model import ELEM_NODE_COUNTS, ElementBlock, SolidProperty
+from miniexp.model import ELEM_NODE_COUNTS, ElementBlock, _check_int32_id
 from miniexp.model.core import _as_checked_int32
 from miniexp.model.materials import (
     LAW_PLASTIC_STATE_COLS,
     _validate_failure_state_cols,
-    estimate_material_table_bytes,
-    resolve_state_cols,
 )
 from miniexp.precision import Precision
-
-
-def estimate_solid_block_bytes(
-    block: ElementBlock,
-    prec: Precision,
-    *,
-    nodes_per_elem: int,
-    hg_cols: int,
-    prop_floats: int,
-) -> int:
-    """Estimate device buffer bytes for a homogeneous solid element block."""
-    fsize = np.dtype(prec.np_float).itemsize
-    n_state, n_fail = resolve_state_cols(block.law_type, block.failure_type)
-    per_elem = (
-        nodes_per_elem * 4  # conn (int32)
-        + 4 * 4  # elem_ids, elem_mat_idx, elem_prop_idx, active (int32)
-        + 8  # vol0 (float64)
-        + 9 * fsize  # stress (mat33)
-        + max(1, n_state) * fsize  # state
-        + max(1, n_fail) * fsize  # fail_state
-        + hg_cols * fsize  # hg_state (hex8 only)
-    )
-    total = int(block.conn.shape[0]) * per_elem
-    total += block.fixed_material_bytes(fsize)
-    total += len(block.properties) * (prop_floats * fsize)
-    total += estimate_material_table_bytes(block.materials, fsize)
-    return int(total)
 
 
 def to_int32_device(values: Any, device: str) -> wp.array:
@@ -63,19 +34,47 @@ def to_int32_device(values: Any, device: str) -> wp.array:
     return wp.array(data, dtype=wp.int32, device=device)
 
 
-def upload_conn_int32(conn: Any, n_nodes: int, device: str, label: str = "ElementBlock.conn") -> wp.array:
-    """Check indices before narrowing and before a kernel can dereference them."""
-    data = _as_checked_int32(conn, label, copy=False)
-    if data.ndim != 2:
-        raise ValueError(f"{label} must be 2D, got shape {data.shape}")
-    if data.size and (data.min() < 0 or data.max() >= n_nodes):
-        raise ValueError(f"{label} node index out of bounds [0, {n_nodes})")
-    return wp.array(data, dtype=wp.int32, device=device)
+def upload_block_indices(
+    block: ElementBlock, elem_type: str, n_nodes: int, device: str,
+) -> tuple[wp.array, wp.array]:
+    """Check all per-element layouts before the first device upload, even for direct callers."""
+    if block.elem_type != elem_type:
+        raise ValueError(f"{elem_type} handler received a {block.elem_type} block")
+    conn = _as_checked_int32(block.conn, "ElementBlock.conn", copy=False)
+    npe = ELEM_NODE_COUNTS[elem_type]
+    if conn.ndim != 2 or conn.shape[1] != npe:
+        raise ValueError(f"ElementBlock.conn must have shape (n_elem, {npe}), got {conn.shape}")
+    if conn.size and (conn.min() < 0 or conn.max() >= n_nodes):
+        raise ValueError(f"ElementBlock.conn node index out of bounds [0, {n_nodes})")
+    n = len(conn)
+
+    def checked_ids(name: str) -> np.ndarray:
+        ids = _as_checked_int32(getattr(block, name), f"ElementBlock.{name}", copy=False)
+        if ids.shape != (n,):
+            raise ValueError(f"ElementBlock.{name} must have shape {(n,)}, got {ids.shape}")
+        return ids
+
+    elem_ids = checked_ids("elem_ids")
+    for name in ("part_ids", "mat_ids", "prop_ids"):
+        checked_ids(name)
+    if n and elem_ids.min() < 0:
+        raise ValueError("ElementBlock.elem_ids must be non-negative int32 values")
+    axes = block.orientations
+    if axes is not None and (np.shape(axes) != (n, 3) or not np.isfinite(axes).all()):
+        raise ValueError(f"ElementBlock.orientations must be finite with shape {(n, 3)}")
+    for mapping, field in ((block.properties, "prop_id"), (block.materials, "mat_id"),
+                           (block.failures, "mat_id")):
+        for key, obj in mapping.items():
+            if _check_int32_id(key, field) != _check_int32_id(getattr(obj, field), field):
+                raise ValueError(f"Inconsistent ElementBlock {field} for key {key}")
+    for failure in block.failures.values():
+        _check_int32_id(failure.fail_id, "fail_id")
+    return wp.array(conn, dtype=wp.int32, device=device), wp.array(elem_ids, dtype=wp.int32, device=device)
 
 
 def _lookup_sorted_indices(keys: Sequence[int], values: np.ndarray, label: str) -> np.ndarray:
     """Map IDs to dense indices in sorted `keys`, failing fast on unknown IDs."""
-    arr_keys = np.asarray(keys, dtype=np.int64)
+    arr_keys = _as_checked_int32(keys, f"ElementBlock {label} keys", copy=False)
     vals = _as_checked_int32(values, f"ElementBlock {label} IDs", copy=False)
     idx = np.searchsorted(arr_keys, vals)
     if arr_keys.size == 0 or np.any(idx >= arr_keys.size) or np.any(arr_keys[np.minimum(idx, arr_keys.size - 1)] != vals):
@@ -97,16 +96,15 @@ def pack_block_materials_and_failures(
     """
     if mat_spec.is_plane_stress and block.elem_type not in ("shell4", "tri3"):
         raise ValueError(f"{mat_spec.law_type} is a shell-only plane-stress law")
-    _validate_failure_state_cols(
-        block.law_type, LAW_PLASTIC_STATE_COLS[block.law_type], fail_spec.fail_type
-    )
-    shape = (block.elem_ids.size, ELEM_NODE_COUNTS[block.elem_type])
-    if np.shape(block.conn) != shape:
-        raise ValueError(f"ElementBlock.conn must have shape {shape}, got {np.shape(block.conn)}")
-    if block.elem_ids.size > 0 and (
-        int(block.elem_ids.min()) < 0 or int(block.elem_ids.max()) > 2147483647
-    ):
-        raise ValueError("Element IDs must fit in non-negative int32 [0, 2147483647]")
+    if np.any(np.asarray(block.mat_ids) <= 0):
+        raise ValueError("ElementBlock.mat_ids must be positive for material-bearing elements")
+    expected = LAW_PLASTIC_STATE_COLS[block.law_type]
+    if mat_spec.n_plastic_state != expected:
+        raise ValueError(
+            f"{block.law_type} requires {expected} plastic state columns, "
+            f"material spec declares {mat_spec.n_plastic_state}"
+        )
+    _validate_failure_state_cols(block.law_type, mat_spec.n_plastic_state, fail_spec.fail_type)
 
     mids = sorted(block.materials.keys())
     materials = [block.materials[mid] for mid in mids]
@@ -116,14 +114,14 @@ def pack_block_materials_and_failures(
         raise ValueError("Unknown material in block.failures")
     for mid, mat in zip(mids, materials):
         failure = block.failures.get(mid)
-        if mid != mat.mat_id or mat.law_type != mat_spec.law_type:
+        if mat.law_type != mat_spec.law_type:
             raise ValueError(f"Inconsistent block material {mid} for {mat_spec.law_type}")
         if fail_spec.validate_material_pair is not None:
             fail_spec.validate_material_pair(mat, failure, prec)
         if failure is None:
             if fail_spec.n_fail_state or mat.resolve_failure(None) is not None:
                 raise ValueError(f"Material {mid} requires an entry in block.failures")
-        elif failure.mat_id != mid or failure.fail_type != fail_spec.fail_type:
+        elif failure.fail_type != fail_spec.fail_type:
             raise ValueError(f"Inconsistent block.failures entry for material {mid}")
         mat.validate_block_failure(failure)
         packed_fails.append(fail_spec.pack_params(failure))
@@ -142,7 +140,7 @@ def pack_block_materials_and_failures(
     return elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density
 
 
-def pack_solid_properties(
+def pack_scalar_properties(
     block: ElementBlock,
     prop_struct: Any,
     device: str,
@@ -151,28 +149,22 @@ def pack_solid_properties(
     elem_type: str,
     field_names: Sequence[str],
 ) -> Tuple[wp.array, wp.array]:
-    """Validate and pack `SolidProperty` structs with float32 underflow checks."""
+    """Validate and pack nonnegative scalar section fields with float32 underflow checks."""
     pids = sorted(block.properties.keys())
     packed_props = []
     for pid in pids:
         pr = block.properties[pid]
-        if elem_type == "hex8":
-            if not isinstance(pr, SolidProperty) or pr.isolid not in (1, 24):
-                raise ValueError("hex8 requires SolidProperty with Isolid=1 or 24")
-        elif elem_type == "tet4":
-            if not isinstance(pr, SolidProperty) or pr.itetra4 not in (0, 1000):
-                raise ValueError("tet4 requires SolidProperty with Itetra4=0 or 1000")
-        else:
-            raise ValueError(f"Unsupported solid elem_type={elem_type!r}")
+        if pr.formulation_for(elem_type) != block.formulation:
+            raise ValueError(f"Inconsistent {elem_type} formulation for property {pid}")
         ps = prop_struct()
         for name in field_names:
             raw = getattr(pr, name)
             with np.errstate(over="ignore", under="ignore"):
                 val = prec.np_float(raw)
             if not math.isfinite(val) or val < 0.0 or (raw != 0.0 and val == 0.0):
-                raise ValueError(f"Invalid SolidProperty {name}={raw} in {prec.name}")
+                raise ValueError(f"Invalid {type(pr).__name__} {name}={raw} in {prec.name}")
             if name == "vol_min_ratio" and val >= 1.0:
-                raise ValueError(f"SolidProperty vol_min_ratio must be < 1.0 in {prec.name}")
+                raise ValueError(f"{type(pr).__name__} vol_min_ratio must be < 1.0 in {prec.name}")
             setattr(ps, name, float(val))
         packed_props.append(ps)
     prop_params_arr = wp.array(packed_props, dtype=prop_struct, device=device)

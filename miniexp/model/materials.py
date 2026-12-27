@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import ClassVar, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from miniexp.model._plastic_table import _law36_zero_crossing, plastic_knots
 from miniexp.model.failures import CompositeFailure, JohnsonCookFailure, PlasticStrainFailure
 from miniexp.model.material_base import Curve, FailureModel, Material, _checked_eps_max, _StrainLimitMaterial
 from miniexp.model.shell_materials import (
@@ -66,6 +67,18 @@ def estimate_material_table_bytes(materials: Mapping[int, "Material"], fsize: in
     return int(sum(mat.estimate_table_bytes(fsize) for mat in materials.values()))
 
 
+def line_parameter_bytes(law: str, failure: Optional[str], count: int, fsize: int) -> int:
+    """Aligned parameter structs, double density, and dummy arrays for laws without tables."""
+    slots = {
+        "law01_elastic": 7, "law02_johnson_cook": 15, "law02_zerilli_armstrong": 18,
+        "law34_viscoelastic": 31, "law36_plas_tab": 13 if fsize == 4 else 11,
+        "law44_cowper_symonds": 15,
+    }
+    fail = {"none": 4, "fail_plastic_strain": fsize, "fail_johnson_cook": 6 * fsize}
+    aux = 0 if law == "law36_plas_tab" else fsize + 4
+    return count * (slots[law] * fsize + fail[failure or "none"] + 8) + aux
+
+
 def _rate_mode_code(mode: str) -> int:
     """Internal rate selectors. Native VP flags are translated by the reader."""
     modes = ("total", "plastic", "deviatoric")
@@ -101,6 +114,9 @@ def _validate_failure_state_cols(law_type: str, n_state: int, fail_type: str) ->
 class ElasticMaterial(Material):
     """Isotropic linear elastic material (OpenCourant LAW1)."""
 
+    supports_truss: ClassVar[bool] = True
+    supports_beam: ClassVar[bool] = True
+
     E: float = 0.0
     nu: float = 0.3
 
@@ -129,12 +145,15 @@ class _RatePlasticMaterial(_StrainLimitMaterial):
         eps_max = self._strain_limit(explicit)
         if eps_max == 0.0:
             return explicit
-        return PlasticStrainFailure(-self.mat_id, self.mat_id, eps_max)
+        return PlasticStrainFailure(-int(self.mat_id), self.mat_id, eps_max)
 
 
 @dataclass
 class JohnsonCookMaterial(_RatePlasticMaterial):
     """Elasto-plastic Johnson-Cook material (OpenCourant LAW2)."""
+
+    supports_truss: ClassVar[bool] = True
+    supports_beam: ClassVar[bool] = True
 
     E: float = 0.0
     nu: float = 0.3
@@ -160,6 +179,8 @@ class TabulatedPlasticMaterial(_RatePlasticMaterial):
     strictly increasing strain rate when multiple rate curves are provided.
     """
 
+    supports_truss: ClassVar[bool] = True
+
     E: float = 0.0
     nu: float = 0.3
     curves: List[Tuple[float, np.ndarray, np.ndarray]] = field(default_factory=list)
@@ -181,30 +202,16 @@ class TabulatedPlasticMaterial(_RatePlasticMaterial):
 
     def estimate_table_bytes(self, fsize: int) -> int:
         n_pts, n_curves = sum(len(c[1]) for c in self.curves), len(self.curves)
-        # Rates, xy pairs and union of knots including up to two extrapolated zeros per curve.
-        # int32 metadata holds one rate offset plus a point offset and count per curve.
-        return (3 * n_pts + 3 * n_curves) * fsize + (1 + 2 * n_curves) * 4
-
-
-def _law36_zero_crossing(mat: TabulatedPlasticMaterial) -> Optional[float]:
-    """Static-curve failure per starter/source/materials/mat/mat036/law36_upd.F:99-114."""
-    if not mat.curves:
-        return None
-    _, strains, strengths = mat.curves[0]
-    x = np.asarray(strains, dtype=np.float64)
-    y = np.asarray(strengths, dtype=np.float64)
-    if x.ndim != 1 or x.shape != y.shape or x.size < 2:
-        return None  # Full curve validation runs at block packing.
-    if x[-1] > 0.0 and y[-1] == 0.0:
-        return float(x[-1])
-    if y[-2] > y[-1]:
-        return float((x[-1] * y[-2] - x[-2] * y[-1]) / (y[-2] - y[-1]))
-    return None
+        knots = plastic_knots(self.curves, np.float32 if fsize == 4 else np.float64)
+        return (2 * n_pts + n_curves + len(knots)) * fsize + (1 + 2 * n_curves) * 4
 
 
 @dataclass
 class CowperSymondsMaterial(_RatePlasticMaterial):
     """Rate-dependent Cowper-Symonds elasto-plastic material (OpenCourant LAW44)."""
+
+    supports_truss: ClassVar[bool] = True
+    supports_beam: ClassVar[bool] = True
 
     E: float = 0.0
     nu: float = 0.3
@@ -235,6 +242,8 @@ class CowperSymondsMaterial(_RatePlasticMaterial):
 class ZerilliArmstrongMaterial(_RatePlasticMaterial):
     """Isothermal BCC Zerilli-Armstrong elasto-plastic material (OpenCourant LAW2 option)."""
 
+    supports_truss: ClassVar[bool] = True
+
     E: float = 0.0
     nu: float = 0.3
     C0: float = 0.0
@@ -257,6 +266,8 @@ class ZerilliArmstrongMaterial(_RatePlasticMaterial):
 @dataclass
 class ViscoelasticMaterial(Material):
     """Boltzmann / multi-term Prony series viscoelastic material (OpenCourant LAW34 / /VISC/PRONY)."""
+
+    supports_truss: ClassVar[bool] = True
 
     K_inf: float = 0.0
     G_inf: float = 0.0

@@ -12,6 +12,7 @@
 """Strict SI Radioss reader for Starter and optional Engine files.
 
 Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
+/TRUSS, /BEAM, /SPRING, /PROP/TYPE2, TYPE3, TYPE4 and TYPE13,
 /PROP/SHELL or /PROP/TYPE1 (Ishell 1/24, Ish3n 1/2), /PROP/SOLID or
 /PROP/TYPE14 (Isolid 1 or 24, combined FB approximates HEPH), /FUNCT,
 /PROP/TYPE9 (SH_ORTH), /PROP/TYPE10 (SH_COMP), /PROP/TYPE11 (SH_SANDW),

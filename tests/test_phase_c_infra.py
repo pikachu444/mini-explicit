@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from graphlib import TopologicalSorter
 import importlib.util
 import inspect
@@ -154,10 +155,25 @@ def _check_class_dispatch(tree: ast.Module, names: set[str], path: Path) -> None
 
 
 def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
-    ids = _aliases(tree, {"law_type", "fail_type", "failure_type"})
+    fields = {"law_type", "fail_type", "failure_type", "prop_type"}
+    ids = _aliases(tree, fields)
+    property_ids = _aliases(tree, {"prop_type"})
     literals = _aliases(tree, set(), strings=True)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Compare):
+        if isinstance(node, ast.Subscript) and _references(node.slice, property_ids):
+            raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
+        if isinstance(node, ast.Call):
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and node.args and _references(node.args[0], property_ids)):
+                raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
+            if _referenced_name(node.func) == "getattr" and len(node.args) >= 2:
+                key = node.args[1]
+                if _references(key, ids) or (isinstance(key, ast.Constant) and key.value in fields):
+                    raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
+            if (isinstance(node.func, ast.Attribute) and node.func.attr in {"startswith", "endswith"}
+                    and _references(node, ids)):
+                raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
+        elif isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
             for left, right in zip(operands, operands[1:]):
                 for key, other in ((left, right), (right, left)):
@@ -175,6 +191,17 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
 @pytest.mark.host
 @pytest.mark.parametrize("source", [
     'kind = block.failure_type\nif kind == "none": pass',
+    'if prop.prop_type == "beam": pass',
+    'dispatch[p.prop_type](p)',
+    'kind = p.prop_type\ndispatch[kind](p)',
+    'kind = p.prop_type\n{"beam": fn}.get(kind)',
+    'kind = getattr(p, "prop_type")',
+    'getattr(dispatch, p.prop_type)(p)',
+    'kind = p.prop_type\ngetattr(dispatch, kind)(p)',
+    'if str.startswith(p.prop_type, "beam"): pass',
+    'kind = p.prop_type\nif str.endswith(kind, "beam"): pass',
+    'if mat.law_type.startswith("law"): pass',
+    'name = block.failure_type\nif name.startswith("fail_"): pass',
     'match block.law_type:\n    case "law99_future": pass',
     'if mat.law_type == "future_plastic": pass',
     'a, b = mat.law_type, block.failure_type\nALLOWED = {"law99_future"}\nif a in ALLOWED: pass',
@@ -212,6 +239,16 @@ def test_type_checking_edges(statement: str, flag: str) -> None:
     assert tuple(TopologicalSorter(graph).static_order()) == ("c", "a", "b")
 
 
+def _shared_layer_paths() -> list[Path]:
+    root = REPO_ROOT / "miniexp"
+    return [
+        *sorted((root / "elements").rglob("*.py")),
+        *sorted((root / "contact").rglob("*.py")),
+        root / "model/core.py", root / "model/entities.py",
+        root / "solver.py", root / "_solver_kernels.py", root / "resources.py",
+    ]
+
+
 @pytest.mark.host
 def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
     """Keep law-specific dispatch in the IR and specs, including future registry entries."""
@@ -223,14 +260,11 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
     classes = _public_subclasses(Material) | _public_subclasses(FailureModel)
     names = {cls.__name__ for cls in classes}
     root = REPO_ROOT / "miniexp"
-    shared = [
-        *sorted((root / "elements").rglob("*.py")),
-        *sorted((root / "contact").rglob("*.py")),
-        root / "model/core.py", root / "model/entities.py",
-        root / "solver.py", root / "_solver_kernels.py", root / "resources.py",
-    ]
+    shared = _shared_layer_paths()
     law_modules = {p.stem for p in (root / "materials").glob("law*.py")}
     factories = {factory.__name__ for factory in MATERIAL_FACTORIES.values()}
+    failure_factories = {factory.__name__ for factory in FAILURE_FACTORIES.values()}
+    forbidden = names | failure_factories | factories | concrete_ids | {"MATERIAL_FACTORIES", "FAILURE_FACTORIES"}
     for path in [*shared, root / "materials/base.py", root / "materials/failure.py"]:
         for imported in _imports_in_file(path):
             assert not imported.startswith("miniexp.materials.law"), f"{path} imports {imported}"
@@ -243,8 +277,8 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
             assert name not in law_modules | factories, f"{where} references {name}"
             if path not in shared:
                 continue
-            assert name not in names, f"{where} references {name}"
-            if isinstance(node, ast.Constant) and node.value in concrete_ids:
+            assert name not in forbidden, f"{where} references {name}"
+            if isinstance(node, ast.Constant) and node.value in forbidden:
                 pytest.fail(f"{where} hardcodes {node.value!r}")
 
     path = root / "model/materials.py"
@@ -252,10 +286,31 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
 
 
 @pytest.mark.host
+def test_shared_layers_no_concrete_property_coupling() -> None:
+    """New sections must not require changes to orchestration or resource planning."""
+    from miniexp.model import entities, properties
+
+    names = {cls.__name__ for cls in _public_subclasses(Property)}
+    for path in _shared_layer_paths():
+        tree = _without_docstrings(path)
+        _check_class_dispatch(tree, names, path)
+        for node in ast.walk(tree):
+            name = _referenced_name(node)
+            assert name not in names, f"{path}:{getattr(node, 'lineno', 0)} references {name}"
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert node.value not in names, f"{path}:{node.lineno} references {node.value}"
+            if isinstance(node, ast.ImportFrom):
+                assert all(a.name != "*" for a in node.names), f"{path} uses a wildcard import"
+    for name in properties.__all__:
+        assert getattr(entities, name) is getattr(properties, name)
+
+
+@pytest.mark.host
 def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     """Check all import directions, including lazy imports, and the runtime DAG."""
     root = REPO_ROOT / "miniexp"
     assert (root / "model").is_dir() and not (root / "model.py").exists()
+    assert len((root / "model/properties.py").read_text(encoding="utf-8").splitlines()) <= 400
     layers = ("precision", "model", "materials", "elements", "contact", "resources", "solver", "io")
     rank = {name: i for i, name in enumerate(layers)}
     rank["_solver_kernels"] = rank["solver"]
@@ -286,6 +341,8 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
                 assert target == "miniexp.model.material_base", imported
             if module == "miniexp.model.shell_materials":
                 assert target != "miniexp.model.materials", imported
+            if module == "miniexp.model.properties":
+                assert target not in {"miniexp.model.core", "miniexp.model.entities"}, imported
             if imported in runtime:
                 graph[module].add(target)
     # CycleError includes the actual loop in its diagnostic.
@@ -359,7 +416,8 @@ def test_phase_c_handler_stateless_and_rot_bc_rejected() -> None:
     handler = get_element_handler("hex8")
     assert not hasattr(handler, "_nodes_cache")
     assert handler.nodes_per_elem == 8
-    assert handler.has_rotational_dofs is False
+    assert not hasattr(handler, "has_rotational_dofs")
+    assert not solver.has_rotational_dofs
     assert all(bs._x0_init is None for _, bs in solver.block_states)
     res = solver.run(output_sink=sink)
     assert sink.finalized and len(sink.frames) >= 2 and res.cycles == 5
@@ -547,6 +605,108 @@ def _assert_forward_options(node: ast.expr, location: str) -> None:
         assert options.get(key) is False, f"{location} must set {key}=False"
 
 
+def _warp_names(tree: ast.Module) -> dict[str, str]:
+    """Resolve module and direct imports for both decorators and module options."""
+    names = {}
+    bindings = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "warp":
+                    names[alias.asname or alias.name] = "warp"
+        elif isinstance(node, ast.ImportFrom) and node.module == "warp":
+            for alias in node.names:
+                names[alias.asname or alias.name] = alias.name
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name, value in _bindings(target, node.value):
+                    if isinstance(value, (ast.Name, ast.Attribute)):
+                        bindings.append((name, ast.unparse(value)))
+    while True:
+        before = len(names)
+        for module, kind in list(names.items()):
+            if kind == "warp":
+                for key in ("kernel", "func", "struct", "set_module_options"):
+                    names[f"{module}.{key}"] = key
+        for name, value in bindings:
+            if value in names:
+                names.setdefault(name, names[value])
+        if len(names) == before:
+            return names
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("statement, decorator, expected", [
+    ("import warp as w", "w.kernel()", "kernel"),
+    ("import warp as wp\nw = wp", "w.kernel()", "kernel"),
+    ("import warp as wp\nw = wp\nk = w.kernel", "k()", "kernel"),
+    ("import warp as wp\nk = wp.kernel", "k()", "kernel"),
+    ("from warp import func as f", "f", "func"),
+    ("from warp import struct", "struct", "struct"),
+])
+def test_warp_decorator_aliases(statement: str, decorator: str, expected: str) -> None:
+    tree = ast.parse(f"{statement}\n@{decorator}\nclass Probe: pass")
+    dec, = tree.body[-1].decorator_list
+    assert _warp_names(tree)[ast.unparse(dec.func if isinstance(dec, ast.Call) else dec)] == expected
+
+
+def _check_warp_module(tree: ast.Module, rel: str) -> bool:
+    """Validate Warp options and report whether this file defines Warp code."""
+    warp = _warp_names(tree)
+    decorators = [
+        (node, dec, warp.get(ast.unparse(dec.func if isinstance(dec, ast.Call) else dec)))
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for dec in node.decorator_list
+    ]
+    if not any(name in ("kernel", "func", "struct") for _, _, name in decorators):
+        return False
+    has_future_annotations = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
+    assert not has_future_annotations, f"{rel} must not use 'from __future__ import annotations'"
+    calls = [
+        node.value for node in tree.body
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+        and warp.get(ast.unparse(node.value.func)) == "set_module_options"
+    ]
+    assert calls, f"{rel} must call wp.set_module_options at module scope"
+    for call in calls:
+        assert call.args, f"{rel} needs explicit module options"
+        _assert_forward_options(call.args[0], rel)
+    for node, dec, name in decorators:
+        if name != "kernel":
+            continue
+        loc = f"{rel}:{dec.lineno}"
+        assert isinstance(dec, ast.Call), f"{loc} needs kernel options"
+        kw = {arg.arg: arg.value for arg in dec.keywords}
+        backward = kw.get("enable_backward")
+        assert isinstance(backward, ast.Constant) and backward.value is False, loc
+        module = kw.get("module")
+        unique = isinstance(module, ast.Constant) and module.value == "unique"
+        if node not in tree.body:
+            assert unique, f"{loc} must use a unique module for a kernel closure"
+        if unique:
+            assert "module_options" in kw, f"{loc} needs explicit unique module options"
+            _assert_forward_options(kw["module_options"], loc)
+    return True
+
+
+@pytest.mark.host
+def test_warp_module_alias_rejects_missing_kernel_options() -> None:
+    tree = ast.parse(
+        "import warp as wp\nw = wp\n"
+        'w.set_module_options({"fuse_fp": False, "enable_backward": False})\n'
+        "@w.kernel()\ndef probe(): pass"
+    )
+    with pytest.raises(AssertionError, match="probe.py:4"):
+        _check_warp_module(tree, "probe.py")
+
+
 @pytest.mark.host
 def test_warp_module_conventions() -> None:
     """Guard shared modules and the separate options of each unique module."""
@@ -554,46 +714,8 @@ def test_warp_module_conventions() -> None:
     for py in sorted(p for root in ("miniexp", "tests") for p in (REPO_ROOT / root).rglob("*.py")):
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         rel = py.relative_to(REPO_ROOT).as_posix()
-        decorators = [
-            (node, dec, ast.unparse(dec.func if isinstance(dec, ast.Call) else dec))
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            for dec in node.decorator_list
-        ]
-        if not any(name in ("wp.kernel", "wp.func", "wp.struct") for _, _, name in decorators):
-            continue
-        warp_modules.append(py)
-        has_future_annotations = any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "__future__"
-            and any(alias.name == "annotations" for alias in node.names)
-            for node in tree.body
-        )
-        assert not has_future_annotations, f"{rel} must not use 'from __future__ import annotations'"
-        calls = [
-            node.value for node in tree.body
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-            and ast.unparse(node.value.func) == "wp.set_module_options"
-        ]
-        assert calls, f"{rel} must call wp.set_module_options at module scope"
-        for call in calls:
-            assert call.args, f"{rel} needs explicit module options"
-            _assert_forward_options(call.args[0], rel)
-        for node, dec, name in decorators:
-            if name != "wp.kernel":
-                continue
-            loc = f"{rel}:{dec.lineno}"
-            assert isinstance(dec, ast.Call), f"{loc} needs kernel options"
-            kw = {arg.arg: arg.value for arg in dec.keywords}
-            backward = kw.get("enable_backward")
-            assert isinstance(backward, ast.Constant) and backward.value is False, loc
-            module = kw.get("module")
-            unique = isinstance(module, ast.Constant) and module.value == "unique"
-            if node not in tree.body:
-                assert unique, f"{loc} must use a unique module for a kernel closure"
-            if unique:
-                assert "module_options" in kw, f"{loc} needs explicit unique module options"
-                _assert_forward_options(kw["module_options"], loc)
+        if _check_warp_module(tree, rel):
+            warp_modules.append(py)
     sources = [p for p in warp_modules if p.is_relative_to(REPO_ROOT / "miniexp")]
     assert len(sources) >= 14, f"Expected >= 14 Warp source modules, found {len(sources)}"
 
@@ -603,6 +725,9 @@ def test_warp_module_conventions() -> None:
         "miniexp/elements/tet4.py",
         "miniexp/elements/shell4.py",
         "miniexp/elements/tri3.py",
+        "miniexp/elements/truss.py",
+        "miniexp/elements/beam.py",
+        "miniexp/elements/spring.py",
         "miniexp/elements/_common.py",
         "miniexp/solver.py",
     )
@@ -635,16 +760,21 @@ def test_warp_cache_denied_probe_falls_back_once(tmp_path: Path, monkeypatch: py
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-@pytest.mark.parametrize("family", ["hex8", "tet4", "shell4", "qeph", "tri3"])
+@pytest.mark.parametrize("family", [
+    "hex8", "tet4", "shell4", "qeph", "tri3", "truss", "beam", "spring4", "spring13",
+])
 def test_unique_element_modules(device: str, precision: str, family: str) -> None:
     """Load real specializations and verify that geometry and mass are shared."""
     import warp as wp
 
+    from miniexp.elements._beam_kernels import _build_beam_kernels
     from miniexp.elements._hex8_kernels import _build_hex8_kernels
     from miniexp.elements._shell4_kernels import _build_shell4_kernels
     from miniexp.elements._shell4_qeph_kernels import _build_shell4_qeph_kernels
     from miniexp.elements._tet4_kernels import _build_tet4_kernels
     from miniexp.elements._tri3_kernels import _build_tri3_kernels
+    from miniexp.elements._truss_kernels import _build_truss_kernels
+    from miniexp.elements._spring_kernels import _build_spring4_kernels, _build_spring13_kernels
     from miniexp.precision import get_precision
 
     factory = {
@@ -653,20 +783,27 @@ def test_unique_element_modules(device: str, precision: str, family: str) -> Non
         "shell4": _build_shell4_kernels,
         "qeph": _build_shell4_qeph_kernels,
         "tri3": _build_tri3_kernels,
+        "truss": _build_truss_kernels,
+        "beam": _build_beam_kernels,
+        "spring4": _build_spring4_kernels,
+        "spring13": _build_spring13_kernels,
     }[family]
     prec = get_precision(precision)
-    args = (2, prec) if family == "tri3" else (prec,)
-    elastic = factory("law01_elastic", None, *args)
-    plastic = factory("law02_johnson_cook", "fail_plastic_strain", *args)
-    for name in ("init_geom", "reassemble_active_mass"):
-        assert elastic[name] is plastic[name], name
-    assert elastic["internal_forces"].module is not plastic["internal_forces"].module
-    for name, kernel in (
-        ("init_geom", elastic["init_geom"]),
-        ("reassemble_active_mass", elastic["reassemble_active_mass"]),
-        ("elastic internal_forces", elastic["internal_forces"]),
-        ("plastic with failure internal_forces", plastic["internal_forces"]),
-    ):
+    names = ("init_geom", "reassemble_active_mass", "internal_forces")
+    if family in ("spring4", "spring13"):
+        spring = factory(prec)
+        kernels = {name: spring[name] for name in names}
+        assert all(factory(prec)[name] is kernel for name, kernel in kernels.items())
+    else:
+        args = (2, prec) if family == "tri3" else (prec,)
+        elastic = factory("law01_elastic", None, *args)
+        plastic = factory("law02_johnson_cook", "fail_plastic_strain", *args)
+        for name in ("init_geom", "reassemble_active_mass"):
+            assert elastic[name] is plastic[name], name
+        assert elastic["internal_forces"].module is not plastic["internal_forces"].module
+        kernels = {name: elastic[name] for name in names}
+        kernels["plastic with failure internal_forces"] = plastic["internal_forces"]
+    for name, kernel in kernels.items():
         wp.load_module(module=kernel.module, device=device)
         assert kernel.module.options["fuse_fp"] is False, name
         assert kernel.module.options["enable_backward"] is False, name
@@ -688,11 +825,67 @@ def test_manual_html_in_sync(tmp_path: Path) -> None:
 
 
 @pytest.mark.host
-def test_memory_estimator_fail_fast_and_parity() -> None:
+def test_memory_estimator_fail_fast_and_parity(device: str) -> None:
     """Verify unknown law/failure raise KeyError and default estimator matches handlers."""
+    import warp as wp
+
+    from miniexp.model import (
+        BeamProperty, CowperSymondsMaterial, SpringBeamProperty, SpringProperty,
+        TabulatedPlasticMaterial, TrussProperty, ViscoelasticMaterial, ZerilliArmstrongMaterial,
+    )
     from miniexp.model.entities import ElementBlock
     from miniexp.precision import get_precision
     from miniexp.resources import _default_block_bytes
+
+    # Check actual persistent capacity, including alignment, auxiliary arrays,
+    # and the union of tabulated knots. Geometry temporarily shares the nodal upload.
+    for curved in (False, True):
+        m = Model()
+        m.add_nodes([[0, 0, 0], [1, 0, 0], [2, 0, 0]])
+        m.add_property(TrussProperty(1, area=.01))
+        m.add_property(BeamProperty(2, area=.01, ixx=2e-5, iyy=1e-5, izz=1e-5))
+        points = np.array([0., .1, .2])
+        curve = (points, np.array([0., 2., 3.])) if curved else None
+        m.add_property(SpringProperty(3, mass=1., k=2.))
+        m.add_property(SpringProperty(4, mass=2., force_curve=curve))
+        m.add_property(SpringBeamProperty(5, mass=2., inertia=.1))
+        for pid in (3, 4, 5):
+            m.add_part(Part(pid, "spring", None, pid))
+            m.add_elements("spring", pid, [[0, 1], [1, 2]])
+        if curved:
+            for mat in (
+                ElasticMaterial(1, "first", 1., E=100.),
+                ElasticMaterial(2, "second", 2., E=200.),
+                JohnsonCookMaterial(3, "jc", 1., E=100., A=2., eps_max=.2),
+                CowperSymondsMaterial(4, "cs", 1., E=100., A=2., C=5., P=2.),
+                ViscoelasticMaterial(5, "visco", 1., K_inf=100., G_inf=50.),
+                ZerilliArmstrongMaterial(6, "za", 1., E=100., C0=2.),
+                TabulatedPlasticMaterial(7, "tab", 1., E=100., curves=[
+                    (rate, points, np.array([1., 2., 1.]) * rate) for rate in (1., 2.)
+                ]),
+            ):
+                m.add_material(mat)
+                for pid, family in ((1, "truss"), (2, "beam")):
+                    if family == "beam" and not mat.supports_beam:
+                        continue
+                    part = 10 * mat.mat_id + pid
+                    m.add_part(Part(part, family, mat.mat_id, pid))
+                    m.add_elements(family, part, [[0, 1], [1, 2]])
+            m.add_failure(JohnsonCookFailure(1, 4, D1=.5))
+            assert {type(mat) for mat in m.materials.values()} == {
+                cls for cls in _public_subclasses(Material) if cls.supports_truss or cls.supports_beam
+            }
+        m.validate()
+        for block in m.build_element_blocks():
+            handler = get_element_handler(block.elem_type)
+            for precision in ("float32", "float64"):
+                prec = get_precision(precision)
+                state = handler.init_block(block, m.nodes, device, prec)
+                actual = sum(a.capacity for key, a in vars(state).items()
+                             if key != "_x0_init" and isinstance(a, wp.array))
+                assert actual == handler.estimate_block_bytes(block, prec) == _default_block_bytes(
+                    block, precision
+                ), (block.elem_type, block.formulation, block.law_type, precision)
 
     def _make_block(
         elem_type: str,
@@ -774,6 +967,24 @@ def test_memory_estimator_fail_fast_and_parity() -> None:
             handler.estimate_block_bytes(bad_fail, get_precision("float64"))
 
 
+@pytest.mark.host
+@pytest.mark.parametrize("changes", [
+    {"yield_stress": None}, {"hardening_modulus": None},
+    {"n_plastic_state": 0}, {"n_plastic_state": 2}, {"n_state": 2},
+    {"n_plastic_state": 0, "hardening_modulus": None},
+    {"param_struct": object},  # Missing rate_mode.
+])
+def test_beam_rejects_incomplete_plastic_spec(monkeypatch: pytest.MonkeyPatch, changes: dict) -> None:
+    from miniexp.elements import _beam_kernels as beam
+    from miniexp.precision import get_precision
+
+    prec = get_precision("float64")
+    spec, update, sound = beam.make_material_dispatch("law02_johnson_cook", prec)
+    monkeypatch.setattr(beam, "make_material_dispatch", lambda *_: (replace(spec, **changes), update, sound))
+    with pytest.raises(ValueError, match="Beam plasticity"):
+        beam._build_beam_kernels("synthetic", None, prec)
+
+
 def _material_law_type(cls: type) -> str:
     """Read the IR identity without inventing valid parameters for every law."""
     tree = ast.parse(dedent(inspect.getsource(cls.__post_init__)))
@@ -816,6 +1027,13 @@ def test_state_col_tables_match_registries(precision: str) -> None:
         spec = specs[law_type]
         assert cls.is_plane_stress == spec.is_plane_stress, cls.__name__
         assert cls.has_membrane_viscosity == spec.has_membrane_viscosity, cls.__name__
+        if cls.supports_truss or cls.supports_beam:
+            assert spec.young_modulus is not None
+        if cls.supports_truss:
+            assert spec.uniaxial_update is not None
+        if cls.supports_beam and spec.n_plastic_state:
+            assert spec.yield_stress and spec.hardening_modulus and spec.n_plastic_state >= 3
+            assert hasattr(spec.param_struct(), "rate_mode")
 
     assert set(FAILURE_STATE_COLS) == set(FAILURE_FACTORIES)
     assert set(FAILURE_REQUIRED_PLASTIC_COLS) == set(FAILURE_FACTORIES) - {"none"}
@@ -942,7 +1160,7 @@ def test_failure_rate_capability_and_eps_max_conversion() -> None:
 
 
 def _single_element(family: str, mat: Material) -> Model:
-    from miniexp.model import ShellProperty
+    from miniexp.model import BeamProperty, ShellProperty, TrussProperty
 
     model = Model()
     nodes = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
@@ -950,12 +1168,50 @@ def _single_element(family: str, mat: Material) -> Model:
     npe = get_element_handler(family).nodes_per_elem
     model.add_nodes([nodes[i] for i in (0, 1, 3, 4)] if family == "tet4" else nodes[:npe])
     model.add_material(mat)
-    model.add_property(ShellProperty(1, thickness=.01) if family in ("shell4", "tri3")
-                       else SolidProperty(1))
+    if family == "beam":
+        model.add_property(BeamProperty(1, area=1., ixx=2., iyy=1., izz=1.))
+    elif family == "truss":
+        model.add_property(TrussProperty(1, area=1.))
+    elif family in ("shell4", "tri3"):
+        model.add_property(ShellProperty(1, thickness=.01))
+    else:
+        model.add_property(SolidProperty(1))
     model.add_part(Part(1, "part", 1, 1))
     model.add_elements(family, 1, [list(range(npe))])
     model.output = OutputRequest(t_end=1e-7, max_cycles=1)
     return model
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("family", ["hex8", "tet4", "shell4", "tri3", "truss", "beam"])
+@pytest.mark.parametrize("mid", [0, -1])
+def test_direct_handler_rejects_nonpositive_material_id(family: str, mid: int) -> None:
+    from miniexp.precision import get_precision
+
+    model = _single_element(family, ElasticMaterial(1, "el", 7800., E=2e11))
+    block, = model.build_element_blocks()
+    block.mat_ids = [mid]
+    block.materials = {mid: replace(block.materials[1], mat_id=mid)}
+    with pytest.raises(ValueError, match="mat_ids.*positive"):
+        get_element_handler(family).init_block(block, model.nodes, "cpu", get_precision("float64"))
+
+
+@pytest.mark.host
+def test_beam_handler_rejects_plastic_law_declared_elastic(monkeypatch: pytest.MonkeyPatch) -> None:
+    from miniexp.elements import _beam_kernels, beam
+    from miniexp.precision import get_precision
+
+    prec = get_precision("float64")
+    model = _single_element("beam", JohnsonCookMaterial(1, "jc", 7800., E=2e11, A=2e8))
+    model.add_failure(JohnsonCookFailure(1, 1, D1=.5))
+    block, = model.build_element_blocks()
+    spec, update, sound = _beam_kernels.make_material_dispatch(block.law_type, prec)
+    broken = replace(spec, yield_stress=None, hardening_modulus=None, n_plastic_state=0)
+    monkeypatch.setattr(_beam_kernels, "make_material_dispatch", lambda *_: (broken, update, sound))
+    # Bypass the cache without leaving a malformed specialization in it.
+    monkeypatch.setattr(beam, "_build_beam_kernels", _beam_kernels._build_beam_kernels.__wrapped__)
+    with pytest.raises(ValueError, match="plastic state columns"):
+        get_element_handler("beam").init_block(block, model.nodes, "cpu", prec)
 
 
 def _implicit_failure_cases() -> Iterator[tuple[str, Material]]:
@@ -998,6 +1254,18 @@ def test_implicit_failures_pack_and_run() -> None:
         result = Solver(model, SolverConfig(device="cpu", precision="float64")).run()
         assert result.status_code == STATUS_OK and result.cycles == 1, (family, mat.law_type)
         np.testing.assert_array_equal(result.cell_fields["damage"], [0.])
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("family", ["hex8", "tet4", "shell4", "tri3"])
+def test_handlers_reject_unused_orientations(family: str) -> None:
+    from miniexp.precision import get_precision
+
+    model = _single_element(family, ElasticMaterial(1, "el", 7800., E=2e11))
+    model.element_meshes[0].orientations = np.array([[0., 1., 0.]])
+    block, = model.build_element_blocks()
+    with pytest.raises(ValueError, match="orientations"):
+        get_element_handler(family).init_block(block, model.nodes, "cpu", get_precision("float64"))
 
 
 @pytest.mark.host

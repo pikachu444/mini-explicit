@@ -32,7 +32,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, midpoint_work
+from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, midpoint_work
 from miniexp.model import ElasticMaterial
 from miniexp.precision import Precision
 
@@ -72,6 +72,16 @@ def make_law01_spec(prec: Precision) -> MaterialLawSpec:
         # Midpoint internal energy density increment: 0.5 * (sigma + sigma_new) : D * dt
         d_ie = f_t(midpoint_work(sigma, sigma_new, D, dt))
         return sigma_new, d_ie, wp.int32(1)
+
+    @wp.func
+    def uniaxial_update(
+        sigma: m_t, D: m_t, dt: f_t, params: Law01Params,
+        state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[m_t, f_t, f_t, wp.int32]:
+        axial = m_t()
+        axial[0, 0] = sigma[0, 0] + params.E * (D[0, 0] * dt)
+        return axial, -params.nu * D[0, 0], f_t(midpoint_work(sigma, axial, D, dt)), wp.int32(1)
 
     @wp.func
     def sound_speed(params: Law01Params) -> f_t:
@@ -114,4 +124,6 @@ def make_law01_spec(prec: Precision) -> MaterialLawSpec:
         update_stress=update_stress,
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
+        young_modulus=packed_young_modulus,
+        uniaxial_update=uniaxial_update,
     )

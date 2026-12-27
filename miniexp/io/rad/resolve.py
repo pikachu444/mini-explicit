@@ -14,118 +14,20 @@ resolved parameters and curves are scaled consistently from `in_units` to `work_
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
 import numpy as np
 
 from miniexp.model import (
-    CompositeShellMaterial, HillMaterial, HillTabMaterial,
-    CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
-    JohnsonCookMaterial, Model, ShellProperty, SolidProperty, TabulatedFoamMaterial,
-    TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
+    CompositeShellMaterial, HillMaterial, HillTabMaterial, JohnsonCookFailure,
+    Model, ShellProperty, SolidProperty, ZerilliArmstrongMaterial,
 )
 from .cards import _parse_id_list_lines
 from .materials import _reject_zeril_filter
+from .unit_scale import _apply_unit_scale
 
 if TYPE_CHECKING:
     from .starter import _RadState
-
-
-def _apply_unit_scale(st: _RadState) -> None:
-    """Convert Starter quantities from `in_units` to `work_units` once `/BEGIN` is confirmed."""
-    u = st.unit_scale
-    if u.is_identity:
-        return
-    f_l, f_v, f_rho, f_sig, f_rate = u.length, u.velocity, u.density, u.stress, u.strain_rate
-    st.nodes = [(nid, x * f_l, y * f_l, z * f_l) for nid, x, y, z in st.nodes]
-    # Rotational velocity (/INIVEL/ROT) has dimension 1/T (same as strain_rate), never L/T.
-    st.inivel_raw = [
-        (kind, v1 * (f_v if kind == "TRA" else f_rate),
-         v2 * (f_v if kind == "TRA" else f_rate),
-         v3 * (f_v if kind == "TRA" else f_rate), gid)
-        for kind, v1, v2, v3, gid in st.inivel_raw
-    ]
-    for prop in st.model.properties.values():
-        if isinstance(prop, ShellProperty):
-            prop.thickness *= f_l
-            prop.plies = tuple(
-                replace(ply, thickness=ply.thickness * f_l, z=None if ply.z is None else ply.z * f_l)
-                for ply in prop.plies
-            )
-    st.rwall_raw = [
-        (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid)
-        for wid, (ox, oy, oz), normal, fric, gid in st.rwall_raw
-    ]
-    for mat in st.model.materials.values():
-        mat.rho *= f_rho
-        if isinstance(mat, ElasticMaterial):
-            mat.E *= f_sig
-        elif isinstance(mat, JohnsonCookMaterial):
-            mat.E *= f_sig
-            mat.A *= f_sig
-            mat.B *= f_sig
-            mat.sigma_max *= f_sig
-            mat.eps0_dot *= f_rate
-        elif isinstance(mat, CowperSymondsMaterial):
-            mat.E *= f_sig
-            mat.A *= f_sig
-            mat.B *= f_sig
-            mat.sigma_max *= f_sig
-            mat.C *= f_rate
-        elif isinstance(mat, ZerilliArmstrongMaterial):
-            mat.E *= f_sig
-            mat.C0 *= f_sig
-            mat.C1 *= f_sig
-            mat.C5 *= f_sig
-            mat.sigma_max *= f_sig
-            mat.eps0_dot *= f_rate
-        elif isinstance(mat, HillMaterial):
-            mat.E *= f_sig
-            mat.A *= f_sig
-            mat.sigma_max *= f_sig
-        elif isinstance(mat, CompositeShellMaterial):
-            mat.E11 *= f_sig
-            mat.E22 *= f_sig
-            mat.G12 *= f_sig
-            mat.G23 *= f_sig
-            mat.G31 *= f_sig
-            mat.sig_1yt *= f_sig
-            mat.sig_2yt *= f_sig
-            mat.sig_1yc *= f_sig
-            mat.sig_2yc *= f_sig
-            mat.sig_12yc *= f_sig
-            mat.sig_12yt *= f_sig
-            # Plastic work per volume has the same units as stress.
-            mat.wp_ref *= f_sig
-            if mat.failure is not None:
-                mat.failure.wp_max *= f_sig
-        elif isinstance(mat, (TabulatedPlasticMaterial, HillTabMaterial)):
-            mat.E *= f_sig
-            mat.curves = [(r * f_rate, x, y * f_sig) for r, x, y in mat.curves]
-        elif isinstance(mat, TabulatedFoamMaterial):
-            mat.E0 *= f_sig
-            mat.E_max *= f_sig
-            if mat.load_curve is not None:
-                lx, ly = mat.load_curve
-                mat.load_curve = (lx, ly * f_sig)
-            if mat.unload_curve is not None:
-                ux, uy = mat.unload_curve
-                mat.unload_curve = (ux, uy * f_sig)
-        elif isinstance(mat, HyperelasticMaterial):
-            mat.ogden_terms = [(mu * f_sig, al) for mu, al in mat.ogden_terms]
-            if mat.sigma_cut > 0.0:
-                mat.sigma_cut *= f_sig
-            if mat.bulk_modulus is not None:
-                mat.bulk_modulus *= f_sig
-        elif isinstance(mat, ViscoelasticMaterial):
-            mat.K_inf *= f_sig
-            mat.G_inf *= f_sig
-            mat.prony_shear = [(g * f_sig, b * f_rate) for g, b in mat.prony_shear]
-            mat.prony_bulk = [(k * f_sig, b * f_rate) for k, b in mat.prony_bulk]
-    for fm in st.model.failures.values():
-        if isinstance(fm, JohnsonCookFailure):
-            fm.eps0_dot *= f_rate
 
 
 def _resolve_starter(st: _RadState) -> Model:
@@ -149,6 +51,8 @@ def _resolve_starter(st: _RadState) -> Model:
             raise ValueError(f"{pending_v.ctx}: Duplicate /VISC/PRONY for mat_id={pending_v.mat_id}")
         seen_visc.add(pending_v.mat_id)
         pending_v.resolve(model)
+    for pending_spring in st.spring_curves:
+        pending_spring.resolve(model)
     _apply_unit_scale(st)
 
     # mmain.F90:2199-2203 supplies the filtered material rate to
@@ -169,13 +73,25 @@ def _resolve_starter(st: _RadState) -> Model:
         ("TETRA4", "tet4", st.tetras),
         ("SHELL", "shell4", st.shells),
         ("SH3N", "tri3", st.sh3ns),
+        ("TRUSS", "truss", st.trusses),
+        ("BEAM", "beam", st.beams),
+        ("SPRING", "spring", st.springs),
     )
+    # Even an unmeshed /PART must not silently discard a material assignment.
+    for part in model.parts.values():
+        prop = model.properties.get(part.property_id)
+        if prop is None:
+            raise ValueError(f"/PART/{part.part_id} references unknown property_id={part.property_id}")
+        if prop.requires_material and part.material_id not in model.materials:
+            raise ValueError(f"/PART/{part.part_id} references unknown material_id={part.material_id}")
+        if not prop.requires_material and part.material_id is not None:
+            raise ValueError(f"/PART/{part.part_id} with {prop.prop_type} cannot use material_id={part.material_id}")
     used_props = set()
     for pid, keyword in sorted({(pid, kw) for kw, _, rows in families for pid, _, _ in rows}):
         if pid not in model.parts:
             raise ValueError(f"{st.source_name}: /{keyword}/{pid} references undefined part_id={pid}")
         prop_id = model.parts[pid].property_id
-        prop = model.properties.get(prop_id)
+        prop = model.properties[prop_id]
         if keyword in ("SHELL", "SH3N"):
             if not isinstance(prop, ShellProperty):
                 raise ValueError(f"/{keyword}/{pid} requires a shell property, got property_id={prop_id}")
@@ -207,13 +123,15 @@ def _resolve_starter(st: _RadState) -> Model:
                     f"Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /{keyword}/{pid} "
                     "(only FAILIP=0 all-IP deletion is supported)"
                 )
-        else:
+        elif keyword in ("BRICK", "TETRA4"):
             if not isinstance(prop, SolidProperty):
                 raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
             if keyword == "BRICK" and prop.isolid not in (1, 24):
                 raise ValueError(f"Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
             if keyword == "TETRA4" and prop.itetra4 not in (0, 1000):
                 raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
+        else:
+            prop.validate_for_element(keyword.lower())
         used_props.add(prop_id)
     for prop_id, prop in model.properties.items():
         if isinstance(prop, ShellProperty) and prop.plies and prop.plies[0].material_id is not None:
@@ -249,7 +167,30 @@ def _resolve_starter(st: _RadState) -> Model:
                 a, b, c, d = (coords[col] for col in conn.T)
                 left = np.einsum("ij,ij->i", b - a, np.cross(c - a, d - a)) < 0.0
                 conn[left, 1:3] = conn[left, 2:0:-1]
-            model.add_elements(family, part_id=pid, conn=conn, elem_ids=eids)
+            orientations = None
+            if family in ("beam", "spring"):
+                prop = model.properties[model.parts[pid].property_id]
+                if prop.has_rotational_dofs:
+                    orientations = np.zeros((len(eids), 3))
+                for i, eid in enumerate(eids):
+                    if eid not in st.directors:
+                        continue
+                    n3, vector = st.directors[eid]
+                    ctx = f"/{keyword}/{pid} element {eid}"
+                    if orientations is None:
+                        raise ValueError(f"{ctx}: TYPE4 does not support N3")
+                    if n3:
+                        if n3 not in nid_to_idx:
+                            raise ValueError(f"{ctx}: undefined orientation node N3={n3}")
+                        if nid_to_idx[n3] in conn[i]:
+                            raise ValueError(f"{ctx}: N3 must differ from N1 and N2")
+                    if any(vector):
+                        orientations[i] = np.asarray(vector) * st.unit_scale.length
+                    else:
+                        orientations[i] = coords[nid_to_idx[n3]] - coords[conn[i, 0]]
+                        if not np.any(orientations[i]):
+                            raise ValueError(f"{ctx}: N3 coincides with N1")
+            model.add_elements(family, part_id=pid, conn=conn, elem_ids=eids, orientations=orientations)
             nodes = np.unique(conn)
             part_to_nodes[pid] = np.union1d(part_to_nodes[pid], nodes) if pid in part_to_nodes else nodes
 

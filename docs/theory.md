@@ -462,7 +462,7 @@ $$\dot{\gamma}_{xz} = \sum_I b_{Ix}^m v_{Iz}^m + \bar{\omega}_y^m, \qquad \dot{\
 
 - **Hourglass 제어 (`hm`, `hf`, `hr`, 기본 `0.01`)**: 막($q_{xm}, q_{ym}$), 면외 굽힘($q_{zb}$), 회전($q_{xr}, q_{yr}$) 5개 모드에 점성 + 공변 강성 항을 적용합니다. 회전 점성 계수는 `CHVIS3`의 $t^2 A$ 스케일과 일치시켜 `[M L^2 / T]` 차원 정합을 유지합니다.
 - **집중 회전 관성 (`cinmas.F:925, 1380`)**: $I_{\mathrm{node}} = m_{\mathrm{node}}(t^2/12 + A_0/9)$, $m_{\mathrm{node}} = \tfrac{1}{4}\rho A_0 t$.
-- **6-DOF 지연 할당**: `Solver`는 `has_rotational_dofs=True` 요소(현재 `shell4`)가 존재할 때만 `omega`, `alpha`, `moment`, `rot_mass`를 할당합니다. 순수 솔리드 모델에서는 회전 BC(`fix_rx/ry/rz`) 및 비영 회전 초기속도(`wx/wy/wz`)를 명시 거부합니다.
+- **6-DOF 지연 할당** — `Solver`는 `shell4`, `tri3`, `beam`, TYPE13 `spring` 중 하나라도 있을 때 `omega`, `alpha`, `moment`, `rot_mass`를 할당합니다. 이 요소들과 연결되지 않은 절점에서는 회전 구속과 0이 아닌 초기 각속도를 거부합니다.
 - **비파괴 초기속도 합성**: `InitialVelocity`의 `set_trans`/`set_rot` 플래그로 `/INIVEL/TRA`와 `/INIVEL/ROT`가 동일 절점 그룹을 공유해도 서로를 덮어쓰지 않습니다.
 
 ### 11.4 M6 `shell4` 검증 요약 (`tests/test_m6_shell4.py`, `18/18` PASS)
@@ -587,3 +587,200 @@ $G_{12}=5$ GPa, $T_{12}=C_{12}=100$ MPa, 각 축의 인장·압축 강도가 같
 `TYPE9`는 균질 단면에 Gauss–Legendre 적분을 사용합니다. `TYPE10`은 등두께 층, `TYPE11`은 층별 두께와 선택적 중심 좌표를 받습니다. 아래에서 위로 빈틈없이 쌓고 총 두께의 중심을 $z=0$에 둡니다. 네이티브 적층 카드에서는 층당 중점 1개를 사용합니다. 총 적분점이 1개면 막 응답만 계산합니다.
 
 고전 적층판 이론(CLT)에서 층별 변환 강성 $\bar Q$가 일정하면 $(A,B,D)=\int(1,z,z^2)\bar Q\,dz$입니다. 층 두께 $h_k$, 중심 $z_k$에 대해 중점법은 굽힘 강성에서 $\bar Q_k h_k^3/12$를 누락합니다. Python API에서 `n_ipts=2*len(plies)`를 지정하면 $z_k\pm h_k/(2\sqrt3)$에 가중치 $h_k/2$를 두어 세 탄성 강성을 정확히 적분합니다. 최대 9층, 18점이며 비선형 응답은 적분점 수에 따라 달라질 수 있습니다.
+
+---
+
+## 13. M8 2절점 구조 요소
+
+국소 x축은 1번 절점에서 2번 절점으로 향합니다. 초기 길이를 $L_0$, 현재 길이를 $L$, 상대속도를 $\Delta\mathbf v=\mathbf v_2-\mathbf v_1$, 양 끝의 평균 각속도를 $\bar{\boldsymbol\omega}$로 씁니다. 인장 축력은 양수입니다. 아래의 $\Delta t$는 방금 진행한 증분입니다. 다음 증분을 정할 때 파동 속도와 고유진동수에서 구한 안정 한계에 `cfl`을 곱합니다.
+
+초기 길이는 양수이고 해석 정밀도에서 길이와 역수가 유한해야 합니다. 두 절점이 같은 좌표로 반올림되면 초기화에 실패합니다. 스프링의 질량과 길이 정규화에는 배정밀도 입력 길이를 씁니다. 신장량은 해석 정밀도로 표현한 절점 좌표에서 초기 길이와 현재 길이를 배정밀도로 계산한 뒤 빼서 구합니다. 따라서 원점에서 먼 부재의 초기 하중 오차를 막고 작은 횡변위에서 생기는 길이 변화도 보존합니다.
+
+### 13.1 단축 응력 트러스 (TYPE2)
+
+`/TRUSS`에 `/PROP/TYPE2`를 연결하고 초기 단면적 $A_0$와 선택적 초기 간극 $g$를 입력합니다. 양 끝의 집중 질량은 각각 $\rho A_0 L_0/2$입니다. 탄성·소성 재료는 입력 영률 $E$를 직접 사용합니다. 포아송비가 $-1$에 가까우면 팽창파 속도와 전단계수에서 영률을 역산할 때 유효 숫자를 잃기 때문입니다. 점탄성 재료는 순간 체적계수와 전단계수로 $E=9K_0G_0/(3K_0+G_0)$를 구합니다. 자유 측면을 가진 가는 봉의 탄성파 속도는 $c_b=\sqrt{E/\rho}$이므로 시간 증분 한계는 $L/c_b$입니다.
+
+`engine/source/elements/truss/tdefo3.F`의 회전 보정을 적용한 축변형률 속도는 다음과 같습니다.
+
+$$
+r=\mathbf e_x\cdot\Delta\mathbf v/L,\qquad
+\dot\varepsilon=r+\tfrac12\Delta t\left(r^2-\|\Delta\mathbf v\|^2/L^2\right).
+$$
+
+자유 측면의 조건은 $\sigma_{yy}=\sigma_{zz}=0$입니다. 탄성·J2 재료에서는 축방향 시험응력 $\sigma_*=\sigma_{xx,n}+E\dot\varepsilon\Delta t$를 사용합니다. 소성 증분은 $|\sigma_*|-E\Delta p=\sigma_y$를 풀어 구하며, 횡방향 변형률 속도는 $d=-\nu\dot\varepsilon+(\nu-1/2)\operatorname{sign}(\sigma_*)\Delta p/\Delta t$입니다. 항복응력이 전체 또는 편차 변형률 속도에 의존하면 $d$와 재료 속도가 일치할 때까지 반복합니다. 수렴하지 않으면 상태 코드 4로 중단합니다.
+
+LAW34와 `/VISC/PRONY`에서는 §10.1의 지수 적분식에 자유 측면 조건을 대입합니다. 체적 변형률 속도 $T=\dot\varepsilon+2d$와 축·횡 변형률 속도 차 $U=\dot\varepsilon-d$를 미지수로 두고 다음 연립방정식을 직접 풉니다.
+
+$$
+\begin{aligned}
+T+2U&=3\dot\varepsilon,\qquad BT+v=\tfrac23 SU+h/2,\\
+B&=\Delta t\left(K_\infty+\sum_k K_k\phi_1(\beta_{kk}\Delta t)\right),\\
+S&=\Delta t\left(G_\infty+\sum_k G_k\phi_1(\beta_k\Delta t)\right).
+\end{aligned}
+$$
+
+$v$와 $h$는 이전 체적 과응력 $q_k$와 축방향 편차 과응력 $h_{k,xx}$에 각각 해당 감쇠 인자 $e^{-\beta\Delta t}-1$을 곱한 합입니다. 작은 $x=\beta\Delta t$에서 소거 오차를 줄이기 위해 $e^{-x}-1=-x\phi_1(x)$를 사용합니다. 체적계수와 전단계수의 크기가 크게 다를 때도 작은 성분을 보존하도록 두 해를 각각 `float64`로 계산합니다. `float32` 해석에서도 이 국소 계산은 배정밀도로 수행하고 결과를 해석 정밀도로 저장합니다. $d=(T-U)/3$, $\Delta\sigma_{xx}=3(BT+v)$를 사용하고 각 가지의 이력은 한 번씩 갱신합니다.
+
+모든 트러스의 단면적, 축력, 내부에너지는 다음과 같이 갱신합니다.
+
+$$
+A_{n+1}=A_n(1+2d\Delta t),\qquad N_{n+1}=A_{n+1}\sigma_{xx,n+1},\qquad
+\Delta U=\tfrac12(N_n+N_{n+1})L\dot\varepsilon\Delta t.
+$$
+
+$g>0$이면 $L\le L_0-g$일 때만 하중을 전달합니다. 닫히는 증분 전체에 재료식을 적용하며, 다시 열리면 축응력을 0으로 되돌리고 단면적과 질량을 유지합니다. 이는 영구 파단과 구분됩니다. OpenCourant의 `engine/source/elements/truss/tforc3.F`와 `engine/source/materials/mat/mat001/m1lawt.F`에서 접촉 조건을 따왔습니다. `miniexp`는 현재 단면적에 축응력을 곱해 축력을 계산하며, 열려 있는 동안에도 간극이 닫히는 시점을 포착할 수 있도록 시간 증분 한계를 유지합니다.
+
+### 13.2 보와 6자유도 스프링의 좌표계와 평형
+
+보의 명시적 방향 $(V_x,V_y,V_z)$ 또는 방향 절점 벡터 $\mathbf x_3-\mathbf x_1$을 부재축에 수직인 평면에 투영하여 국소 y축을 정합니다. Python에서는 요소별 `orientations`가 단면의 `reference`보다 우선합니다. 투영 길이가 원래 길이의 $10^{-3}$ 미만이면 명시한 방향을 거부합니다. 방향을 생략하면 전역 Y축부터 시도하고 거의 평행하면 보에서는 전역 Z축(`starter/source/elements/beam/peveci.F`), TYPE13에서는 전역 X축(`starter/source/elements/spring/r4buf3.F`)을 사용합니다. 보에서는 이전 y축을 새 단면에 투영하고 $\bar{\boldsymbol\omega}\cdot\mathbf e_x\,\Delta t$만큼 돌린 뒤 $\mathbf e_z=\mathbf e_x\times\mathbf e_y$로 직교계를 완성합니다.
+
+감쇠를 포함한 합력 $\mathbf F=(N,V_y,V_z)$와 모멘트 $\mathbf M=(T,M_y,M_z)$를 전역 좌표로 변환하여 양 끝에 조립합니다. `miniexp`는 보와 TYPE13 모두 현재 길이의 절반을 전단력의 지레팔로 씁니다.
+
+$$
+\mathbf f_1=\mathbf F,\quad \mathbf f_2=-\mathbf F,\qquad
+\mathbf m_1=\mathbf M+\tfrac L2\mathbf e_x\times\mathbf F,\quad
+\mathbf m_2=-\mathbf M+\tfrac L2\mathbf e_x\times\mathbf F.
+$$
+
+두 절점 모멘트의 합이 양 끝의 힘이 만드는 우력을 상쇄합니다. 예를 들어 $V_y$는 양쪽 z축 모멘트에 모두 $LV_y/2$를 더합니다.
+
+OpenCourant의 `engine/source/elements/spring/r4cum3.F`와 `engine/source/elements/beam/pfint3.F`는 전달받은 길이 `AL`의 절반을 씁니다. 소변형 보에서는 `engine/source/elements/beam/pforc3.F`가 `ppxpy3.F`를 호출해 `AL`을 초기 길이로 바꾼 뒤 `PFINT3`에 넘깁니다. 따라서 소변형 보의 길이가 달라지면 OpenCourant의 지레팔은 $L_0/2$이고 `miniexp`의 지레팔은 $L/2$입니다.
+
+### 13.3 전단 변형과 단면 소성을 고려한 보 (TYPE3)
+
+`/BEAM`의 `Ismstr=1,3`은 계산 길이 $L_w=L_0$를, `0,2,4`는 $L_w=L$을 사용합니다. 국소 상대속도 구배를 $\mathbf u=\Delta\mathbf v/L_w$로 둡니다. 모든 명시적 해석에서 계산 길이 선택과 관계없이 `engine/source/elements/beam/pcurv3.F`에 따라 절반 증분 $h=\Delta t/2$로 부재 회전을 보정합니다. 예를 들어 $u_x$에서 $h(u_y^2+u_z^2)$를 뺍니다. 아래 식에 보정된 구배와 각속도를 사용합니다.
+
+$$
+\dot{\boldsymbol\varepsilon}=(u_x,\ u_y-\bar\omega_z,\ u_z+\bar\omega_y),\qquad
+\dot{\boldsymbol\kappa}=(\boldsymbol\omega_2-\boldsymbol\omega_1)/L_w.
+$$
+
+탄성 시험 합력과 모멘트는 각 증분에 $(EA,K_y,K_z)$와 $(GI_{xx},EI_{yy},EI_{zz})$를 성분별로 곱해 이전 값에 더합니다. $S=5GA/6$, $B_i=12EI_{ii}/L_w^2$일 때 `Ishear=0`에서는 $K_y=SB_z/(S+B_z)$, $K_z=SB_y/(S+B_y)$입니다. `Ishear=1`에서는 $K_y=B_z$, $K_z=B_y$입니다. 전단변형률은 무차원이므로 $K_y,K_z$의 차원은 힘입니다.
+
+**단면 항복과 파손.** LAW2와 LAW44는 각각 `engine/source/materials/mat/mat002/m2lawp.F`와 `engine/source/materials/mat/mat044/sigeps44p.F`의 합력 기반 등가응력을 사용합니다.
+
+$$
+\sigma_{\mathrm{eq}}=\frac{1}{A}\sqrt{N^2+3A\left(\frac{T^2}{I_{xx}}+\frac{M_y^2}{I_{yy}}+\frac{M_z^2}{I_{zz}}\right)}.
+$$
+
+축력과 세 모멘트를 $\mathbf R=(N,T,M_y,M_z)$로 묶고 강성 행렬을 $\mathbf K=\operatorname{diag}(EA,GI_{xx},EI_{yy},EI_{zz})$로 둡니다. 시험 합력 $\mathbf R_*$의 등가응력 $\sigma_*$가 항복응력 $Y$를 넘으면 네 성분을 같은 비율로 줄입니다. 두 전단력은 탄성으로 유지합니다. 단위 길이당 소성 일 $\Delta w_p$는 이전 합력과 반환 합력의 평균이 한 일에서 탄성에너지 변화를 뺀 값입니다.
+
+$$
+\mathbf R_{n+1}=\frac{Y}{\sigma_*}\mathbf R_*,\qquad
+\Delta w_p=\tfrac12(\mathbf R_n+\mathbf R_{n+1})^\mathsf{T}
+\mathbf K^{-1}(\mathbf R_*-\mathbf R_{n+1}),\qquad
+\Delta p=\max\left(0,\frac{\chi\,\Delta w_p}{A Y}\right).
+$$
+
+LAW2에서 $\chi$는 `m2lawp.F`의 `EPSP`로, 속도 효과를 켜면 $1+C\ln\max(1,\dot\varepsilon_{\rm mat}/\dot\varepsilon_0)$입니다. 속도 효과가 없는 LAW2와 모든 LAW44에서는 $\chi=1$입니다. 예를 들어 무응력 상태에서 $E=1000$, $A=3$, $I_{yy}=1$, $Y=10$, $\chi=1$인 완전소성 보에 $\Delta\kappa_y=0.02$를 한 번에 가하면 시험 모멘트는 20, 반환 모멘트는 10입니다. 중점 모멘트가 5이므로 $\Delta w_p=5(20-10)/1000=0.05$이고 첫 항복 증분의 $\Delta p=0.05/(3\times10)\approx0.00166667$입니다.
+
+OpenCourant는 증분 시작 시점의 누적 소성변형률로 경화를 계산합니다. `miniexp`는 증분 끝의 $Y=\sigma_y(p_n+\Delta p,\dot\varepsilon_{\rm mat})$와 $\Delta p$를 함께 풉니다. 소성률 모드에서는 $\dot\varepsilon_{\rm mat}=\Delta p/\Delta t$를 사용합니다. 전체 변형률 속도 모드는 탄성 합력 증분에 같은 등가응력 식을 적용해 $E\Delta t$로 나눕니다. 편차 모드는 이때 축력과 굽힘 증분에 $2/3$를 곱합니다. 파손 기준에는 평균응력 $N/(3A)$와 단면 등가응력을 보존하는 응력 텐서를 전달합니다. 출력 `von_mises`는 이 단면 등가응력입니다. 섬유별 항복이나 외곽 섬유의 최대 응력은 계산하지 않습니다.
+
+**감쇠와 일.** `engine/source/elements/beam/pdamp3.F`를 따라 $Z_E=\sqrt{2E\rho}$, $Z_G=\sqrt{2G\rho}$로 둡니다. 축 감쇠력은 $D_m A L_w Z_E\dot\varepsilon_x$, 전단 감쇠력은 $D_f A L_w Z_E\dot\gamma_{y,z}$입니다. 감쇠 모멘트에는 $D_f L_w$와 각 방향의 단면 2차 모멘트, 곡률 속도, 비틀림의 $Z_G$ 또는 굽힘의 $Z_E$를 곱합니다. 감쇠력과 감쇠 모멘트는 절점 조립과 내부 일에만 더합니다. 따라서 저장된 단면력은 감쇠를 제외하며 내부에너지에는 감쇠 일이 들어갑니다. 중점 합력과 모멘트를 $\mathbf F_m,\mathbf M_m$, 감쇠 성분을 $\mathbf F_d,\mathbf M_d$로 쓰면 다음과 같습니다.
+
+$$
+\Delta U=L\left[(\mathbf F_m+\mathbf F_d)\cdot\Delta\boldsymbol\varepsilon+
+(\mathbf M_m+\mathbf M_d)\cdot\Delta\boldsymbol\kappa\right].
+$$
+
+소변형 옵션에서는 변형률과 곡률의 분모에 초기 길이를 쓰므로 위 식의 $L$도 $L_0$으로 바꿉니다. `miniexp`는 현재 길이에 작용하는 전단 모멘트를 반영하기 위해 $-(L-L_0)(\mathbf e_x\times(\mathbf F_m+\mathbf F_d))\cdot\bar{\boldsymbol\omega}\Delta t$를 더합니다. 이 보정에는 양 끝의 실제 평균 각속도를 씁니다. `pcurv3.F`의 회전 보정항이 0일 때 내부 일은 중점 단면력과 현재 감쇠력으로 계산한 절점 일과 크기가 같고 부호가 반대입니다. 회전 보정항이 있는 일반 운동에서는 두 값이 다를 수 있습니다.
+
+**여섯 모드의 안정 한계.** 각 끝의 질량 $m=\rho A L_0/2$와 구형 집중 관성 $J$는 초기 형상에서 계산합니다(`starter/source/elements/beam/pmass.F`). $I_b=\max(I_{yy},I_{zz})$, $I_s=\min(I_{yy},I_{zz})$, $s=AL_0^2/(12I_b)$, $\phi=1.2EI_s/(GsI_b)$로 두면
+
+$$
+B=1.2m(1.2L_0)^2/12+\rho L_0 I_b/2,\quad
+J=\max\left(\rho L_0 I_{xx}/2,\ B\eta\right),\quad
+\eta=\begin{cases}\max(1,(4+\phi)/((1+\phi)(1+s)))&s<1,\\1&s\ge1.\end{cases}
+$$
+
+두 끝의 상대 운동에서 $\Delta t_{\rm crit}=2/\omega$를 적용합니다. 아래 식의 $i=y,z$이며 마지막 두 식은 각각 두 모드를 나타냅니다.
+
+$$
+t_x=\sqrt{\frac{2mL_w}{EA}},\quad
+t_T=\sqrt{\frac{2JL_w}{GI_{xx}}},\quad
+t_{b,i}=\sqrt{\frac{2JL_w}{EI_{ii}}},\quad
+t_{s,i}=\frac{2}{\sqrt{K_i[2/(mL_w)+L_w/(2J)]}}.
+$$
+
+$L_w=L_0$이면 $t_x=L_0/c_b$입니다. 여섯 값의 최솟값에 감쇠 계수 $\sqrt{1+d^2}-d$를 곱합니다. 여기서 $d=\sqrt{2}\max(D_m,D_f)$입니다. 각 모드의 점성 안정 한계 $4/(\sqrt{b_i^2+4\omega_i^2}+b_i)$도 함께 적용합니다. 일반화 강성과 감쇠를 $K_i,C_i$라 하면 $\omega_i^2=K_i r_i$, $b_i=C_i r_i$입니다. $r_i$는 축방향에서 $2/(mL_w)$, 비틀림·굽힘에서 $2/(JL_w)$, 전단과 평균 회전의 연성 모드에서 $2/(mL_w)+L_w/(2J)$입니다.
+
+소변형 보가 늘어나면 모멘트 팔도 길어집니다. 이 경우 전단 모드의 $L_w/(2J)$ 대신 더 큰 $L/(2J)$를 사용합니다.
+
+### 13.4 축방향 스프링과 6자유도 스프링 (TYPE4 · TYPE13)
+
+`/SPRING`의 `Ileng=0`이면 $\lambda=1$, `Ileng=1`이면 $\lambda=L_0$입니다. 총질량은 $m_t=\lambda\,\mathrm{Mass}$이고 TYPE13의 총관성은 $j_t=\lambda\,\mathrm{Inertia}$입니다. 두 끝에 각각 절반씩 배분합니다(`starter/source/elements/spring/rinit3.F`, `starter/source/elements/spring/rmass.F`).
+
+| 입력량 | `Ileng=0`, SI | `Ileng=1`, SI |
+|---|---|---|
+| 질량, 회전 관성 | kg, kg·m² | kg/m, kg·m |
+| 병진 강성, 감쇠 | N/m, N·s/m | N, N·s |
+| 회전 강성, 감쇠 | N·m, N·m·s | N·m², N·m²·s |
+| TYPE4 곡선의 가로축, 세로축 | m, N | 무차원, N |
+| TYPE4 파단 한계 | m | m |
+
+**TYPE4.** $q=(L-L_0)/\lambda$이고 $\dot q$는 이전 값과의 차분입니다. 선형 응답은 $R=Kq+C\dot q$입니다. `fct_ID11`을 쓰면 탄성항을 `H1=0` 곡선 $f(q/\mathrm{AScale1})$로 대체하며 양 끝 구간의 기울기로 선형 외삽합니다. `AScale1`의 기본값은 1입니다. `Ileng=0`의 단위 변환에서는 곡선 가로축과 `AScale1`을 모두 길이 배율로 환산하고, 장치에 표를 넣을 때 가로축에서 이 배율을 한 번 제거합니다. 예를 들어 1 mm의 표 지점은 `AScale1=2`일 때 2 mm 신장에서 평가됩니다.
+
+파단 판정에는 실제 신장 $L-L_0$을 씁니다. `starter/source/properties/spring/hm_read_prop04.F`에 따라 덱을 읽을 때 `DeltaMin`, `DeltaMax`에 입력 `AScale1`을 한 번 곱한 뒤 길이 단위만 변환합니다. 0과 공란은 각각 기본 한계 $-10^{30}$, $10^{30}$을 적용한 뒤 배율을 곱합니다. `Ileng=1`에서도 $L_0$을 추가로 곱하지 않습니다. `starter/source/elements/spring/rinit3.F`의 길이 정규화와 별개로 `engine/source/elements/spring/redef3.F90`에서 실제 신장을 복원한 뒤 `r1def3.F`에서 한계를 벗어났는지 검사하기 때문입니다. 한계와 같은 값에서는 유지합니다. Python API에는 두 한계를 작업 단위의 실제 신장으로 직접 지정합니다.
+
+**TYPE13.** 중간시점의 부재 벡터 $\mathbf x_2-\mathbf x_1-\Delta t\,\Delta\mathbf v/2$에서 길이 $L_m$과 국소 좌표계를 구합니다. 평균 각속도를 중간시점의 부재축에 투영한 값으로 중간 좌표계는 절반 증분, 현재 좌표계는 전체 증분만큼 회전시킵니다. 축 변위는 $q_x=L-L_0$입니다. `engine/source/elements/spring/r4def3.F`를 따라 나머지 성분은 중간시점 좌표계에서 누적합니다.
+
+$$
+\Delta q_y=L_m[2\arctan(\Delta v_y\Delta t/(2L_m))-\bar\omega_z\Delta t],\qquad
+\Delta q_z=L_m[2\arctan(\Delta v_z\Delta t/(2L_m))+\bar\omega_y\Delta t],\qquad
+\Delta\boldsymbol\theta=(\boldsymbol\omega_2-\boldsymbol\omega_1)\Delta t.
+$$
+
+병진과 회전을 순서대로 모은 여섯 성분 $Q=(\mathbf q,\boldsymbol\theta)$에 대해 $R_i=(K_i Q_i+C_i\dot Q_i)/\lambda$입니다. 개별 성분의 곡선·경화·파단과 별도 스큐 좌표계는 지원하지 않습니다.
+
+**초기 하중과 출력.** `Solver.run()`은 첫 내력 계산 전에 $t=0$의 에너지 이력과 초기 VTK 프레임을 기록합니다. TYPE4 곡선의 $f(0)$이 0이 아니어도 이 프레임의 `axial_force`와 초기 내부에너지는 0입니다. 첫 내력 계산에서는 `dt_old=0`이므로 점성력과 증분 일은 0이고 $f(0)$은 첫 가속도에 반영됩니다. 이후 출력은 각 출력 시각의 내력 계산을 마친 상태입니다.
+
+**스프링의 내부 일.** TYPE4의 실제 신장 $Q=L-L_0$에 대해 곡선의 탄성 일과 점성 소산을 따로 계산합니다. $\Delta t>0$일 때 두 항의 합이 내부에너지 증분입니다.
+
+$$
+\Delta U=\lambda\int_{q_n}^{q_{n+1}} f(q/\mathrm{AScale1})\,dq
++\frac{C}{\lambda}\frac{(\Delta Q)^2}{\Delta t}.
+$$
+
+한 증분에 여러 꺾임점을 지나면 각 점에서 구간을 나누고 구간마다 사다리꼴의 부호 있는 면적을 더합니다. 양 끝의 선형 외삽 구간과 역방향 이동에도 같은 적분이 적용됩니다. 선형 TYPE4와 TYPE13의 각 성분은 탄성 일 $\tfrac12(R_{\mathrm{el},n}+R_{\mathrm{el},n+1})\Delta Q$를 사용합니다. TYPE13에서 $Q$는 해당 변위 또는 회전입니다.
+
+`engine/source/elements/spring/redef3.F90:1142`에서는 총합력을 평균합니다. `miniexp`는 현재 증분의 속도로 점성 일을 계산하므로 속도가 반전되거나 시간 간격이 달라져도 수동 감쇠기의 소산량은 음수가 되지 않습니다.
+
+**스프링의 안정 한계.** 강성이나 감쇠가 양수인 모드에 다음 식을 적용합니다.
+
+$$
+D(m,k,c)=\frac{m}{\sqrt{c^2+mk}+c}.
+$$
+
+TYPE4에서는 선형 강성과 가로축 배율을 반영한 곡선 기울기의 최대 절댓값 중 큰 값을 $\lambda$로 나눠 축강성 상한 $k_a$를 구합니다. $D(m_t,k,c)$에는 $k=\max(k_a,R_{\mathrm{el}}/L)$과 $c=C/\lambda$를 씁니다. 따라서 인장력이 작용하면 곡선이 평평해도 횡방향 기하 강성이 시간 증분을 제한합니다. 순수 점성 모드에서는 $D=m_t/(2c)$입니다.
+
+TYPE4에서는 인장과 압축 모두 다음 증분 $h$ 동안의 상대 이동량도 제한합니다. $m_i$는 각 절점에 조립한 질량, $P_i$는 구속된 병진 성분을 0으로 만드는 투영 행렬입니다. 현재 스프링의 점성력을 포함한 축력 $R$과 직전 반스텝의 상대속도로 다음 조건을 적용합니다.
+
+$$
+a=|R|\left\|\left(\frac{P_1}{m_1}+\frac{P_2}{m_2}\right)\mathbf e_x\right\|,\qquad
+\|\Delta\mathbf v\|h+\tfrac12 a(\Delta t+h)h\le\tfrac12\min(\mathrm{cfl},1)L.
+$$
+
+이 상한에는 이미 `cfl`이 들어 있습니다. 현재 스프링만 고려한 예측이므로 다른 요소나 외력이 작용하면 실제 이동량이 더 클 수 있습니다. 파단 한계를 먼저 확인한 뒤, 남은 요소의 길이가 $10^{-12}L_0$ 이하이거나 이전과 현재 부재 벡터의 내적이 0 이하이면 `STATUS_INVERSION`으로 중단합니다.
+
+두 절점이 서로 가까워질 때는 좌표의 반올림 때문에 계산이 멈출 수도 있습니다. 예를 들어 `float32`에서 양 끝이 $x=0.5$ 근처로 모이면 이동량이 좌표 간격보다 작아질 수 있습니다. 이때 각 축에서 두 절점의 공통 병진 속도를 빼고 상대 운동만으로 현재 좌표의 해상도를 검사합니다. 허용한 상대 이동량을 모두 써도 두 절점의 좌표가 모두 그대로이면 `STATUS_INVERSION`으로 중단합니다.
+
+TYPE13은 병진 $D(m_t,k_t,c_t)$와 회전 $D(j_t,k_r,c_r)$ 중 작은 값을 사용합니다. `engine/source/elements/spring/r2len3.F`의 전단력과 회전의 연성을 반영합니다.
+
+$$
+k_t=\max(K_1,K_2,K_3)/\lambda,\qquad
+k_r=[\max(K_4,K_5,K_6)+L^2\max(K_2,K_3)]/\lambda.
+$$
+
+$c_t,c_r$도 $K_i$ 대신 $C_i$로 같은 식을 사용합니다. 따라서 횡방향 스프링이 있으면 회전 강성을 모두 0으로 주어도 회전 관성이 시간 증분을 제한할 수 있습니다. 분모를 계산할 때 $c$와 $\sqrt{m}\sqrt{k}$를 두 값의 최댓값으로 정규화합니다. 두 값이 모두 0인 모드는 시간 증분을 제한하지 않습니다.
+
+전단 모드에서는 양 끝의 상대 병진과 평균 회전이 함께 작용합니다. 두 한계가 비슷할 때도 안정성을 확보하기 위해 $i=2,3$에 대해 $D(4/(4/m_t+L^2/j_t), K_i/\lambda, C_i/\lambda)$를 추가 상한으로 적용합니다. 예를 들어 $L=m_t=j_t=K_2=1$이고 나머지 계수가 모두 0이면 전단 모드의 고유각진동수는 $\sqrt{5}$이고 CFL 계수를 적용하기 전의 한계는 $2/\sqrt{5}$입니다.
+
+### 13.5 해석해와 네이티브 해석의 비교 범위
+
+`tests/test_m8_bar1d.py`는 절점 변위와 요소 응력에서 응답을 측정합니다.
+
+- **한쪽을 고정한 TYPE4** — 자유단 질량 $m_e$에는 별도 점 질량과 스프링 질량의 절반이 포함됩니다. $\omega_0=\sqrt{K/m_e}$, 감쇠비 $\zeta=C/(2m_e\omega_0)$일 때 주기 $2\pi/(\omega_0\sqrt{1-\zeta^2})$를 같은 방향으로 변위가 0을 지나는 시점에서 구합니다. 비감쇠 에너지 수지는 반스텝 운동에너지와 그 양쪽의 내부에너지 평균으로 평가합니다.
+- **탄성 트러스의 충격파** — 반사파가 도달하기 전에 압축응력이 이론 점프의 절반이 되는 위치를 보간하고 경과 시간으로 나눠 $c_b$와 비교합니다.
+- **20요소 외팔보** — 비감쇠 1차 모드에 맞는 초기 속도와 각속도를 주고 자유단의 첫 반주기를 측정합니다. 전체 길이 $\ell$인 가는 보의 Euler–Bernoulli 해는 $f_1=1.875104^2\sqrt{EI/(\rho A)}/(2\pi\ell^2)$입니다.
+
+`tests/test_m8_native.py`에서는 네 종류의 Starter·Engine 덱마다 OpenCourant 기준 해석을 한 번 실행합니다. 자유단 변위는 같은 프레임 시각에서, 운동에너지는 `miniexp`의 속도 시각 $t-\Delta t/2$를 고려하여 비교합니다. OpenCourant의 `engine/source/elements/beam/pforc3.F`는 재료의 내부 일을 계산한 뒤 감쇠를 적용합니다. `miniexp`의 보 내부에너지에는 감쇠 일도 들어가므로 보의 네이티브 대조에서는 운동에너지와 변위를 사용합니다. 이 대조만으로 소성·파단이나 모든 비선형 곡선의 호환성이 검증되지는 않습니다.

@@ -132,7 +132,7 @@ class HillTabMaterial(_StrainLimitMaterial):
         if explicit is not None:
             return explicit
         if eps_max > 0.0:
-            return PlasticStrainFailure(fail_id=-self.mat_id, mat_id=self.mat_id, eps_p_max=eps_max)
+            return PlasticStrainFailure(fail_id=-int(self.mat_id), mat_id=self.mat_id, eps_p_max=eps_max)
         return None
 
 

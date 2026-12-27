@@ -13,18 +13,13 @@ from miniexp.model.core import Model
 from miniexp.model.entities import (
     BoundaryCondition,
     ConcentratedLoad,
-    ELEM_NODE_COUNTS,
     ElementBlock,
     ElementMesh,
     InitialVelocity,
     OutputRequest,
     Part,
     PointMass,
-    Property,
     RigidWall,
-    ShellPly,
-    ShellProperty,
-    SolidProperty,
     _check_int32_id,
     _validate_node_indices,
 )
@@ -59,8 +54,20 @@ from miniexp.model.materials import (
     estimate_material_table_bytes,
     resolve_state_cols,
 )
+from miniexp.model.properties import (
+    BeamProperty,
+    ELEM_NODE_COUNTS,
+    Property,
+    ShellPly,
+    ShellProperty,
+    SolidProperty,
+    SpringBeamProperty,
+    SpringProperty,
+    TrussProperty,
+)
 
 __all__ = [
+    "BeamProperty",
     "BoundaryCondition",
     "ConcentratedLoad",
     "CompositeFailure",
@@ -97,8 +104,11 @@ __all__ = [
     "ShellPly",
     "ShellProperty",
     "SolidProperty",
+    "SpringBeamProperty",
+    "SpringProperty",
     "TabulatedFoamMaterial",
     "TabulatedPlasticMaterial",
+    "TrussProperty",
     "ViscoelasticMaterial",
     "ZerilliArmstrongMaterial",
     "_check_int32_id",

@@ -6,6 +6,9 @@
 #   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p1_shell.cfg
 #   - hm_cfg_files/config/CFG/radioss2026/RWALL/plane.cfg
 #   - starter/source/properties/solid/hm_read_prop14.F
+#   - hm_cfg_files/config/CFG/radioss41/ELEM/truss.cfg
+#   - hm_cfg_files/config/CFG/radioss41/ELEM/beam.cfg
+#   - hm_cfg_files/config/CFG/radioss41/ELEM/spring.cfg
 #   - starter/source/elements/reader/hm_read_solid.F
 #   - starter/source/elements/solid/solide/checksvolume.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
@@ -16,7 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import Model, Part, _check_int32_id
@@ -26,6 +29,9 @@ from .cards import (
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
 from .properties import _parse_prop_shell, _parse_prop_solid
+from .properties_1d import (
+    _PendingSpringCurve, _parse_prop_beam, _parse_prop_spr_beam, _parse_prop_spring, _parse_prop_truss,
+)
 from .materials_shell import _PendingLaw43, _parse_mat_law25, _parse_mat_law32, _parse_mat_law43
 from .materials import (
     _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct,
@@ -47,6 +53,11 @@ class _RadState:
     tetras: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     sh3ns: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     shells: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    trusses: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    beams: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    springs: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    directors: dict[int, tuple[int, tuple[float, float, float]]] = field(default_factory=dict)
+    spring_curves: list[_PendingSpringCurve] = field(default_factory=list)
     groups: Dict[int, Tuple[str, List[str], str]] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
     inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
@@ -169,6 +180,46 @@ def _parse_sh3n(st: _RadState, hdr: List[str], lines: List[str], lineno: int) ->
         st.sh3ns.append((part_id, vals[0], vals[1:]))
 
 
+def _line_records(
+    hdr: list[str], lines: list[str], ctx: str, layout: list[tuple[str, int]],
+) -> Iterator[tuple[tuple[int, int, list[int]], list[float | int]]]:
+    if len(hdr) != 2 or not lines:
+        raise ValueError(f"Expected /{hdr[0]}/<part_id> with element records in {ctx}")
+    pid = _parse_id(hdr[1], "part_id", ctx)
+    for line in lines:
+        if not line.strip():
+            continue
+        eid, n1, n2, *extras = _parse_mixed_row(line, layout, ctx=ctx, required=3)
+        if min(eid, n1, n2) <= 0 or (extras and extras[0] < 0):
+            raise ValueError(f"Incomplete or invalid element or node IDs in {ctx}")
+        _check_int32_id(eid, "elem_id", ctx)
+        yield (pid, int(eid), [int(n1), int(n2)]), extras
+
+
+def _parse_truss(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    for record, _ in _line_records(hdr, lines, st._ctx(hdr, lineno), [("i", 10)] * 3):
+        st.trusses.append(record)
+
+
+def _parse_beam(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    layout = [("i", 10)] * 4 + [("f", 20)] * 3
+    for record, (n3, vx, vy, vz) in _line_records(hdr, lines, st._ctx(hdr, lineno), layout):
+        if n3 or vx or vy or vz:
+            st.directors[record[1]] = (int(n3), (vx, vy, vz))
+        st.beams.append(record)
+
+
+def _parse_spring(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    ctx = st._ctx(hdr, lineno)
+    layout = [("i", 10)] * 7 + [("blank", 20), ("i", 10)]
+    for record, (n3, n4, n5, n6, skew) in _line_records(hdr, lines, ctx, layout):
+        if n4 or n5 or n6 or skew:
+            raise ValueError(f"Unsupported N4/N5/N6 or skew_ID in {ctx}")
+        if n3:
+            st.directors[record[1]] = (int(n3), (0.0, 0.0, 0.0))
+        st.springs.append(record)
+
+
 def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(hdr) != 2:
@@ -178,11 +229,11 @@ def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) ->
         raise ValueError(f"Expected two cards for /PART card in {ctx}")
     name = lines[0].strip() or f"part_{part_id}"
     ids = _parse_row_ints(lines[1], count=2, width=10, ctx=ctx)
-    if ids[0] <= 0 or ids[1] <= 0:
-        raise ValueError(f"/PART/{part_id} requires positive prop_id and mat_id in {ctx}")
+    if ids[0] <= 0 or ids[1] < 0:
+        raise ValueError(f"/PART/{part_id} requires positive prop_id and nonnegative mat_id in {ctx}")
     _check_int32_id(ids[0], "prop_id", ctx)
     _check_int32_id(ids[1], "mat_id", ctx)
-    st.model.add_part(Part(part_id=part_id, name=name, property_id=ids[0], material_id=ids[1]))
+    st.model.add_part(Part(part_id=part_id, name=name, property_id=ids[0], material_id=ids[1] or None))
 
 
 def _parse_grnod(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -276,7 +327,15 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "TETRA4": _parse_tetra4,
     "SHELL": _parse_shell,
     "SH3N": _parse_sh3n,
+    "TRUSS": _parse_truss,
+    "BEAM": _parse_beam,
+    "SPRING": _parse_spring,
     "PART": _parse_part,
+    **{f"PROP/{key}": _parse_prop_truss for key in ("TYPE2", "TYPE02", "TRUS", "TRUSS")},
+    **{f"PROP/{key}": _parse_prop_beam for key in ("TYPE3", "TYPE03", "BEAM")},
+    **{f"PROP/{key}": _parse_prop_spring for key in ("TYPE4", "TYPE04", "SPRING")},
+    "PROP/TYPE13": _parse_prop_spr_beam,
+    "PROP/SPR_BEAM": _parse_prop_spr_beam,
     "PROP/SOLID": _parse_prop_solid,
     "PROP/TYPE14": _parse_prop_solid,
     "PROP/SHELL": _parse_prop_shell,

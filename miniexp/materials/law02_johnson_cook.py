@@ -3,6 +3,7 @@
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - engine/source/materials/mat/mat002/m2law.F
+#   - engine/source/materials/mat/mat002/m2lawp.F
 #   - engine/source/materials/mat/mat002/sigeps02g.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
@@ -47,7 +48,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, make_j2_hardening, make_j2_yield_stress
+from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, make_j2_hardening, make_j2_yield_stress
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, JohnsonCookMaterial
 from miniexp.precision import Precision
@@ -76,6 +77,13 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
         icc: wp.int32
 
     @wp.func
+    def rate_factor(p: Law02Params, rate: f_t) -> f_t:
+        # m2lawp.F:237-240 also multiplies the midpoint plastic work by EPSP.
+        if p.C > f_t(0.0) and rate > p.eps0_dot:
+            return f_t(1.0) + p.C * wp.log(rate / p.eps0_dot)
+        return f_t(1.0)
+
+    @wp.func
     def eval_yield(
         ep: f_t,
         ep_dot: f_t,
@@ -92,10 +100,9 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
             elif p.n == f_t(0.0):
                 base = base + p.B
 
-        factor = f_t(1.0)
+        factor = rate_factor(p, ep_dot)
         d_factor = f_t(0.0)
         if p.C > f_t(0.0) and ep_dot > p.eps0_dot:
-            factor = factor + p.C * wp.log(ep_dot / p.eps0_dot)
             d_factor = p.C / ep_dot
         sy = base * factor
         # OpenCourant m2law.F:243-249,286-290 scales only the ICC=1 cap.
@@ -176,6 +183,9 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
         update_stress=update_stress,
         sound_speed=sound_speed,
         tangent_shear=tangent_shear,
+        young_modulus=packed_young_modulus,
+        beam_work_factor=rate_factor,
+        uniaxial_update=make_j2_update(prec, Law02Params, eval_yield, uniaxial=True),
         n_plastic_state=3,
         yield_stress=make_j2_yield_stress(prec, Law02Params, eval_yield),
         hardening_modulus=make_j2_hardening(prec, Law02Params, eval_yield),

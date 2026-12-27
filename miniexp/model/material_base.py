@@ -25,6 +25,8 @@ class Material:
     is_plane_stress: ClassVar[bool] = False
     has_membrane_viscosity: ClassVar[bool] = False
     requires_layered_shell: ClassVar[bool] = False
+    supports_truss: ClassVar[bool] = False
+    supports_beam: ClassVar[bool] = False
     supports_rate_dependent_failure: ClassVar[bool] = True
 
     def validate(self) -> None:
@@ -47,6 +49,10 @@ class Material:
             raise ValueError(f"Rate-dependent {failure.fail_type} is unsupported on {self.law_type}")
 
     def validate_section(self, elem_type: str, prop: Any) -> None:
+        if elem_type == "truss" and not self.supports_truss:
+            raise ValueError(f"{self.law_type} does not support truss elements")
+        if elem_type == "beam" and not self.supports_beam:
+            raise ValueError(f"{self.law_type} does not support beam elements")
         shell = getattr(prop, "prop_type", None) == "shell"
         if not self.is_plane_stress:
             if shell and prop.has_orientation:
@@ -86,7 +92,7 @@ class _StrainLimitMaterial(Material):
 
     def validate_block_failure(self, failure: Optional[FailureModel]) -> None:
         # Dataclass equality checks the criterion type, both IDs and the exact threshold.
-        if failure is not None and failure.fail_id == -self.mat_id and failure == self.resolve_failure(None):
+        if failure is not None and failure.fail_id == -int(self.mat_id) and failure == self.resolve_failure(None):
             return
         super().validate_block_failure(failure)
 
