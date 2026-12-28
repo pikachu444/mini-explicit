@@ -151,7 +151,7 @@ def _render_markdown(md: str, doc_prefix: str) -> Tuple[str, List[Tuple[int, str
             _close_list()
             alt, src = m_img.group(1), m_img.group(2)
             svg_path = DOCS_DIR / src
-            if svg_path.suffix.lower() == ".svg" and svg_path.exists():
+            if svg_path.suffix.lower() == ".svg":
                 svg_xml = svg_path.read_text(encoding="utf-8")
                 out.append(
                     f'<figure class="svg-figure">{svg_xml}'
@@ -241,8 +241,10 @@ def _render_markdown(md: str, doc_prefix: str) -> Tuple[str, List[Tuple[int, str
 def build_manual(output_path: Path | None = None) -> Path:
     theory_md = (DOCS_DIR / "theory.md").read_text(encoding="utf-8")
     arch_md = (DOCS_DIR / "architecture.md").read_text(encoding="utf-8")
+    verification_md = (DOCS_DIR / "verification.md").read_text(encoding="utf-8")
     theory_html, theory_toc = _render_markdown(theory_md, "theory")
     arch_html, arch_toc = _render_markdown(arch_md, "arch")
+    verification_html, verification_toc = _render_markdown(verification_md, "verification")
 
     def _render_toc(items: List[Tuple[int, str, str]], doc_id: str) -> str:
         return "\n".join(
@@ -256,7 +258,7 @@ def build_manual(output_path: Path | None = None) -> Path:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>mini-explicit — Theory &amp; Architecture Manual</title>
+<title>mini-explicit — Theory, Architecture &amp; Verification Manual</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="renderAllMath()"></script>
@@ -286,7 +288,7 @@ def build_manual(output_path: Path | None = None) -> Path:
   aside a.toc-l3 {{ padding-left: 26px; font-size: 12px; color: var(--muted); }}
   aside a.hidden {{ display: none; }}
   .brand {{ font-weight: 800; font-size: 18px; color: var(--accent); margin-bottom: 10px; }}
-  .nav-tabs {{ display: flex; gap: 6px; margin-bottom: 10px; }}
+  .nav-tabs {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
   .toc-search {{
     width: 100%; padding: 6px 9px; margin-bottom: 8px; border-radius: 6px;
     border: 1px solid var(--border); background: var(--bg); color: var(--fg); font-size: 12.5px;
@@ -296,7 +298,7 @@ def build_manual(output_path: Path | None = None) -> Path:
     padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
   }}
   button.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
-  main {{ flex: 1; max-width: 980px; padding: 34px 48px 90px; margin: 0 auto; }}
+  main {{ flex: 1; min-width: 0; max-width: 980px; padding: 34px 48px 90px; margin: 0 auto; }}
   section.doc {{ display: none; }}
   section.doc.active {{ display: block; }}
   h1 {{ font-size: 28px; border-bottom: 2px solid var(--border); padding-bottom: 8px; }}
@@ -316,6 +318,11 @@ def build_manual(output_path: Path | None = None) -> Path:
   .svg-figure {{ margin: 22px 0; text-align: center; padding: 8px; background: #f8fafc; border-radius: 12px; border: 1px solid var(--border); }}
   .svg-figure svg {{ max-width: 100%; height: auto; display: block; margin: 0 auto; }}
   .svg-figure figcaption {{ font-size: 12.5px; color: #475569; margin-top: 6px; }}
+  @media screen and (max-width: 760px) {{
+    body {{ display: block; }}
+    aside {{ position: static; width: 100%; min-width: 0; height: auto; max-height: 40vh; }}
+    main {{ padding: 16px; overflow-wrap: anywhere; }}
+  }}
   @media print {{
     aside, .copy-btn {{ display: none; }}
     section.doc {{ display: block !important; page-break-after: always; }}
@@ -329,17 +336,27 @@ def build_manual(output_path: Path | None = None) -> Path:
   <div class="nav-tabs">
     <button id="btn-theory" class="active" onclick="showDoc('theory')">이론 매뉴얼</button>
     <button id="btn-arch" onclick="showDoc('arch')">아키텍처</button>
+    <button id="btn-verification" onclick="showDoc('verification')">검증</button>
     <button onclick="toggleTheme()" title="테마 전환">◐</button>
   </div>
   <input class="toc-search" type="search" placeholder="목차 검색..." oninput="filterToc(this.value)">
-  <h2>Theory Manual</h2>
-  {_render_toc(theory_toc, "theory")}
-  <h2>Architecture Manual</h2>
-  {_render_toc(arch_toc, "arch")}
+  <nav data-doc="theory">
+    <h2>Theory Manual</h2>
+    {_render_toc(theory_toc, "theory")}
+  </nav>
+  <nav data-doc="arch" hidden>
+    <h2>Architecture Manual</h2>
+    {_render_toc(arch_toc, "arch")}
+  </nav>
+  <nav data-doc="verification" hidden>
+    <h2>Verification Manual</h2>
+    {_render_toc(verification_toc, "verification")}
+  </nav>
 </aside>
 <main>
   <section id="doc-theory" class="doc active">{theory_html}</section>
   <section id="doc-arch" class="doc">{arch_html}</section>
+  <section id="doc-verification" class="doc">{verification_html}</section>
 </main>
 <script>
   function renderAllMath() {{
@@ -358,6 +375,9 @@ def build_manual(output_path: Path | None = None) -> Path:
     document.querySelectorAll('.nav-tabs button').forEach(b => b.classList.remove('active'));
     document.getElementById('doc-' + id).classList.add('active');
     document.getElementById('btn-' + id).classList.add('active');
+    document.querySelector('.toc-search').value = '';
+    filterToc('');
+    document.querySelector('aside').scrollTop = 0;
     renderAllMath();
     window.scrollTo(0, 0);
   }}
@@ -371,6 +391,10 @@ def build_manual(output_path: Path | None = None) -> Path:
     document.querySelectorAll('aside a').forEach(a => {{
       const match = !needle || a.textContent.toLowerCase().includes(needle);
       a.classList.toggle('hidden', !match);
+    }});
+    document.querySelectorAll('aside nav').forEach(nav => {{
+      nav.hidden = needle ? !nav.querySelector('a:not(.hidden)')
+                          : !document.getElementById('doc-' + nav.dataset.doc).classList.contains('active');
     }});
   }}
   function toggleTheme() {{

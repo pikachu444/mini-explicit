@@ -41,7 +41,7 @@ $env:MINIEXP_PRECISION="float32"
 
 ## 지원 범위 및 한계 (M0–M9)
 
-- **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
+- [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
 - **실행 전 자원 점검 (`miniexp/resources.py`)**: GPU 여유 VRAM 및 OS 가용 RAM을 버퍼(`memory_buffer_frac=0.15`)와 함께 사전 확인합니다. 정밀도는 절대 임의로 낮추지 않으며, `device="auto"`에서 VRAM이 부족하면 동일 정밀도로 CPU RAM에 폴백하고 명시적 `device="cuda:0"` 지정 시에는 `MemoryError`로 즉시 중단합니다. 스케일링 벤치마크: `examples/bench_scaling.py`.
 - **구성 방정식 (Materials)**:
@@ -82,7 +82,7 @@ $env:MINIEXP_PRECISION="float32"
 
 ## 마일스톤 현황
 
-상세 개발 명세는 [PLAN.md](PLAN.md) (GitHub Issue #1)를 참조하세요.
+상세 개발 명세는 [PLAN.md](PLAN.md) (GitHub Issue #1)에 있습니다. M9 기준 CPU와 CUDA를 함께 사용하면 pytest가 2,614건을 수집합니다. [검증 매뉴얼](docs/verification.md)에서 단위 시험, 다요소 벤치마크와 네이티브 OpenCourant 대조 결과 및 그림 재현 방법을 확인할 수 있습니다.
 
 - [x] Phase 0: 환경 구축, OpenCourant 참조 클론, Warp 1.20.1+cu12 API 검증
 - [x] **M0**: 코어 뼈대 (`Model`, 중앙차분/스태거드 반스텝 루프, 집중 질량, VTK/에너지 이력, 정밀도 전환)
@@ -236,4 +236,5 @@ CPU와 CUDA에서 `float64`와 `float32`로 방향별 항복과 Lankford 비, �
 | **OpenCourant 기준 (네이티브)** | 동일 1,296 O-grid, `Isolid=24` (HEPH) | `13.405` | `5.483` (`max`) | `E_ratio≈1.002` | `0.0%` | 회귀 기준 (`NORMAL TERMINATION`, `t_anim=8.000e-5 s`) |
 | **OpenCourant 참고 (외부 전용)** | 동일 1,296 O-grid, `Isolid=14` (HA8 8점 완전적분, **`miniexp` 미지원**) | `13.498` | `5.470` (`max`) | `E_ratio≈1.002` | `0.0%` | 참고 관측치 |
 | **Abaqus 1.3.10 동일 조건 대조** | 2,700 원형 O-grid, `z=0` 축방향 고정 + `z>0` 초기속도 | `13.180008` (`center`) | `4.867012` (`node91`) / `5.270155` (`max`) | `E_ratio=0.999757` | `4.931%` | 원안 대비 `dL +0.000008 mm`(미세 초과), `dR -11.83%`(미충족; hourglass 정식화 차이 가능성, 튜닝 없이 투명 보고) |
-| **Issue #1 §6.1 / Abaqus 원안** | 2,700 C3D8R, `z=0` 고정, node-91 `y`변위 | `13.10–13.18` | `5.52–6.06` | `0.95–1.02` | — | 원안 기준 범위 |
+| **프로젝트 원안 (Issue #1 §6.1)** | 2,700요소, `z=0` 축방향 고정, node-91 `y`변위 | `13.10–13.18` | `5.52–6.06` | `0.95–1.02` | — | 프로젝트 초기 목표 범위 |
+| **[Abaqus 2026 표 2](https://docs.software.vt.edu/abaqusv2026/English/SIMACAEBMKRefMap/simabmk-c-rodimpact.htm)** | C3D8R 6개 조건, 질량 스케일링 포함 | `13.08–13.19` | `5.665–5.741` | — | — | 공개 결과의 범위 (단축량은 절댓값) |

@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 414" font-family="Segoe UI, Malgun Gothic, Arial, sans-serif" role="img">
+<title>M9   강철 충격체의 알루미늄 판 관통  ·  Idel = 2</title><desc>왼쪽은 변형된 판과 삭제된 요소의 초기 위치, 오른쪽은 판 아래로 빠져나간 충격체의 계산 위치이다.</desc>
+<rect width="840" height="414" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="24" y="32" font-size="18" fill="#0f172a" text-anchor="start" font-weight="700">M9   강철 충격체의 알루미늄 판 관통  ·  Idel = 2</text>
+<text x="810" y="32" font-size="16" fill="#475569" text-anchor="end" font-weight="700">200 µs</text>
+<text x="184" y="64" font-size="14" fill="#0f172a" text-anchor="middle" font-weight="700">평면도  ·  X–Y</text>
+<text x="586" y="64" font-size="14" fill="#0f172a" text-anchor="middle" font-weight="700">측면도  ·  X–Z</text>
+<path d="M141.00,254.00 184.00,254.00 184.00,211.00 141.00,211.00 Z" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="#ffedd5" stroke-dasharray="4 3"/>
+<path d="M141.00,254.00 184.00,211.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M184.00,254.00 141.00,211.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M184.00,254.00 227.00,254.00 227.00,211.00 184.00,211.00 Z" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="#ffedd5" stroke-dasharray="4 3"/>
+<path d="M184.00,254.00 227.00,211.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M227.00,254.00 184.00,211.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M227.00,254.00 270.00,254.00 270.00,211.00 227.00,211.00 Z" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="#ffedd5" stroke-dasharray="4 3"/>
+<path d="M227.00,254.00 270.00,211.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M270.00,254.00 227.00,211.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M141.00,211.00 184.00,211.00 184.00,168.00 141.00,168.00 Z" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="#ffedd5" stroke-dasharray="4 3"/>
+<path d="M141.00,211.00 184.00,168.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M184.00,211.00 141.00,168.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M184.00,211.00 227.00,211.00 227.00,168.00 184.00,168.00 Z" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="#ffedd5" stroke-dasharray="4 3"/>
+<path d="M184.00,211.00 227.00,168.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M227.00,211.00 184.00,168.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M227.00,211.00 270.00,211.00 270.00,168.00 227.00,168.00 Z" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="#ffedd5" stroke-dasharray="4 3"/>
+<path d="M227.00,211.00 270.00,168.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M270.00,211.00 227.00,168.00" stroke="#c2410c" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<path d="M55.00,340.00 98.00,340.00 97.98,297.01 55.00,297.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M403.00,117.00 460.00,117.00 459.97,121.17 403.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M98.00,340.00 141.00,340.00 140.94,297.28 97.98,297.01 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M460.00,117.00 517.00,117.00 516.92,126.24 459.97,121.17 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M141.00,340.00 184.00,340.00 184.06,297.25 140.94,297.28 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M517.00,117.00 574.00,117.00 574.08,127.35 516.92,126.24 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M184.00,340.00 227.00,340.00 227.08,297.25 184.06,297.25 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M574.00,117.00 631.00,117.00 631.10,126.20 574.08,127.35 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M227.00,340.00 270.00,340.00 270.12,297.12 227.08,297.25 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M631.00,117.00 688.00,117.00 688.16,121.76 631.10,126.20 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M270.00,340.00 313.00,340.00 313.00,297.00 270.12,297.12 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M688.00,117.00 745.00,117.00 745.00,117.00 688.16,121.76 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M55.00,297.00 97.98,297.01 97.82,254.09 55.00,254.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M403.00,117.00 459.97,121.17 459.76,125.85 403.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M97.98,297.01 140.94,297.28 139.27,255.63 97.82,254.09 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M459.97,121.17 516.92,126.24 514.71,147.40 459.76,125.85 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M140.94,297.28 184.06,297.25 184.05,265.64 139.27,255.63 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M516.92,126.24 574.08,127.35 574.07,166.22 514.71,147.40 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M184.06,297.25 227.08,297.25 229.75,256.43 184.05,265.64 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M574.08,127.35 631.10,126.20 634.64,151.35 574.07,166.22 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M227.08,297.25 270.12,297.12 270.28,254.13 229.75,256.43 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M631.10,126.20 688.16,121.76 688.37,126.39 634.64,151.35 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M270.12,297.12 313.00,297.00 313.00,254.00 270.28,254.13 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M688.16,121.76 745.00,117.00 745.00,117.00 688.37,126.39 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M55.00,254.00 97.82,254.09 97.61,210.99 55.00,211.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M403.00,117.00 459.76,125.85 459.48,127.28 403.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M97.82,254.09 139.27,255.63 130.03,210.97 97.61,210.99 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M459.76,125.85 514.71,147.40 502.45,164.57 459.48,127.28 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M270.28,254.13 313.00,254.00 313.00,211.00 270.10,211.33 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M688.37,126.39 745.00,117.00 745.00,117.00 688.13,128.26 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M55.00,211.00 97.61,210.99 97.92,167.94 55.00,168.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M403.00,117.00 459.48,127.28 459.89,125.54 403.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M97.61,210.99 130.03,210.97 138.29,165.74 97.92,167.94 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M459.48,127.28 502.45,164.57 513.41,150.71 459.89,125.54 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M270.10,211.33 313.00,211.00 313.00,168.00 270.30,168.06 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M688.13,128.26 745.00,117.00 745.00,117.00 688.40,126.87 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M55.00,168.00 97.92,167.94 97.98,125.03 55.00,125.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M403.00,117.00 459.89,125.54 459.98,120.82 403.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M97.92,167.94 138.29,165.74 140.99,124.55 97.98,125.03 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M459.89,125.54 513.41,150.71 516.99,127.52 459.98,120.82 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M138.29,165.74 184.00,153.56 183.97,124.61 140.99,124.55 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M513.41,150.71 574.00,171.13 573.96,128.96 516.99,127.52 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M184.00,153.56 229.81,163.01 226.97,124.50 183.97,124.61 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M574.00,171.13 634.73,158.18 630.96,127.31 573.96,128.96 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M229.81,163.01 270.30,168.06 269.98,124.94 226.97,124.50 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M634.73,158.18 688.40,126.87 687.98,122.07 630.96,127.31 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M270.30,168.06 313.00,168.00 313.00,125.00 269.98,124.94 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M688.40,126.87 745.00,117.00 745.00,117.00 687.98,122.07 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M55.00,125.00 97.98,125.03 98.00,82.00 55.00,82.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M403.00,117.00 459.98,120.82 460.00,117.00 403.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M97.98,125.03 140.99,124.55 141.00,82.00 98.00,82.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M459.98,120.82 516.99,127.52 517.00,117.00 460.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M140.99,124.55 183.97,124.61 184.00,82.00 141.00,82.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M516.99,127.52 573.96,128.96 574.00,117.00 517.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M183.97,124.61 226.97,124.50 227.00,82.00 184.00,82.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M573.96,128.96 630.96,127.31 631.00,117.00 574.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M226.97,124.50 269.98,124.94 270.00,82.00 227.00,82.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M630.96,127.31 687.98,122.07 688.00,117.00 631.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M269.98,124.94 313.00,125.00 313.00,82.00 270.00,82.00 Z" stroke="#1d4ed8" stroke-width="1.3" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M687.98,122.07 745.00,117.00 745.00,117.00 688.00,117.00 Z" stroke="#1d4ed8" stroke-width="1" stroke-linejoin="round" fill="#dbeafe"/>
+<path d="M545.64,295.78 579.83,295.74 579.79,261.51 545.61,261.55 Z" stroke="#0f766e" stroke-width="1.5" stroke-linejoin="round" fill="#99f6e4"/>
+<path d="M579.83,295.74 614.01,295.71 613.98,261.48 579.79,261.51 Z" stroke="#0f766e" stroke-width="1.5" stroke-linejoin="round" fill="#99f6e4"/>
+<path d="M545.61,261.55 579.79,261.51 579.76,227.27 545.57,227.30 Z" stroke="#0f766e" stroke-width="1.5" stroke-linejoin="round" fill="#99f6e4"/>
+<path d="M579.79,261.51 613.98,261.48 613.95,227.23 579.76,227.27 Z" stroke="#0f766e" stroke-width="1.5" stroke-linejoin="round" fill="#99f6e4"/>
+<path d="M545.57,227.30 579.76,227.27 579.73,193.05 545.54,193.07 Z" stroke="#0f766e" stroke-width="1.5" stroke-linejoin="round" fill="#99f6e4"/>
+<path d="M579.76,227.27 613.95,227.23 613.91,193.00 579.73,193.05 Z" stroke="#0f766e" stroke-width="1.5" stroke-linejoin="round" fill="#99f6e4"/>
+<path d="M387.00,117.00 396.00,117.00" stroke="#475569" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<text x="380" y="121" font-size="12" fill="#475569" text-anchor="end" font-weight="400">0</text>
+<path d="M387.00,174.00 396.00,174.00" stroke="#475569" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<text x="380" y="178" font-size="12" fill="#475569" text-anchor="end" font-weight="400">-10</text>
+<path d="M387.00,231.00 396.00,231.00" stroke="#475569" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<text x="380" y="235" font-size="12" fill="#475569" text-anchor="end" font-weight="400">-20</text>
+<path d="M387.00,288.00 396.00,288.00" stroke="#475569" stroke-width="1" stroke-linejoin="round" fill="none"/>
+<text x="380" y="292" font-size="12" fill="#475569" text-anchor="end" font-weight="400">-30</text>
+<text x="380" y="92" font-size="12" fill="#475569" text-anchor="end" font-weight="400">Z (mm)</text>
+<path d="M615.00,171.13 778.00,171.13" stroke="#475569" stroke-width="1" stroke-linejoin="round" fill="none" stroke-dasharray="4 3"/>
+<path d="M615.00,191.83 778.00,191.83" stroke="#475569" stroke-width="1" stroke-linejoin="round" fill="none" stroke-dasharray="4 3"/>
+<text x="780" y="186.477" font-size="12" fill="#0f172a" text-anchor="end" font-weight="700">3.631 mm</text>
+<text x="648" y="246" font-size="13" fill="#0f766e" text-anchor="start" font-weight="700">충격체 질량중심</text>
+<text x="648" y="268" font-size="13" fill="#0f766e" text-anchor="start" font-weight="400">Z = -22.246089 mm</text>
+<text x="184" y="366" font-size="14" fill="#1d4ed8" text-anchor="end" font-weight="700">잔존 30개</text>
+<text x="196" y="366" font-size="14" fill="#c2410c" text-anchor="start" font-weight="700">×  삭제 6개</text>
+<text x="184" y="391" font-size="12" fill="#475569" text-anchor="middle" font-weight="400">× 표시는 삭제된 쉘의 초기 위치</text>
+<text x="586" y="344" font-size="15" fill="#0f766e" text-anchor="middle" font-weight="700">이탈 속도  -169.167731 m/s</text>
+<text x="586" y="370" font-size="13" fill="#475569" text-anchor="middle" font-weight="400">잔존 판 최저점과 충격체 후단의 Z 간격  3.631354 mm</text>
+</svg>
