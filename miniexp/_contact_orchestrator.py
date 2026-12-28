@@ -1,0 +1,288 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
+#   - engine/source/engine/resol.F
+#   - engine/source/constraints/general/rwall/rgwall.F
+#   - engine/source/constraints/general/rwall/rgwalc.F
+# Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
+# Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
+
+"""Host scheduling and device launches for contact in the RESOL cycle."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import combinations
+import math
+from typing import Any, NamedTuple, Sequence
+import warnings
+
+import numpy as np
+import warp as wp
+
+from miniexp.contact.rwall import _walls_coupled
+from miniexp.model import ElementBlock, Model, OutputRequest
+from miniexp.precision import Precision
+
+STATUS_CONTACT_OVERFLOW = 5
+STATUS_ORPHAN_CONTACT = 6
+STATUS_CONTACT_NUMERICS = 7
+STATUS_CONTACT_PROJECTION = 8
+STATUS_CONTACT_BVH = 9
+
+
+def raise_contact_error(st: int, cycle: int) -> None:
+    """Contact errors are fatal regardless of the element inversion policy."""
+    if st == STATUS_CONTACT_NUMERICS:
+        raise RuntimeError(f"Nonfinite or unrepresentable contact force, stiffness, dt or state at cycle={cycle}")
+    if st == STATUS_CONTACT_PROJECTION:
+        raise RuntimeError(f"Degenerate or nonconverged contact projection at cycle={cycle}")
+    if st == STATUS_CONTACT_BVH:
+        raise RuntimeError(f"Contact BVH bounds or query outside float32 range at cycle={cycle}")
+    if st == STATUS_ORPHAN_CONTACT:
+        raise RuntimeError(f"Retained master contact acts on a free zero-mass node at cycle={cycle}")
+    if st == STATUS_CONTACT_OVERFLOW:
+        raise RuntimeError(f"More than four simultaneous incremental friction contacts on a slave at cycle={cycle}")
+
+
+@dataclass(frozen=True)
+class ContactDeactivation:
+    """Singular-gap removals on one interface, in original model numbering."""
+
+    interface_id: int
+    count: int
+    node_id: int
+
+
+class _ScheduledStep(NamedTuple):
+    dt: float
+    time: float
+    error: float
+    event: float | None
+
+
+class ContactSchedule:
+    """Per-run compensated clock with exact landings on interior contact events."""
+
+    def __init__(self, events: Sequence[float], t_end: float) -> None:
+        self._events = iter(events)
+        self._boundary = next(self._events, None)
+        self._t_end = t_end
+        self._error = 0.0
+        self.event: float | None = None
+
+    @property
+    def _target(self) -> float:
+        return self._boundary if self._boundary is not None else self._t_end
+
+    def cap(self, t: float, dt_cap: float) -> float:
+        return min(dt_cap, self._target - t)
+
+    def plan_step(self, t: float, dt: float, step_dt_cap: float, prec: Precision) -> _ScheduledStep:
+        target = self._target
+        # With positive increments, Kahan's leading error scales with
+        # elapsed time. Budget two binary64 ULPs each for the sum, input
+        # rounding, unit conversion and the independently rounded target.
+        corrected = dt - self._error
+        next_t = t + corrected
+        next_error = (next_t - t) - corrected
+        at_cap = dt == step_dt_cap
+        landed = None
+        snap = at_cap and next_t > t and 0.0 < target - next_t <= 8 * math.ulp(target)
+        if dt >= target - t or next_t >= target or snap:
+            # Snap the clock only. The accepted drift never exceeds the
+            # horizon already checked by the device.
+            next_t = target
+            next_error = 0.0
+            landed = self._boundary
+        elif self._boundary is None and prec.name == "float32" and self._t_end - next_t < 1e-4 * dt:
+            # Avoid an ill-conditioned last increment without raising the CFL step.
+            dt = 0.5 * (self._t_end - t)
+            corrected = dt - self._error
+            next_t = t + corrected
+            next_error = (next_t - t) - corrected
+        return _ScheduledStep(dt, next_t, next_error, landed)
+
+    def accept(self, step: _ScheduledStep) -> None:
+        # Route the split kick on the next force evaluation, including the
+        # trailing half-kick for an interface that just reached its stop.
+        self._error = step.error
+        self.event = step.event
+        if step.event is not None:
+            self._boundary = next(self._events, None)
+
+
+class _ContactOrchestrator:
+    """Solver mixin sharing live nodal arrays, including reassembled mass."""
+
+    # Solver supplies these before initializing any contact handlers.
+    model: Model
+    output: OutputRequest
+    prec: Precision
+    device: str
+    num_nodes: int
+    element_blocks: list[ElementBlock]
+    block_states: list[tuple[Any, Any]]
+    _kernels: dict[str, Any]
+    x: wp.array
+    v: wp.array
+    a: wp.array
+    f: wp.array
+    mass: wp.array
+    bc_mask: wp.array
+    node_elem_count: wp.array
+    dt_min_buf: wp.array
+    energy_buf: wp.array
+    status_buf: wp.array
+
+    def _init_contacts(
+        self, bc_np: np.ndarray, mass_check: np.ndarray, initial_count: np.ndarray | None,
+    ) -> None:
+        model = self.model
+        self.contact_states: list[Any] = []
+        self._contact_ids = model.contact_interface_ids()
+        self._contact_events = sorted({
+            t for spec in model.contacts for t in (spec.t_start, spec.t_stop) if 0.0 < t < self.output.t_end
+        })
+        if model.contacts:
+            from miniexp.contact.penalty import PenaltyContactHandler
+
+            self.nodal_k_contact = wp.zeros(self.num_nodes, dtype=wp.float64, device=self.device)
+            self._contact_kc = wp.zeros(self.num_nodes, dtype=wp.vec2d, device=self.device)
+            self._contact_horizon = wp.zeros(1, dtype=self.prec.wp_float, device=self.device)
+            self._wall_bounds = wp.zeros(
+                self.num_nodes if model.rigid_walls else 0, dtype=wp.vec2d, device=self.device,
+            )
+            self.contact_normal_force = wp.zeros_like(self.f)
+            self.contact_friction_force = wp.zeros_like(self.f)
+            self._contact_v_start = wp.empty_like(self.v)
+            self._prior_n = wp.zeros_like(self.f) if self._contact_events else self.contact_normal_force
+            self._prior_t = wp.zeros_like(self.f) if self._contact_events else self.contact_friction_force
+            free_massless = (mass_check <= 0) & ((bc_np & 7) != 7)
+            for spec in model.contacts:
+                self.contact_states.append(PenaltyContactHandler(
+                    model, spec, self.element_blocks, self.block_states, self.x, self.v, self.prec,
+                    initial_count, free_massless, self.status_buf,
+                ))
+
+        # Initialize rigid walls (M1) if present
+        self.rwall_states: list[Any] = []
+        self._rwall_v_ref: wp.array | None = None
+        if model.rigid_walls:
+            from miniexp.contact.rwall import RigidWallHandler
+
+            for rw in model.rigid_walls:
+                self.rwall_states.append(
+                    RigidWallHandler(rw, self.num_nodes, self.device, self.prec)
+                )
+            if len(self.rwall_states) > 1:
+                self._rwall_v_ref = wp.zeros(self.num_nodes, dtype=self.prec.wp_vec3, device=self.device)
+            for rw_i, rw_j in combinations(model.rigid_walls, 2):
+                if _walls_coupled(rw_i, rw_j, bc_np):
+                    warnings.warn(
+                        f"Rigid walls (ids {rw_i.wall_id}, {rw_j.wall_id}) share slave nodes "
+                        "with non-orthogonal global or projected normals. Sequential projection "
+                        "is Gauss-Seidel order-dependent.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+
+    def _launch_contacts(
+        self, cycle: int, t: float, dt_old: float, horizon: float, *,
+        event: float | None = None, dt12: float = 0.0, deleted: bool = False,
+    ) -> None:
+        self.nodal_k_contact.zero_()
+        self._contact_kc.zero_()
+        self._contact_horizon.zero_()
+        self.contact_normal_force.zero_()
+        self.contact_friction_force.zero_()
+        if event is not None:
+            self._prior_n.zero_()
+            self._prior_t.zero_()
+
+        # First assemble current pairs. The sweep then only limits dt, including
+        # pairs outside the gap. It cannot apply a second force or friction update.
+        for sweep in (False, True):
+            if sweep:
+                if horizon == 0.0:
+                    break
+                # Reuse acceleration and work buffers until the actual kick.
+                wp.launch(
+                    self._kernels["predict_contact_velocity"], dim=self.num_nodes, device=self.device,
+                    inputs=[self.v, self.f, self.mass, self.bc_mask, self.dt_min_buf, wp.float64(dt_old),
+                            self.prec.wp_float(horizon), self._contact_horizon, self.a, self._contact_v_start,
+                            int(event is not None), self._prior_n, self._prior_t, self.contact_normal_force,
+                            self.contact_friction_force, self.status_buf],
+                )
+                if self.rwall_states:
+                    self._wall_bounds.zero_()
+                    for rw in self.rwall_states:
+                        rw.bound_projection(
+                            self.x, self.mass, self.bc_mask, self.a, self._contact_v_start,
+                            self._contact_horizon, self._wall_bounds, self.status_buf,
+                        )
+            for state in self.contact_states:
+                state.apply(
+                    cycle, t, dt_old, dt12, self._contact_horizon, deleted and not sweep,
+                    self.x, self.v, self.mass, self.status_buf, self.f,
+                    self.contact_normal_force, self.contact_friction_force,
+                    self.nodal_k_contact, self.dt_min_buf, self.node_elem_count, self._contact_kc,
+                    self.a if sweep else self.v, self._contact_v_start if sweep else self.v,
+                    self.bc_mask, event, self._prior_n, self._prior_t, sweep, self._wall_bounds,
+                )
+            wp.launch(
+                self._kernels["limit_contact_dt"], dim=self.num_nodes, device=self.device,
+                inputs=[self.mass, self.nodal_k_contact, self._contact_kc, self.f,
+                        self.contact_normal_force, self.contact_friction_force, self._prior_n, self._prior_t,
+                        self.energy_buf, self.dt_min_buf,
+                        self.prec.wp_float(self.output.cfl), self.bc_mask, self.status_buf],
+            )
+
+    def _assemble_window_kick(self, dt_old: float, dt: float) -> None:
+        f_t = self.prec.wp_float
+        wp.launch(
+            self._kernels["assemble_window_kick"], dim=self.num_nodes, device=self.device,
+            inputs=[self.f, self.contact_normal_force, self.contact_friction_force,
+                    self._prior_n, self._prior_t, f_t(dt_old / (dt + dt_old)), f_t(dt / (dt + dt_old)),
+                    self.status_buf],
+        )
+
+    def _apply_rigid_walls(self, dt_half: float, dt: float) -> None:
+        if self.contact_states:
+            wp.copy(self._contact_v_start, self.v)
+        if self._rwall_v_ref is not None:
+            wp.copy(self._rwall_v_ref, self.v)
+        for rw in self.rwall_states:
+            rw.apply(
+                self.x,
+                self.v,
+                self.a,
+                self.mass,
+                self.bc_mask,
+                dt_half,
+                dt,
+                self.energy_buf,
+                v_ref=self._rwall_v_ref,
+            )
+
+    def _accumulate_contact_work(self, dt_half: float) -> None:
+        f_t = self.prec.wp_float
+        wp.launch(
+            self._kernels["accumulate_contact_work"], dim=self.num_nodes, device=self.device,
+            inputs=[self.contact_normal_force, self.contact_friction_force, self.mass,
+                    self._contact_v_start, self.v, f_t(dt_half), self.energy_buf, self.x, self.status_buf],
+        )
+
+    def _collect_contact_deactivations(self) -> list[ContactDeactivation]:
+        deactivations = []
+        for iid, state in zip(self._contact_ids, self.contact_states):
+            count, node = state.deactivations.numpy()
+            if count:
+                node_id = int(self.model.node_ids[node])
+                deactivations.append(ContactDeactivation(iid, int(count), node_id))
+                warnings.warn(
+                    f"Contact interface {iid} deactivated {count} slave node(s) at the singular "
+                    f"gap cutoff, including node {node_id}", RuntimeWarning, stacklevel=3,
+                )
+        return deactivations

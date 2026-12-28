@@ -446,7 +446,8 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
-        root / "solver.py", root / "_solver_kernels.py", root / "resources.py",
+        root / "solver.py", root / "_solver_kernels.py", root / "_contact_orchestrator.py",
+        root / "resources.py",
     ]
 
 
@@ -514,6 +515,7 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     layers = ("precision", "model", "materials", "elements", "contact", "resources", "solver", "io")
     rank = {name: i for i, name in enumerate(layers)}
     rank["_solver_kernels"] = rank["solver"]
+    rank["_contact_orchestrator"] = rank["solver"]
     modules = {
         ".".join(py.relative_to(REPO_ROOT).with_suffix("").parts).removesuffix(".__init__"): py
         for py in root.rglob("*.py")
@@ -1021,6 +1023,7 @@ def test_warp_module_conventions() -> None:
         "miniexp/contact/penalty.py",
         "miniexp/contact/surface.py",
         "miniexp/solver.py",
+        "miniexp/_contact_orchestrator.py",
     )
     warp_rels = {p.relative_to(REPO_ROOT).as_posix() for p in warp_modules}
     for rel in host_only:
