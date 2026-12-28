@@ -271,7 +271,9 @@ def test_multi_property_shell_estimates() -> None:
     for estimate in (lambda: _default_block_bytes(block, "float64"),
                      lambda: handler.estimate_block_bytes(block, get_precision("float64"))):
         block.properties = dict(m.properties)
-        assert estimate() == 2 * (36 + 7 * 11 * 8) + (37 * 8 + 8 + 8 + 4) + 2 * 7 * 8
+        # Seven float64 fields including Dm, plus one aligned int32 slot.
+        property_bytes = 2 * (7 * 8 + 8)
+        assert estimate() == 2 * (36 + 7 * 11 * 8) + (37 * 8 + 8 + 8 + 4) + property_bytes
         for invalid in (replace(m.properties[2], ish3n=1), replace(m.properties[2], n_ipts=0), _beam()):
             block.properties[2] = invalid
             with pytest.raises(ValueError):

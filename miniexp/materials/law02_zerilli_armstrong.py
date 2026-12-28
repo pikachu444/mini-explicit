@@ -51,7 +51,10 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, make_j2_hardening, make_j2_yield_stress
+from miniexp.materials.base import (
+    MaterialLawSpec, make_j2_hardening, make_j2_yield_stress, make_power_law_evaluators,
+    packed_young_modulus, uniaxial_membrane_speed,
+)
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, ZerilliArmstrongMaterial
 from miniexp.precision import Precision
@@ -83,12 +86,8 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
         icc: wp.int32
 
     @wp.func
-    def eval_yield(
-        ep: f_t,
-        ep_dot: f_t,
-        p: Law02ZAParams,
-        aux_f: wp.array(dtype=f_t),
-        aux_i: wp.array(dtype=wp.int32),
+    def evaluate(
+        ep: f_t, derivative_ep: f_t, ep_dot: f_t, p: Law02ZAParams,
     ) -> tuple[f_t, f_t, f_t]:
         s_rate = f_t(0.0)
         ds_rate = f_t(0.0)
@@ -106,10 +105,11 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
         h_hard = f_t(0.0)
         if p.C5 > f_t(0.0):
             if ep > f_t(0.0):
-                hard = p.C5 * wp.pow(ep, p.n)
-                h_hard = p.C5 * p.n * wp.pow(ep, p.n - f_t(1.0))
+                hard = p.C5 * f_t(wp.pow(wp.float64(ep), wp.float64(p.n)))
             elif p.n == f_t(0.0):
                 hard = p.C5
+            if derivative_ep > f_t(0.0):
+                h_hard = p.C5 * p.n * f_t(wp.pow(wp.float64(derivative_ep), wp.float64(p.n - f_t(1.0))))
 
         sy = p.C0 + s_rate + hard
 
@@ -123,6 +123,7 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
 
         return sy, h_hard, ds_rate
 
+    eval_yield, trial_factors = make_power_law_evaluators(prec, Law02ZAParams, evaluate)
     update_stress = make_j2_update(prec, Law02ZAParams, eval_yield)
 
     @wp.func
@@ -191,6 +192,10 @@ def make_law02_za_spec(prec: Precision) -> MaterialLawSpec:
         pack_params=pack_params,
         update_stress=update_stress,
         sound_speed=sound_speed,
+        membrane_speed=uniaxial_membrane_speed,
+        elastic_transverse_shear=True,
+        type1_rate_update=make_j2_update(prec, Law02ZAParams, eval_yield, use_section_rate=True),
+        shell_trial_factors=trial_factors,
         tangent_shear=tangent_shear,
         young_modulus=packed_young_modulus,
         uniaxial_update=make_j2_update(prec, Law02ZAParams, eval_yield, uniaxial=True),

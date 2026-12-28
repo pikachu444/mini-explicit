@@ -19,11 +19,124 @@ from miniexp.precision import Precision
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
+@wp.func
+def _patch_gradients(
+    a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, quad: bool, w: wp.vec4d, normal: wp.vec3d,
+):
+    # The dual tangents convert a physical displacement into changes of
+    # local coordinates. Scale before taking the cross product as in project.
+    du = b - a
+    dv = c - a
+    if quad:
+        u = w[1] + w[2]
+        v = w[2] + w[3]
+        du = (wp.float64(1.0) - v) * du + v * (c - d)
+        dv = (wp.float64(1.0) - u) * (d - a) + u * (c - b)
+    size = wp.max(wp.length(du), wp.length(dv))
+    tu = du / size
+    tv = dv / size
+    area = wp.length(wp.cross(tu, tv))
+    return wp.cross(tv, normal) / (size * area), wp.cross(normal, tu) / (size * area), size, area
+
+
+@wp.func
+def projection_error(
+    p: wp.vec3d, a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, quad: bool,
+    w: wp.vec4d, normal: wp.vec3d, distance: wp.float64, roundoff: wp.float64, packing: wp.float64,
+):
+    gu, gv, size, area = _patch_gradients(a, b, c, d, quad, w, normal)
+    # All projections work in double. A shape weight changes by at most
+    # |du| + |dv|, even at zero weight. Only this arithmetic uncertainty
+    # applies to velocities interpolated on the actual packed geometry.
+    gradient = wp.length(gu) + wp.length(gv)
+    arithmetic = roundoff / area
+    dr = arithmetic * (size + distance)
+    dw = gradient * (roundoff * size + arithmetic * distance)
+    # For candidate ownership include packing of both the point and the
+    # patch. Face rotation additionally moves the foot by distance * tilt.
+    extent = wp.max(wp.abs(a), wp.max(wp.abs(b), wp.abs(c)))
+    if quad:
+        extent = wp.max(extent, wp.abs(d))
+    tilt = wp.float64(2.0) * packing * wp.dot(wp.abs(normal), extent) * gradient
+    shift = packing * wp.dot(wp.abs(gu) + wp.abs(gv), wp.abs(p) + extent)
+    return dr, arithmetic, dw, dw + shift + gradient * distance * tilt
+
+
+@wp.func
+def _packing_support(point: Any, direction: wp.vec3d, packing: wp.float64):
+    # One side of the working-precision rounding cell. A step of 5/8 eps |x|
+    # rounds to the adjacent float (between 0.625 and 1.25 spacings),
+    # including the shorter downward spacing at a power of two.
+    x = wp.vec3d(point)
+    step = (wp.float64(1.25) * packing) * wp.abs(x)
+    adjacent = wp.vec3d(type(point)(x + wp.cw_mul(wp.sign(direction), step)))
+    return wp.float64(0.5) * wp.dot(direction, adjacent - x)
+
+
+@wp.func
+def _tilt_weights(
+    x: wp.array(dtype=Any), ids: wp.vec4i,
+    w: wp.vec4d, normal: wp.vec3d, toward: wp.vec3d,
+):
+    # Differentiate n . dx/ds = 0 along the direction in which the normals
+    # would have to approach each other. Each vertex contributes
+    # -(dN_i/ds) n . delta_x_i. Keep the signed rounding intervals here:
+    # summing isotropic error radii would erase resolved shallow creases.
+    gu, gv, size, area = _patch_gradients(
+        wp.vec3d(x[ids[0]]), wp.vec3d(x[ids[1]]), wp.vec3d(x[ids[2]]),
+        wp.vec3d(x[wp.max(0, ids[3])]), ids[3] >= 0, w, normal,
+    )
+    su = wp.dot(gu, toward)
+    sv = wp.dot(gv, toward)
+    slope = wp.vec4d(-su - sv, su, sv, wp.float64(0.0))
+    if ids[3] >= 0:
+        uv = su * (w[2] + w[3]) + sv * (w[1] + w[2])
+        slope = wp.vec4d(uv - su - sv, su - uv, uv, sv - uv)
+    return -slope
+
+
+@wp.func
+def packing_tilt(
+    x: wp.array(dtype=Any), axis: wp.vec3d, packing: wp.float64,
+    ids: wp.vec4i, w: wp.vec4d, face: wp.vec3d,
+    adjacent: wp.vec4i, other_w: wp.vec4d, normal: wp.vec3d,
+):
+    # A shared node has just one packing error. Add its signed derivatives
+    # before taking the support of its rounding cell, so the two faces
+    # cannot move that node in opposite directions to flatten a crease.
+    first = _tilt_weights(x, ids, w, face, wp.cross(axis, face))
+    second = _tilt_weights(x, adjacent, other_w, normal, wp.cross(normal, axis))
+    common = wp.float64(0.0)
+    own = wp.float64(0.0)
+    other = wp.float64(0.0)
+    for i in range(4):
+        if ids[i] >= 0:
+            direction = first[i] * face
+            shared = bool(False)
+            for j in range(4):
+                if ids[i] == adjacent[j]:
+                    direction += second[j] * normal
+                    shared = True
+            support = _packing_support(x[ids[i]], direction, packing)
+            if shared:
+                common += support
+            else:
+                own += support
+        k = adjacent[i]
+        if k >= 0 and k != ids[0] and k != ids[1] and k != ids[2] and k != ids[3]:
+            other += _packing_support(x[k], second[i] * normal, packing)
+    return common + (own + other)
+
+
 @lru_cache(maxsize=2)
 def get_projection(prec: Precision) -> Any:
-    """Return slave minus foot, unit normal and N. A zero normal signals failure."""
+    """Return double-precision slave minus foot, unit normal and N.
+
+    Keep the projection in double precision even for packed float32 inputs.
+    The contact law uses its weights and direction to select the damping
+    branch at zero relative normal velocity. A zero normal signals failure.
+    """
     WorkV = prec.wp_vec3
-    WorkW = wp.vec4d if prec.wp_float == wp.float64 else wp.vec4f
     F, V, W = wp.float64, wp.vec3d, wp.vec4d
     eps = float(np.finfo(np.float64).eps)
 
@@ -63,6 +176,10 @@ def get_projection(prec: Precision) -> Any:
             w[i] = F(1.0) - t
             w[j] = t
             if closer(best, weights, w, e, f, h, count):
+                if t > F(0.0) and t < F(1.0):
+                    # Use the orthogonal residual directly. Subtracting the
+                    # foot can leave a spurious closing speed in pure slip.
+                    return wp.cross(edge, wp.cross(p - a, edge)) / e2, w
                 return (p - a) - t * edge, w
         return best, weights
 
@@ -152,7 +269,21 @@ def get_projection(prec: Precision) -> Any:
         # patch extent, so the mixed-term threshold is dimensionless.
         seeds = 1
         if wp.length(h) > F(1.e-12) and wp.dot(wp.cross(e, f), h) != zero:
-            seeds = 25
+            # For a mildly warped face the objective is strictly convex
+            # throughout the parameter square. Bound both diagonal Hessian
+            # entries below by the reverse triangle inequality. The mixed
+            # entry du.dv - delta.h is bilinear, so its extrema are corners.
+            # A positive determinant everywhere certifies a unique minimum.
+            bend = wp.length(h)
+            min_u = wp.max(zero, wp.length(e) - bend)
+            min_v = wp.max(zero, wp.length(f) - bend)
+            mixed = wp.dot(e, f) - wp.dot(r, h)
+            bu = F(2.0) * wp.dot(e, h)
+            bv = F(2.0) * wp.dot(f, h)
+            bound = wp.max(wp.abs(mixed), wp.abs(mixed + bu + bv + F(2.0) * wp.dot(h, h)))
+            bound = wp.max(bound, wp.max(wp.abs(mixed + bu), wp.abs(mixed + bv)))
+            if min_u * min_v <= bound + F(64.0) * F(eps) * (one + wp.length(r)):
+                seeds = 25
         for seed in range(seeds):
             u0 = F(0.5)
             v0 = F(0.5)
@@ -175,7 +306,19 @@ def get_projection(prec: Precision) -> Any:
         gv = wp.clamp(v + wp.dot(dv, best), zero, one) - v
         if wp.max(wp.abs(gu), wp.abs(gv)) > F(64.0) * F(eps) * (one + wp.length(r)):
             return best, V(), w
-        return best, face_normal(du, dv), w
+        # Enforce orthogonality in free patch directions. A tiny residual
+        # along a sliding edge can otherwise switch the damping branch at
+        # exactly zero normal velocity (tangent versus secant stiffness).
+        normal = face_normal(du, dv)
+        free_u = u > zero and u < one
+        free_v = v > zero and v < one
+        if free_u and free_v:
+            best = wp.dot(best, normal) * normal
+        elif free_u or free_v:
+            edge = du if free_u else dv
+            if wp.dot(edge, edge) > zero:
+                best = wp.cross(edge, wp.cross(best, edge)) / wp.dot(edge, edge)
+        return best, normal, w
 
     @wp.func
     def project(p: WorkV, a: WorkV, b: WorkV, c: WorkV, d: WorkV, count: int):
@@ -188,8 +331,8 @@ def get_projection(prec: Precision) -> Any:
         extent = wp.max(wp.abs(e), wp.max(wp.abs(ac), wp.abs(f)))
         scale = wp.max(extent[0], wp.max(extent[1], extent[2]))
         if scale <= F(0.0) or not wp.isfinite(scale):
-            return WorkV(), WorkV(), WorkW()
+            return V(), V(), W()
         delta, normal, weights = local_project(r / scale, e / scale, ac / scale, f / scale, count)
-        return WorkV(delta * scale), WorkV(normal), WorkW(weights)
+        return delta * scale, normal, weights
 
     return project

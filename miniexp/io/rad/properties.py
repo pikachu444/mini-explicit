@@ -166,6 +166,11 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     if (dm and not (oriented and dm == 0.05)) or dn < 0.0 or (dn and eff_ishell != 24):
         raise ValueError(f"Unsupported shell damping Dm={dm}, Dn={dn} in {ctx}")
     if eff_ishell == 24:
+        # starter/source/properties/shell/hm_read_prop01.F:303-312 stores
+        # GEO(171)=23. After printing the input Dm, the group initializer
+        # (starter/source/elements/shell/coque/set_elgroup_param.F:73-116)
+        # sets independent membrane viscosity for this TYPE1 section.
+        dm = 0.015
         # HM_READ_PROP01 moves Dn into GEO(13), read as AMU by CNCOEF3.
         if any(h not in (0.0, 0.01) for h in (hm, hf, hr)):
             warnings.warn(
@@ -234,4 +239,5 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         ish3n=int(ish3 or 2), iplas=int(iplas or 1), ashear=eff_ashear,
         hm=float(hm or 0.01), hf=float(hf or 0.01), hr=float(hr or 0.01),
         oriented=oriented, reference=reference, phi_ref=phi_ref, plies=plies, dm=dm,
+        type1_integration=not oriented,
     ))

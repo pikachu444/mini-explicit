@@ -437,6 +437,7 @@ def test_import_shell_damping(tmp_path):
         lines[lines.index("/PROP/SHELL/1")+3] = "".join(f"{v:20.6f}" for v in (*h, dm, dn))
         sp.write_text("\n".join(lines)+"\n")
         p = load_rad(sp).properties[1]
+        assert p.dm == (.015 if ishell == 24 else 0.)
         return p.hm, p.hf, p.hr
 
     assert read(24, 0.) == (0.015,)*3
@@ -643,6 +644,7 @@ def test_mass_timestep_and_mixed_quadrature(device, kind):
         # The coupled eigenvalue bound can be tighter than the altitude cap.
         assert 0 < step <= dt*(1+1e-13)
     else:
-        assert step == pytest.approx(dt, rel=1e-13)
+        # The default QEPH Dn=.01 reduces the Courant limit even at Dm=0.
+        assert step == pytest.approx(dt*(np.sqrt(1. + .01**2) - .01), rel=1e-13)
     _evaluate(sol, x, x*[1, -0.3, 0], 0*x, 1e-6)
     np.testing.assert_allclose(handler.extract_cell_fields(b)["pressure"], -70e3/3, rtol=1e-11)

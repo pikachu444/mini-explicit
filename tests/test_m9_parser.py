@@ -57,9 +57,11 @@ master
 10"""
 
 
-def _read(tmp_path: Path, cards: str, work: str = "kg m s", source: str = "kg m s") -> Model:
+def _read(
+    tmp_path: Path, cards: str, work: str = "kg m s", source: str = "kg m s", *, mesh: str = _MESH,
+) -> Model:
     path = tmp_path / "type7.rad"
-    path.write_text(f"/BEGIN\ncase\n2026 0\n{source}\n{work}\n{cards}\n{_MESH}\n/END\n", encoding="utf-8")
+    path.write_text(f"/BEGIN\ncase\n2026 0\n{source}\n{work}\n{cards}\n{mesh}\n/END\n", encoding="utf-8")
     return load_rad(path)
 
 
@@ -91,6 +93,7 @@ def test_native_six_card_defaults(tmp_path: Path, fric: float) -> None:
     assert c.t_start == 0 and c.t_stop == math.inf
     assert c.penalty_law == "hyperbolic_gap" and c.friction_form == "viscous"
     assert c.interface_id == 2
+    assert not c.self_contact
     assert (c.vis_n, c.vis_t, c.friction_coeff) == (0.05, 1 if fric else 0, fric)
     assert not c.delete_segments_on_fail and c.initial_penetration == "allow"
 
@@ -192,10 +195,11 @@ triangles
     np.testing.assert_array_equal(tri.surface.segments, [[0, 1, 2, -1], [0, 2, 3, -1]])
 
 
-def test_reject_same_surface_group(tmp_path: Path) -> None:
+def test_same_shell_surface_group_selects_self_contact(tmp_path: Path) -> None:
     groups = "/GRNOD/SURF/5\nslave\n6\n/SURF/PART/6\nmaster\n10"
-    with pytest.raises(ValueError, match="Contact 2.*M10 self-contact"):
-        _read(tmp_path, _interface(["5 6"], groups))
+    c, = _read(tmp_path, _interface(["5 6"], groups)).contacts
+    assert c.self_contact
+    np.testing.assert_array_equal(c.slave_nodes, np.arange(4))
 
 
 def _read_hex_contact(tmp_path: Path, bricks: list[str], groups: str) -> Model:
@@ -215,7 +219,7 @@ def _read_hex_contact(tmp_path: Path, bricks: list[str], groups: str) -> Model:
 
 def test_reject_same_part_hex_contact(tmp_path: Path) -> None:
     groups = "/GRNOD/PART/2\nslave\n1\n/SURF/PART/EXT/3\nmaster\n1"
-    with pytest.raises(ValueError, match="Contact 4.*M10 self-contact"):
+    with pytest.raises(ValueError, match="Self-contact requires tri3 or shell4"):
         _read_hex_contact(tmp_path, ["1 1 2 3 4 5 6 7 8"], groups)
 
 
@@ -223,7 +227,7 @@ def test_reject_same_part_hex_contact(tmp_path: Path) -> None:
 def test_reject_slave_on_either_parent_of_explicit_shared_face(tmp_path: Path, reverse: bool) -> None:
     bricks = ["1 1 2 3 4 5 6 7 8", "2 5 6 7 8 9 10 11 12"]
     groups = "/GRNOD/NODE/2\nslave\n1\n/SURF/SEG/3\nshared face\n1 5 6 7 8"
-    with pytest.raises(ValueError, match="Contact 4.*M10 self-contact"):
+    with pytest.raises(ValueError, match="Contact 4.*slave nodes overlap"):
         _read_hex_contact(tmp_path, bricks[::-1] if reverse else bricks, groups)
 
 

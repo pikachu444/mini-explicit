@@ -34,7 +34,7 @@ class PenaltyContactHandler:
             wp.array(initial_count[spec.slave_nodes], dtype=wp.int32, device=x.device)
             if spec.delete_segments_on_fail else None
         )
-        self._kernel = get_penalty_kernel(prec, spec.penalty_law, spec.friction_form)
+        self._kernel = get_penalty_kernel(prec, spec.penalty_law, spec.friction_form, spec.self_contact)
         rows = len(spec.slave_nodes) if spec.friction_form == "incremental" else 0
         self.slot_seg_id = wp.full((rows, 4), -1, dtype=wp.int32, device=x.device)
         self.slot_side = wp.zeros((rows, 4), dtype=wp.int32, device=x.device)
@@ -42,7 +42,7 @@ class PenaltyContactHandler:
 
     def apply(
         self, cycle: int, time: float, dt_old: float, dt12: float, horizon: wp.array, deleted: bool,
-        x: wp.array, v: wp.array, mass: wp.array, status: wp.array, total: wp.array,
+        x: wp.array, v: wp.array, mass: wp.array, status: wp.array,
         normal: wp.array, friction: wp.array, nodal_k: wp.array, dt_min: wp.array,
         node_elem_count: wp.array, nodal_kc: wp.array,
         start: wp.array, predicted: wp.array, bc_mask: wp.array,
@@ -51,9 +51,10 @@ class PenaltyContactHandler:
         spec = self.spec
         surf = self.surface
         if deleted and self.initial_count is not None:
+            surf.sync_owners()
             wp.launch(
                 detach_slaves, dim=len(self.slave_nodes), device=x.device,
-                inputs=[self.slave_nodes, self.initial_count, node_elem_count,
+                inputs=[self.slave_nodes, self.initial_count, node_elem_count, surf.seg_active,
                         self.slot_seg_id, self.slot_side, self.slot_ft],
             )
         if time < spec.t_start or time > spec.t_stop or (sweep and time == spec.t_stop):
@@ -77,10 +78,11 @@ class PenaltyContactHandler:
         wp.launch(
             self._kernel, dim=len(self.slave_nodes), device=x.device,
             inputs=[
-                surf.bvh.id, surf.reference_node, surf.conn, surf.seg_active, surf.gap,
+                surf.bvh.id, surf.reference_node, surf.conn, surf.seg_active,
+                surf.excluded_csr_indptr, surf.excluded_csr_indices, surf.gap,
                 surf.stiffness, self.slave_nodes, x, v, mass, status, wp.float64(dt_old), wp.float64(dt12),
                 scalar(spec.vis_n), scalar(spec.vis_t), scalar(spec.friction_coeff),
-                self.slot_seg_id, self.slot_ft, self.slot_side, total, normal, friction,
+                self.slot_seg_id, self.slot_ft, self.slot_side, normal, friction,
                 nodal_k, dt_min, horizon, scalar(2.0 if spec.stiffness is None else 1.0),
                 nodal_kc, start, predicted, bc_mask, phases, prior_n, prior_t, sweep, self.deactivations, wall_bounds,
                 time == spec.t_stop,

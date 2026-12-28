@@ -157,3 +157,52 @@ def test_live_fiber_factors(device, prec, hardening):
     actual = out.numpy()[0]
     print(f"[live fibers {device}/{prec} B={hardening}] measured={actual} expected={expected}")
     np.testing.assert_allclose(actual, expected, rtol=1e-9 if prec == "float64" else 2e-4)
+
+def test_plane_stress_iterates_past_return_map_switch(device):
+    """Replay one fiber at 857.84 us in the matched closed-tube impact.
+
+    On opposite sides of the root, the inner J2 solve takes two or three
+    Newton steps. Eight outer secants left |sigma_zz| above its limit.
+    """
+    from miniexp.elements._shell_common import make_plane_stress_evaluator
+    from miniexp.precision import get_precision
+
+    material = JohnsonCookMaterial(1, "steel", 7800., E=210e9, nu=.3, A=250e6, B=450e6, n=.5)
+    prec = get_precision("float64")
+    spec, update, _ = make_material_dispatch(material.law_type, prec)
+    evaluate = make_plane_stress_evaluator(spec, update, prec)
+    Params = spec.param_struct
+    ep = .003433658949489229
+    old = np.array([[-37769878.373259708, -141618549.51580626, 3707760.3740999498],
+                    [-141618549.51580626, -139868463.60955465, 12438097.943852974],
+                    [3707760.3740999498, 12438097.943852974, -5.1967799663543701e-5]])
+    rates = [12.321429435663763, -20.148435828783157, -24.733892753488671,
+             -1.4762945199568926, 1.6569529980762323]
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def probe(
+        mp: Params, stress: wp.array(dtype=wp.mat33d), state: wp.array2d(dtype=wp.float64),
+        rate: wp.array(dtype=wp.float64), af: wp.array(dtype=wp.float64), ok: wp.array(dtype=wp.int32),
+    ):
+        saved = wp.vec3d(state[0, 0], state[0, 1], state[0, 2])
+        result, work, status = evaluate(
+            stress[0], rate[0], rate[1], rate[2], rate[3], rate[4], wp.float64(8.e-8),
+            mp.G, mp, state, 0, af, ok, saved,
+        )
+        stress[0] = result
+        ok[0] = status
+
+    stress = wp.array(old[None], dtype=wp.mat33d, device=device)
+    state = wp.array([[ep, 0., 0.]], dtype=wp.float64, device=device)
+    ok = wp.zeros(1, dtype=wp.int32, device=device)
+    wp.launch(probe, dim=1, device=device, inputs=[
+        spec.pack_params(material), stress, state, wp.array(rates, dtype=wp.float64, device=device),
+        wp.zeros(1, dtype=wp.float64, device=device), ok,
+    ])
+    assert ok.numpy()[0] == 1
+    sig = stress.numpy()[0]
+    assert abs(sig[2, 2]) <= 1e-11 * np.linalg.norm(sig)
+    plastic = state.numpy()[0, 0]
+    assert plastic > ep
+    dev = sig - np.trace(sig) / 3 * np.eye(3)
+    assert np.sqrt(1.5 * np.sum(dev**2)) == pytest.approx(250e6 + 450e6*np.sqrt(plastic), rel=2e-10)

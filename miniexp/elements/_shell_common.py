@@ -68,6 +68,7 @@ def _get_prop_struct(prec: Precision, oriented: bool = False) -> Any:
         hf: f_t
         hr: f_t
         vol_min_ratio: f_t
+        dm: f_t
 
     return Shell4PropParams
 
@@ -231,7 +232,7 @@ def make_gauss_pt(prec: Precision):
     return gauss_pt
 
 
-def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
+def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision, *, rate_update=None):
     f_t, mat33_t = prec.wp_float, prec.wp_mat33
     MatParams = mat_spec.param_struct
     n_state = mat_spec.n_state
@@ -242,6 +243,22 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
     sep_tol = 1.0e-12 if double else 1.0e-5
     denom_tol = 1.0e-20 if double else 1.0e-6
     perturb = 1.0e-3 if double else 0.05
+    # The nested return map may take different Newton paths on opposite
+    # sides of yield. Allow up to one secant evaluation per significand bit
+    # while the rate still moves. Keep the stress acceptance test unchanged.
+    max_secant = 53 if double else 24
+    use_section_rate = rate_update is not None
+
+    @wp.func
+    def trial(
+        sig: mat33_t, D: mat33_t, dt: f_t, mat: MatParams,
+        state: wp.array2d(dtype=f_t), ip: wp.int32, af: wp.array(dtype=f_t),
+        ai: wp.array(dtype=wp.int32), section_rate: f_t,
+    ):
+        if wp.static(use_section_rate):
+            return rate_update(sig, D, dt, mat, state, ip, af, ai, section_rate)
+        else:
+            return call_mat_update(sig, D, mat33_t(), wp.identity(n=3, dtype=f_t), dt, mat, state, ip, af, ai)
 
     @wp.func
     def eval_plane_stress_ip(
@@ -259,10 +276,9 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
         aux_f: wp.array(dtype=f_t),
         aux_i: wp.array(dtype=wp.int32),
         old_st: State,
+        section_rate: f_t = f_t(0.0),
     ) -> tuple[mat33_t, f_t, wp.int32]:
         """Solve sigma_zz = 0 via scale-invariant secant with local state backup/restore."""
-        eye = wp.identity(n=3, dtype=f_t)
-        zero_m = mat33_t(f_t(0.0))
         # Scale stress and strain-rate tolerances by material modulus / active D norm (unit-invariant).
         stress_floor = wp.float64(1.0e-6) * wp.max(wp.float64(g_ref), wp.float64(1.0e-30))
         d_norm = wp.abs(d_xx) + wp.abs(d_yy) + wp.abs(d_xy) + wp.abs(d_xz) + wp.abs(d_yz)
@@ -281,7 +297,7 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
             d_xy, d_yy, d_yz,
             d_xz, d_yz, d_zz_0,
         )
-        sig0, ie0, ok0 = call_mat_update(sig_old, D0, zero_m, eye, dt, mat_p, state, ip, aux_f, aux_i)
+        sig0, ie0, ok0 = trial(sig_old, D0, dt, mat_p, state, ip, aux_f, aux_i, section_rate)
         if ok0 == 0 or not (wp.isfinite(sig0) and wp.isfinite(ie0)):
             return sig_old, f_t(0.0), wp.int32(0)
 
@@ -305,7 +321,7 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
             d_xy, d_yy, d_yz,
             d_xz, d_yz, d_zz_1,
         )
-        sig1, ie1, ok1 = call_mat_update(sig_old, D1, zero_m, eye, dt, mat_p, state, ip, aux_f, aux_i)
+        sig1, ie1, ok1 = trial(sig_old, D1, dt, mat_p, state, ip, aux_f, aux_i, section_rate)
         if ok1 == 0 or not (wp.isfinite(sig1) and wp.isfinite(ie1)):
             return sig_old, f_t(0.0), wp.int32(0)
 
@@ -316,7 +332,7 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
 
         # Secant iterations (linear elastic converges in 1 iteration to machine precision)
         retried = wp.int32(0)
-        for _it in range(8):
+        for _it in range(wp.static(max_secant)):
             denom = wp.float64(r1) - wp.float64(r0)
             if wp.abs(denom) <= wp.float64(denom_tol) * wp.max(scale0, scale1):
                 if retried != 0:
@@ -325,7 +341,7 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
                 d_zz_2 = d_zz_1 + f_t(0.1) * rate_scale
             else:
                 d_zz_2 = d_zz_1 - f_t(wp.float64(r1) / denom) * (d_zz_1 - d_zz_0)
-            if not wp.isfinite(d_zz_2):
+            if not wp.isfinite(d_zz_2) or d_zz_2 == d_zz_1:
                 break
             for c in range(wp.static(n_state)):
                 state[ip, c] = old_st[c]
@@ -334,7 +350,7 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision):
                 d_xy, d_yy, d_yz,
                 d_xz, d_yz, d_zz_2,
             )
-            sig2, ie2, ok2 = call_mat_update(sig_old, D2, zero_m, eye, dt, mat_p, state, ip, aux_f, aux_i)
+            sig2, ie2, ok2 = trial(sig_old, D2, dt, mat_p, state, ip, aux_f, aux_i, section_rate)
             if ok2 == 0 or not (wp.isfinite(sig2) and wp.isfinite(ie2)):
                 return sig_old, f_t(0.0), wp.int32(0)
             d_zz_0 = d_zz_1

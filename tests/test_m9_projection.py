@@ -30,9 +30,9 @@ def _probe(prec: Precision) -> Any:
     ):
         i = wp.tid()
         r, n, w = project(x[i, 0], x[i, 1], x[i, 2], x[i, 3], x[i, 4], count[i])
-        delta[i] = r
-        normal[i] = n
-        weights[i] = w
+        delta[i] = V(r)
+        normal[i] = V(n)
+        weights[i] = W(w)
 
     return probe
 

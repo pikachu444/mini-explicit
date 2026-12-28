@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import ast
-from collections import Counter
+from collections import defaultdict
 from dataclasses import replace
 from graphlib import TopologicalSorter
 import importlib.util
@@ -54,27 +54,35 @@ def _imports_in_file(path: Path, *, runtime_only: bool = False) -> List[str]:
 
 def _imports_in_tree(tree: ast.Module, package: str, *, runtime_only: bool) -> List[str]:
     if runtime_only:
+        symbols, writes = _lexical_bindings(tree)
         flags, modules = set(), set()
+        modified_modules = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "typing":
-                flags.update(a.asname or a.name for a in node.names if a.name == "TYPE_CHECKING")
+                flags.update(symbols[a] for a in node.names if a.name == "TYPE_CHECKING")
             if isinstance(node, ast.Import):
-                modules.update(a.asname or a.name for a in node.names if a.name == "typing")
+                modules.update(symbols[a] for a in node.names if a.name == "typing")
+            if (isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING"
+                    and not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name)):
+                modified_modules.add(symbols[node.value])
+        # Only an unambiguous import proves that the guarded branch cannot execute.
+        flags = {key for key in flags if len(writes[key]) == 1}
+        modules = {key for key in modules - modified_modules if len(writes[key]) == 1}
         for node in ast.walk(tree):
             if not isinstance(node, ast.If):
                 continue
             test = node.test
-            if ((isinstance(test, ast.Name) and test.id in flags)
+            if ((isinstance(test, ast.Name) and symbols[test] in flags)
                     or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-                        and isinstance(test.value, ast.Name) and test.value.id in modules)):
+                        and isinstance(test.value, ast.Name) and symbols[test.value] in modules)):
                 node.body.clear()  # The else branch is still a runtime dependency.
     return [module for _, module in _import_edges(tree, package)]
 
 
 def _import_edges(tree: ast.Module, package: str) -> Iterator[tuple[ast.AST, str]]:
     """Keep the import site for checks that depend on where a dependency is loaded."""
-    strings = _constant_strings(tree)
-    loaders = _aliases(tree, {"import_module", "__import__"}, direct=True, constants=strings)
+    refs = _References(tree)
+    loaders = refs.aliases({"import_module", "__import__"}, direct=True)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -83,26 +91,30 @@ def _import_edges(tree: ast.Module, package: str) -> Iterator[tuple[ast.AST, str
             module = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
             for alias in node.names:
                 yield node, f"{module}.{alias.name}"
-        elif isinstance(node, ast.Call) and _referenced_name(node.func, strings) in loaders:
+        elif isinstance(node, ast.Call) and refs.key(node.func) in loaders:
             target = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg == "name"), None
             )
             # Internal edges must be explicit, including lazy imports inside functions.
-            module = _string_value(target, strings)
+            module = _string_value(target, refs.strings)
             assert module and module.split(".")[0] not in {"", "miniexp"}, (
                 f"{package}:{node.lineno} dynamic import {ast.unparse(node)}"
             )
             yield node, module
 
 
-def _public_subclasses(base: type) -> set[type]:
-    """Private intermediate classes may have public descendants."""
+def _subclasses(base: type) -> set[type]:
+    """Concrete coupling is forbidden even when the class is private."""
     classes = set()
     for cls in base.__subclasses__():
-        if not cls.__name__.startswith("_"):
-            classes.add(cls)
-        classes.update(_public_subclasses(cls))
+        classes.add(cls)
+        classes.update(_subclasses(cls))
     return classes
+
+
+def _public_subclasses(base: type) -> set[type]:
+    """Registry coverage only applies to public classes, including indirect descendants."""
+    return {cls for cls in _subclasses(base) if not cls.__name__.startswith("_")}
 
 
 def _without_docstrings(path: Path) -> ast.Module:
@@ -114,7 +126,7 @@ def _without_docstrings(path: Path) -> ast.Module:
     return tree
 
 
-def _referenced_name(node: ast.AST, constants: dict[str, str] | None = None) -> str | None:
+def _referenced_name(node: ast.AST, constants: dict[ast.Name, str] | None = None) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
@@ -123,172 +135,284 @@ def _referenced_name(node: ast.AST, constants: dict[str, str] | None = None) -> 
         return node.name.rsplit(".", 1)[-1]
     if isinstance(node, ast.Call) and _referenced_name(node.func) == "getattr" and len(node.args) >= 2:
         return _string_value(node.args[1], constants or {})
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"get", "__getitem__"} and node.args):
+        return _string_value(node.args[0], constants or {})
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        return _string_value(node.slice, constants or {})
     return None
 
 
-def _bindings(target: ast.expr, value: ast.expr) -> Iterator[tuple[str, ast.expr]]:
+def _bindings(target: ast.expr, value: ast.expr) -> Iterator[tuple[ast.Name, ast.expr]]:
     if isinstance(target, ast.Name):
-        yield target.id, value
+        yield target, value
     elif (isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List))
           and len(target.elts) == len(value.elts)):
         for left, right in zip(target.elts, value.elts, strict=True):
             yield from _bindings(left, right)
 
 
-def _assignments(tree: ast.Module) -> Iterator[tuple[str, ast.expr]]:
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                yield from _bindings(target, node.value)
-
-
-def _string_value(node: ast.expr | None, strings: dict[str, str]) -> str | None:
+def _string_value(node: ast.expr | None, strings: dict[ast.Name, str]) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
-    return strings.get(node.id) if isinstance(node, ast.Name) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _string_value(node.left, strings), _string_value(node.right, strings)
+        return left + right if left is not None and right is not None else None
+    return strings.get(node) if isinstance(node, ast.Name) else None
 
 
-def _constant_strings(tree: ast.Module) -> dict[str, str]:
-    strings: dict[str, str] = {}
-    assignments = list(_assignments(tree))
-    # A first assignment is not proof of the runtime value after a rebind.
-    writes = Counter(n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
-    while True:
-        before = len(strings)
-        for name, value in assignments:
-            literal = _string_value(value, strings)
-            if literal is not None and writes[name] == 1:
-                strings.setdefault(name, literal)
-        if len(strings) == before:
-            return strings
+_Symbol = str | tuple[ast.AST, str]
 
 
-def _aliases(
-    tree: ast.Module, names: set[str], *, strings: bool = False, direct: bool = False,
-    constants: dict[str, str] | None = None,
-) -> set[str]:
-    """Resolve simple assignments, including collections and destructuring, to a fixed point."""
-    aliases = names.copy()
-    bindings = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.alias) and node.asname and _referenced_name(node) in names:
-            aliases.add(node.asname)
-        elif isinstance(node, ast.MatchClass):
-            for field, pattern in zip(node.kwd_attrs, node.kwd_patterns, strict=True):
-                if isinstance(pattern, ast.MatchAs) and pattern.name:
-                    bindings.append((pattern.name, {field}))
-    for name, value in _assignments(tree):
-        if strings and _has_string(value):
-            aliases.add(name)
-        refs = (value,) if direct else ast.walk(value)
-        bindings.append((name, {_referenced_name(ref, constants) for ref in refs}))
-    while True:
-        before = len(aliases)
-        for name, refs in bindings:
-            if refs & aliases:
-                aliases.add(name)
-        if len(aliases) == before:
-            return aliases
+def _lexical_bindings(tree: ast.Module) -> tuple[
+    dict[ast.AST, _Symbol], dict[_Symbol, list[ast.expr | None]],
+]:
+    """Associate each load with writes in the nearest binding scope, including closure captures."""
+    symbols: dict[ast.AST, _Symbol] = {}
+    writes: dict[_Symbol, list[ast.expr | None]] = defaultdict(list)
+    reads: dict[ast.Name, tuple[ast.AST, ...]] = {}
+    values: dict[ast.Name, ast.expr] = {}
+
+    def visit(node: ast.AST, parents: tuple[ast.AST, ...]) -> None:
+        scope = parents[-1]
+
+        def bind(name: str, target: ast.AST, value: ast.expr | None = None) -> None:
+            symbols[target] = scope, name
+            writes[scope, name].append(value)
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if not isinstance(node, ast.Lambda):
+                bind(node.name, node)
+            # Methods capture enclosing functions, never the class namespace.
+            inner = (*(p for p in parents if not isinstance(p, ast.ClassDef)), node)
+            # Decorators and defaults are evaluated in the defining scope.
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.arguments):
+                    for arg in ast.iter_child_nodes(child):
+                        visit(arg, inner if isinstance(arg, ast.arg) else parents)
+                else:
+                    body = child is node.body if isinstance(node, ast.Lambda) else isinstance(child, ast.stmt)
+                    visit(child, inner if body else parents)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Only the first iterator is evaluated outside the comprehension.
+            # As with methods, the comprehension body cannot capture class attributes.
+            inner = (*(p for p in parents if not isinstance(p, ast.ClassDef)), node)
+            for generator in node.generators:
+                if isinstance(generator.target, ast.Name) and isinstance(generator.iter, (ast.List, ast.Tuple, ast.Set)):
+                    # Each literal element can flow to this comprehension-local target.
+                    for item in generator.iter.elts:
+                        writes[node, generator.target.id].append(item)
+            for child in ast.iter_child_nodes(node):
+                if child is node.generators[0]:
+                    for part in ast.iter_child_nodes(child):
+                        visit(part, parents if part is child.iter else inner)
+                else:
+                    visit(child, inner)
+            return
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                values.update(_bindings(target, node.value))
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                reads[node] = parents
+            else:
+                bind(node.id, node, values.get(node))
+        elif isinstance(node, ast.arg):
+            bind(node.arg, node)
+        elif isinstance(node, ast.alias):
+            bind(node.asname or node.name.split(".")[0], node)
+        elif isinstance(node, ast.MatchAs) and node.name:
+            bind(node.name, node)
+        for child in ast.iter_child_nodes(node):
+            visit(child, parents)
+
+    visit(tree, (tree,))
+    for node, parents in reads.items():
+        symbols[node] = next(
+            ((p, node.id) for p in reversed(parents) if (p, node.id) in writes), node.id
+        )
+    return symbols, writes
+
+
+class _References:
+    """Share lexical identity and member lookup across the import, dispatch and Warp checks."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.symbols, self.writes = _lexical_bindings(tree)
+        self.assignments = [
+            (key, value) for key, values in self.writes.items() for value in values if value is not None
+        ]
+        self.strings: dict[ast.Name, str] = {}
+        # A first assignment is not proof of the runtime value after a rebind.
+        while True:
+            before = len(self.strings)
+            for node, key in self.symbols.items():
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    values = self.writes.get(key, [])
+                    if len(values) == 1 and (literal := _string_value(values[0], self.strings)) is not None:
+                        self.strings[node] = literal
+            if len(self.strings) == before:
+                break
+        self.imports = {
+            key: _referenced_name(node) for node, key in self.symbols.items() if isinstance(node, ast.alias)
+        }
+        self.captures = {
+            self.symbols[pattern]: field
+            for node in ast.walk(tree) if isinstance(node, ast.MatchClass)
+            for field, pattern in zip(node.kwd_attrs, node.kwd_patterns, strict=True)
+            if isinstance(pattern, ast.MatchAs) and pattern.name
+        }
+        self.getters: set[_Symbol] = {"getattr"}
+        self.getters = self.aliases(self.getters, direct=True)
+
+    def origins(self, expr: ast.expr, seen: frozenset[_Symbol] = frozenset()) -> Iterator[ast.expr]:
+        """Follow bound methods and other direct aliases without following cycles."""
+        if isinstance(expr, ast.Name):
+            key = self.symbols[expr]
+            if key in seen:
+                return
+            for value in self.writes.get(key, ()):
+                if value is not None:
+                    yield from self.origins(value, seen | {key})
+        else:
+            yield expr
+
+    def tables(self, func: ast.expr) -> Iterator[ast.expr]:
+        for method in self.origins(func):
+            if isinstance(method, ast.Attribute) and method.attr in {"get", "__getitem__"}:
+                yield method.value
+
+    def members(self, node: ast.AST) -> Iterator[tuple[ast.expr, str]]:
+        if isinstance(node, ast.Attribute):
+            yield node.value, node.attr
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            if (name := _string_value(node.slice, self.strings)) is not None:
+                yield node.value, name
+        elif isinstance(node, ast.Call) and node.args:
+            if len(node.args) >= 2 and self.key(node.func) in self.getters:
+                if (name := _string_value(node.args[1], self.strings)) is not None:
+                    yield node.args[0], name
+            elif (name := _string_value(node.args[0], self.strings)) is not None:
+                for table in self.tables(node.func):
+                    yield table, name
+
+    def key(self, node: ast.AST) -> _Symbol | None:
+        if isinstance(node, ast.Name):
+            return self.symbols[node]
+        return next((name for _, name in self.members(node)), None)
+
+    def aliases(self, names: set[_Symbol], *, strings: bool = False, direct: bool = False) -> set[_Symbol]:
+        """Propagate aliases by binding, so unrelated functions may reuse local names."""
+        aliases = names.copy()
+        aliases.update(key for key, name in self.imports.items() if name in names)
+        aliases.update(key for key, name in self.captures.items() if name in names)
+        bindings = []
+        for key, value in self.assignments:
+            if strings and _has_string(value):
+                aliases.add(key)
+            refs = (value,) if direct else ast.walk(value)
+            bindings.append((key, {self.key(ref) for ref in refs}))
+        while True:
+            before = len(aliases)
+            for key, refs in bindings:
+                if refs & aliases:
+                    aliases.add(key)
+            if len(aliases) == before:
+                return aliases
+
+    def references(self, node: ast.AST, names: set[_Symbol]) -> bool:
+        return any(self.key(n) in names for n in ast.walk(node))
 
 
 def _has_string(node: ast.AST) -> bool:
     return any(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in ast.walk(node))
 
 
-def _references(node: ast.AST, names: set[str]) -> bool:
-    return any(_referenced_name(n) in names for n in ast.walk(node))
-
-
 def _check_class_dispatch(tree: ast.Module, names: set[str], path: Path) -> None:
-    checks = _aliases(tree, {"isinstance"})
-    classes = _aliases(tree, names)
+    refs = _References(tree)
+    checks = refs.aliases({"isinstance"})
+    classes = refs.aliases(names)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _referenced_name(node.func) in checks and len(node.args) == 2:
-            assert not _references(node.args[1], classes), f"{path}:{node.lineno} {ast.unparse(node)}"
+        if isinstance(node, ast.Call) and refs.key(node.func) in checks and len(node.args) == 2:
+            assert not refs.references(node.args[1], classes), f"{path}:{node.lineno} {ast.unparse(node)}"
 
 
 def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     fields = {"law_type", "fail_type", "failure_type", "prop_type"}
-    ids = _aliases(tree, fields)
-    property_ids = _aliases(tree, {"prop_type"})
-    literals = _aliases(tree, set(), strings=True)
-    constructors = _aliases(tree, {"dict"}, direct=True)
+    refs = _References(tree)
+    strings = refs.strings
+
+    def identifiers(names: set[str]) -> set[_Symbol]:
+        # A local named law_type is still an ID even when its producer is opaque.
+        keys: set[_Symbol] = set(names)
+        keys.update(key for key in refs.writes if isinstance(key, tuple) and key[1] in names)
+        return refs.aliases(keys)
+
+    ids = identifiers(fields)
+    property_ids = identifiers({"prop_type"})
+    literals = refs.aliases(set(), strings=True)
+    constructors = refs.aliases({"dict"}, direct=True)
+
+    def references_id(node: ast.AST, names: set[_Symbol] = ids) -> bool:
+        return refs.references(node, names)
 
     def string_keys(table: ast.expr, *, update: bool = False) -> bool:
         if isinstance(table, ast.Dict):
-            return any(_has_string(k) or _references(k, literals) for k in table.keys if k)
-        if isinstance(table, ast.Call) and (update or _referenced_name(table.func) in constructors):
+            return any(_has_string(k) or refs.references(k, literals) for k in table.keys if k)
+        if isinstance(table, ast.Call) and (update or refs.key(table.func) in constructors):
             args = [*table.args, *(kw.value for kw in table.keywords if kw.arg is None)]
             return any(kw.arg is not None for kw in table.keywords) or any(
-                _has_string(arg) or _references(arg, literals) for arg in args
+                _has_string(arg) or refs.references(arg, literals) for arg in args
             )
         return False
 
-    assignments = list(_assignments(tree))
-    keyed = {name for name, value in assignments if string_keys(value)}
-    strings = _constant_strings(tree)
+    keyed = {name for name, value in refs.assignments if string_keys(value)}
     for node in ast.walk(tree):
         name = None
         if (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
                 and (_has_string(node.slice) or _string_value(node.slice, strings) is not None)):
-            name = _referenced_name(node.value)
+            name = refs.key(node.value)
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
               and node.func.attr == "update" and string_keys(node, update=True)):
-            name = _referenced_name(node.func.value)
+            name = refs.key(node.func.value)
         elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr) and string_keys(node.value):
-            name = _referenced_name(node.target)
+            name = refs.key(node.target)
         if name:
             keyed.add(name)
-    maps = _aliases(tree, keyed)
-
-    def lookup_table(expr: ast.expr) -> ast.expr | None:
-        if isinstance(expr, ast.Attribute) and expr.attr in {"get", "__getitem__"}:
-            return expr.value
-        return None
-
-    bound = [(name, table) for name, value in assignments if (table := lookup_table(value)) is not None]
-    methods = _aliases(tree, {name for name, _ in bound}, direct=True)
-    keyed_methods = _aliases(tree, {
-        name for name, table in bound if string_keys(table) or _references(table, maps)
-    }, direct=True)
+    maps = refs.aliases(keyed)
 
     def dispatch(table: ast.expr, key: ast.expr) -> bool:
-        return _references(key, property_ids) or (
-            (string_keys(table) or _references(table, maps)) and _references(key, ids)
+        return references_id(key, property_ids) or (
+            (string_keys(table) or refs.references(table, maps)) and references_id(key)
         )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Subscript) and dispatch(node.value, node.slice):
             raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
         if isinstance(node, ast.Call):
-            table = lookup_table(node.func)
-            if node.args and (
-                (table is not None and dispatch(table, node.args[0]))
-                or (_referenced_name(node.func) in methods and _references(node.args[0], property_ids))
-                or (_referenced_name(node.func) in keyed_methods and _references(node.args[0], ids))
-            ):
+            if node.args and any(dispatch(table, node.args[0]) for table in refs.tables(node.func)):
                 raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
-            if _referenced_name(node.func) == "getattr" and len(node.args) >= 2:
+            if refs.key(node.func) in refs.getters and len(node.args) >= 2:
                 key = node.args[1]
-                if _references(key, ids) or (isinstance(key, ast.Constant) and key.value in fields):
+                if references_id(key) or _string_value(key, strings) in fields:
                     raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
             if (isinstance(node.func, ast.Attribute) and node.func.attr in {"startswith", "endswith"}
-                    and _references(node, ids)):
+                    and references_id(node)):
                 raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
         elif isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
             for left, right in zip(operands, operands[1:]):
                 for key, other in ((left, right), (right, left)):
-                    if _references(key, ids):
-                        assert not (_has_string(other) or _references(other, literals)), (
+                    if references_id(key):
+                        assert not (_has_string(other) or refs.references(other, literals)), (
                             f"{path}:{node.lineno} {ast.unparse(node)}"
                         )
         elif isinstance(node, ast.MatchClass):
             for field, pattern in zip(node.kwd_attrs, node.kwd_patterns, strict=True):
                 if field in fields:
                     assert not _has_string(pattern), f"{path}:{node.lineno} literal case for {field}"
-        elif isinstance(node, ast.Match) and _references(node.subject, ids):
+        elif isinstance(node, ast.Match) and references_id(node.subject):
             for case in node.cases:
                 for pattern in ast.walk(case.pattern):
                     if isinstance(pattern, ast.MatchValue):
@@ -298,6 +422,31 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
 @pytest.mark.host
 @pytest.mark.parametrize("source", [
     'kind = block.failure_type\nif kind == "none": pass',
+    'law_type = read_material_id()\nif law_type == "elastic": pass',
+    'FIELD = "failure_type"\nif getattr(block, FIELD) == "none": pass',
+    'from builtins import getattr as read\nif read(block, "failure_type") == "none": pass',
+    'import builtins as b\nread = b.getattr\nfetch = read\nfetch(dispatch, block.law_type)',
+    'if vars(block).get("failure_type") == "none": pass',
+    'kind = block.__dict__.get("failure_type", None)\nif kind == "none": pass',
+    'if getattr(mat, "law_" + "type") == "law01_" + "elastic": pass',
+    'any(k == "future" for k in (mat.law_type,))',
+    'read = block.__dict__.get\nif read("failure_type") == "none": pass',
+    'read = vars(block).__getitem__\nfetch = read\nkind = fetch("law_type")\nif kind == "elastic": pass',
+    'FIELD = "failure_type"\nclass C:\n    FIELD = "label"\n'
+    '    bad = [block.__dict__.get(FIELD) == "none" for block in blocks]',
+    'FIELD = "label"\nclass C:\n    FIELD = "failure_type"\n'
+    '    bad = [x for x in (vars(block)[FIELD] == "none",)]',
+    'FIELD = "law_type"\ndef other(): FIELD = "label"\nif vars(block)[FIELD] == "elastic": pass',
+    'def other(): FIELD = "label"\ndef check():\n    FIELD = "failure_type"\n'
+    '    kind = vars(block).get(FIELD)\n    if kind == "none": pass',
+    'FIELD = "label"\ndef outer():\n    FIELD = "law_type"\n    def inner():\n'
+    '        key = FIELD\n        if vars(block)[key] == "elastic": pass',
+    'FIELD = "failure_type"\nclass C:\n    FIELD = "label"\n    def check(self):\n'
+    '        if vars(block)[FIELD] == "none": pass',
+    'FIELD = "failure_type"\nlabels = [FIELD for FIELD in labels]\nif vars(block)[FIELD] == "none": pass',
+    'if vars(block)["failure_type"] == "none": pass',
+    'FIELD = "law_type"\nkind = vars(block)[FIELD]\nif kind == "elastic": pass',
+    'FIELD = "failure_type"\n{"none": fn}.get(block.__dict__[FIELD])',
     'if (kind := block.failure_type) and kind == "none": pass',
     'mapping = dict(none=fn)\nmapping.get(block.failure_type)',
     'make = dict\ntable = make(law01_elastic=cb)\ntable.get(mat.law_type)',
@@ -338,9 +487,30 @@ def test_id_dispatch_mutations(source: str) -> None:
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("source", [
+    'def first(block): kind = block.failure_type\ndef other(kind): return kind == "label"',
+    'def first(): tag = "none"\ndef other(tag): return block.failure_type == tag',
+    'def first(): table = {"none": fn}\ndef other(table): return table.get(block.failure_type)',
+    'def first(): read = block.__dict__.get\ndef other(read): return read("failure_type") == "none"',
+    'def first(): read = getattr\ndef other(read): return read(block, "failure_type")',
+    'FIELD = "label"\nclass C:\n    FIELD = "failure_type"\n'
+    '    ok = [vars(block)[FIELD] == "none" for block in blocks]',
+    'read = block.__dict__.get\nregistry[read("failure_type")]',
+])
+def test_dispatch_preserves_lexical_scope(source: str) -> None:
+    _check_id_dispatch(ast.parse(source), Path("solver.py"))
+
+
+@pytest.mark.host
 def test_id_dispatch_allows_registry_lookup() -> None:
     tree = ast.parse("mapping = dict(registry)\nlookup = mapping.get\nlookup(block.failure_type)")
     _check_id_dispatch(tree, Path("solver.py"))
+    _check_id_dispatch(ast.parse('registry[vars(block)["failure_type"]]'), Path("solver.py"))
+    _check_id_dispatch(ast.parse('registry.get(vars(block).get("failure_type"))'), Path("solver.py"))
+    _check_id_dispatch(ast.parse(
+        'FIELD = "failure_type"\ndef check():\n    FIELD = "label"\n'
+        '    if vars(block).get(FIELD) == "none": pass'
+    ), Path("solver.py"))
 
 
 @pytest.mark.host
@@ -352,6 +522,23 @@ def test_id_dispatch_allows_registry_lookup() -> None:
 def test_class_dispatch_mutations(source: str) -> None:
     with pytest.raises(AssertionError, match="materials.py"):
         _check_class_dispatch(ast.parse(source), {"ElasticMaterial", "HillMaterial"}, Path("model/materials.py"))
+
+
+@pytest.mark.host
+def test_private_subclass_dispatch_mutation() -> None:
+    class Base:
+        pass
+
+    class _PrivateLaw(Base):
+        pass
+
+    class PublicLaw(_PrivateLaw):
+        pass
+
+    assert _public_subclasses(Base) == {PublicLaw}
+    names = {cls.__name__ for cls in _subclasses(Base)}
+    with pytest.raises(AssertionError, match="_PrivateLaw"):
+        _check_class_dispatch(ast.parse("isinstance(mat, _PrivateLaw)"), names, Path("solver.py"))
 
 
 @pytest.mark.host
@@ -367,6 +554,20 @@ def test_type_checking_edges(statement: str, flag: str) -> None:
     assert edges == {"c"}
     graph = {"a": edges, "b": {"a"}, "c": set()}
     assert tuple(TopologicalSorter(graph).static_order()) == ("c", "a", "b")
+    source = f"def first():\n    {statement}\ndef other({flag.split('.')[0]}):\n    if {flag}:\n        import b"
+    assert "b" in _imports_in_tree(ast.parse(source), "pkg", runtime_only=True)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    "from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:",
+    "from typing import TYPE_CHECKING as TC\nif enabled: TC = True\nif TC:",
+    "import typing as tp\ntp = settings\nif tp.TYPE_CHECKING:",
+    "import typing as tp\ntp.TYPE_CHECKING = True\nif tp.TYPE_CHECKING:",
+])
+def test_rebound_type_checking_retains_runtime_import(source: str) -> None:
+    tree = ast.parse(f"{source}\n    import miniexp.solver")
+    assert "miniexp.solver" in _imports_in_tree(tree, "miniexp.model", runtime_only=True)
 
 
 @pytest.mark.host
@@ -376,6 +577,10 @@ def test_type_checking_edges(statement: str, flag: str) -> None:
     'from importlib import import_module as load\nload(name="miniexp.solver")',
     'import importlib\nload = importlib.import_module\nload("..solver", __package__)',
     'import importlib\nload = getattr(importlib, "import_module")\nload("miniexp.solver")',
+    'import importlib\nread = getattr\nread(importlib, "import_module")("miniexp.solver")',
+    'import importlib\nfrom builtins import getattr as read\n'
+    'load = read(importlib, "import_module")\nload("miniexp.solver")',
+    'import importlib\nread = importlib.__dict__.get\nread("import_module")("miniexp.solver")',
     'import importlib\nmethod = "import_module"\nload = getattr(importlib, method)\nload("miniexp.solver")',
     'import importlib\ntarget = "math"\ntarget = "miniexp.solver"\nimportlib.import_module(target)',
     'import importlib\ntarget = "math"\ntarget = choose()\nimportlib.import_module(target)',
@@ -390,6 +595,11 @@ def test_dynamic_internal_import_mutations(source: str) -> None:
 def test_dynamic_external_import_still_visible_to_layer_checks() -> None:
     tree = ast.parse('import importlib\nmodule = importlib.import_module("warp")')
     assert "warp" in _imports_in_tree(tree, "miniexp.model", runtime_only=True)
+    tree = ast.parse(
+        'import importlib\ndef first(): load = importlib.import_module\n'
+        'def other(load): return load("miniexp.solver")'
+    )
+    assert _imports_in_tree(tree, "miniexp.model", runtime_only=True) == ["importlib"]
 
 
 # OpenCourant hm_cfg_files/config/CFG/radioss2026/INTER/inter_type7.cfg
@@ -459,7 +669,7 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
     from miniexp.materials.failure import FAILURE_FACTORIES
 
     concrete_ids = set(MATERIAL_FACTORIES) | (set(FAILURE_FACTORIES) - {"none"})
-    classes = _public_subclasses(Material) | _public_subclasses(FailureModel)
+    classes = _subclasses(Material) | _subclasses(FailureModel)
     names = {cls.__name__ for cls in classes}
     root = REPO_ROOT / "miniexp"
     shared = _shared_layer_paths()
@@ -480,11 +690,18 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
             if path not in shared:
                 continue
             assert name not in forbidden, f"{where} references {name}"
-            if isinstance(node, ast.Constant) and node.value in forbidden:
-                pytest.fail(f"{where} hardcodes {node.value!r}")
+            if isinstance(node, ast.expr) and (literal := _string_value(node, {})) in forbidden:
+                pytest.fail(f"{where} hardcodes {literal!r}")
 
     path = root / "model/materials.py"
     _check_class_dispatch(_without_docstrings(path), names, path)
+
+
+@pytest.mark.host
+def test_concatenated_concrete_class_name() -> None:
+    tree = ast.parse('type(m).__name__ == "Elastic" + "Material"')
+    assert any(isinstance(n, ast.expr) and _string_value(n, {}) == "ElasticMaterial"
+               for n in ast.walk(tree))
 
 
 @pytest.mark.host
@@ -492,7 +709,7 @@ def test_shared_layers_no_concrete_property_coupling() -> None:
     """New sections must not require changes to orchestration or resource planning."""
     from miniexp.model import entities, properties
 
-    names = {cls.__name__ for cls in _public_subclasses(Property)}
+    names = {cls.__name__ for cls in _subclasses(Property)}
     for path in _shared_layer_paths():
         tree = _without_docstrings(path)
         _check_class_dispatch(tree, names, path)
@@ -825,48 +1042,60 @@ def _assert_forward_options(node: ast.expr, location: str) -> None:
         assert options.get(key) is False, f"{location} must set {key}=False"
 
 
-def _warp_names(tree: ast.Module) -> dict[str, str]:
-    """Resolve module and direct imports for both decorators and module options."""
-    names = {}
-    strings = _constant_strings(tree)
-    bindings = [
-        (name, ast.unparse(value)) for name, value in _assignments(tree)
-        if isinstance(value, (ast.Name, ast.Attribute))
-        or (isinstance(value, ast.Call) and _referenced_name(value.func) == "getattr")
-    ]
+def _warp_names(tree: ast.Module, refs: _References) -> dict[ast.expr, str]:
+    """Normalize member reads before interpreting calls as Warp registrations."""
+    modules: set[_Symbol] = set()
+    names: dict[_Symbol, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "warp":
-                    names[alias.asname or alias.name] = "warp"
+            modules.update(refs.symbols[a] for a in node.names if a.name == "warp")
         elif isinstance(node, ast.ImportFrom) and node.module == "warp":
-            for alias in node.names:
-                names[alias.asname or alias.name] = alias.name
-        elif (isinstance(node, ast.Call) and _referenced_name(node.func) == "getattr"
-              and len(node.args) >= 2):
-            member = _string_value(node.args[1], strings)
-            if member:
-                bindings.append((ast.unparse(node), f"{ast.unparse(node.args[0])}.{member}"))
+            names.update((refs.symbols[a], a.name) for a in node.names)
+    if not modules and not names:
+        return {}
+    modules = refs.aliases(modules, direct=True)
+    namespace = refs.aliases({"vars"}, direct=True)
+
+    def is_warp(base: ast.expr) -> bool:
+        if refs.key(base) in modules:
+            return True
+        for source in refs.origins(base):
+            if isinstance(source, ast.Attribute) and source.attr == "__dict__" and refs.key(source.value) in modules:
+                return True
+            if (isinstance(source, ast.Call) and refs.key(source.func) in namespace
+                    and len(source.args) == 1 and refs.key(source.args[0]) in modules):
+                return True
+        return False
+
+    reads = {}
+    for node in ast.walk(tree):
+        for base, member in refs.members(node):
+            if is_warp(base):
+                reads[node] = member
     while True:
         before = len(names)
-        for module, kind in list(names.items()):
-            if kind == "warp":
-                for key in ("kernel", "func", "struct", "set_module_options"):
-                    names[f"{module}.{key}"] = key
-        for name, value in bindings:
-            if value in names:
-                names.setdefault(name, names[value])
+        for key, value in refs.assignments:
+            name = reads.get(value) or names.get(refs.key(value))
+            if name:
+                names.setdefault(key, name)
         if len(names) == before:
-            return names
+            break
+    reads.update((node, names[key]) for node, key in refs.symbols.items()
+                 if isinstance(node, ast.Name) and key in names)
+    return reads
 
 
 @pytest.mark.host
 @pytest.mark.parametrize("statement, decorator, expected", [
+    ("import warp as wp", 'getattr(wp, "ker" + "nel")()', "kernel"),
     ("import warp as w", "w.kernel()", "kernel"),
     ("import warp as wp\nw = wp", "w.kernel()", "kernel"),
     ("import warp as wp\nw = wp\nk = w.kernel", "k()", "kernel"),
     ("import warp as wp\nk = wp.kernel", "k()", "kernel"),
     ('import warp as wp\nk = getattr(wp, "kernel")', "k()", "kernel"),
+    ('import warp as wp\nread = wp.__dict__.get\nk = read("kernel")', "k()", "kernel"),
+    ('import warp as wp\nmembers = vars(wp)\nf = members["func"]', "f", "func"),
+    ('import warp as wp\nfrom builtins import getattr as read\nk = read(wp, "kernel")', "k()", "kernel"),
     ('import warp as wp\nKEY = "func"\nf = getattr(wp, KEY)', "f", "func"),
     ('import warp as wp\nw = wp\ns = getattr(w, "struct")', "s", "struct"),
     ("from warp import func as f", "f", "func"),
@@ -875,36 +1104,76 @@ def _warp_names(tree: ast.Module) -> dict[str, str]:
 def test_warp_decorator_aliases(statement: str, decorator: str, expected: str) -> None:
     tree = ast.parse(f"{statement}\n@{decorator}\nclass Probe: pass")
     dec, = tree.body[-1].decorator_list
-    assert _warp_names(tree)[ast.unparse(dec.func if isinstance(dec, ast.Call) else dec)] == expected
+    names = _warp_names(tree, _References(tree))
+    assert names[dec.func if isinstance(dec, ast.Call) else dec] == expected
 
 
 def _check_warp_module(tree: ast.Module, rel: str) -> bool:
     """Validate Warp options and report whether this file defines Warp code."""
-    warp = _warp_names(tree)
-    partials = _aliases(tree, {"partial"}, direct=True)
+    refs = _References(tree)
+    strings = refs.strings
+    warp = _warp_names(tree, refs)
+    if not warp:
+        return False
+    partials = refs.aliases({"partial"}, direct=True)
 
-    def decorator_name(dec: ast.expr) -> str | None:
-        if isinstance(dec, ast.Call):
-            if _referenced_name(dec.func) in partials and dec.args:
-                return warp.get(ast.unparse(dec.args[0]))
-            return warp.get(ast.unparse(dec)) or warp.get(ast.unparse(dec.func))
-        return warp.get(ast.unparse(dec))
+    def is_partial(call: ast.Call) -> bool:
+        return bool(call.args) and refs.key(call.func) in partials
 
-    # A configured decorator keeps the options from its factory call at the
-    # assignment site. Check all possible bindings when an alias is reused.
-    configured: dict[str, list[ast.Call]] = {}
-    for target, value in _assignments(tree):
-        if isinstance(value, ast.Call) and decorator_name(value) in {"kernel", "func", "struct"}:
-            for alias in _aliases(tree, {target}, direct=True):
-                configured.setdefault(alias, []).append(value)
-    decorators = [
-        (node, dec, decorator_name(dec))
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        for use in node.decorator_list
-        for dec in configured.get(ast.unparse(use), [use])
-    ]
-    if not any(name in ("kernel", "func", "struct") for _, _, name in decorators):
+    def resolve(
+        expr: ast.expr, seen: frozenset[ast.expr] = frozenset(),
+    ) -> Iterator[tuple[str, dict[str, ast.expr]]]:
+        """Trace a registration back through factory calls, partials and their aliases."""
+        if expr in seen:
+            return
+        seen = seen | {expr}
+        if isinstance(expr, ast.Name):
+            values = refs.writes.get(refs.symbols[expr], ())
+            for value in values:
+                if value is not None:
+                    yield from resolve(value, seen)
+            # A conditional or later assignment cannot rule out a direct Warp import.
+            if refs.symbols[expr] not in refs.imports:
+                return
+        if isinstance(expr, ast.Call) and expr not in warp:
+            partial = is_partial(expr)
+            callee = expr.args[0] if partial else expr.func
+            for name, options in resolve(callee, seen):
+                # partial can bind the function argument itself for a later zero-arg call.
+                if len(expr.args) > int(partial):
+                    options["c" if name == "struct" else "f"] = expr.args[int(partial)]
+                # Later calls override options bound by earlier partials.
+                for kw in expr.keywords:
+                    if kw.arg is not None:
+                        options[kw.arg] = kw.value
+                    else:
+                        assert isinstance(kw.value, ast.Dict), f"{rel}:{expr.lineno} needs explicit options"
+                        for key, value in zip(kw.value.keys, kw.value.values, strict=True):
+                            assert isinstance(key, ast.Constant) and isinstance(key.value, str), rel
+                            options[key.value] = value
+                yield name, options
+            return
+        name = warp.get(expr)
+        if name in {"kernel", "func", "struct"}:
+            yield name, {}
+
+    def registrations() -> Iterator[tuple[bool, ast.expr, str, dict[str, ast.expr]]]:
+        module_calls = {
+            stmt.value for stmt in tree.body if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr))
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for use in node.decorator_list:
+                    for name, options in resolve(use):
+                        yield node in tree.body, use, name, options
+            elif isinstance(node, ast.Call) and not is_partial(node) and node not in warp:
+                # Attribute lookup and partial construction alone register nothing.
+                for name, options in resolve(node):
+                    if "f" in options or "c" in options:
+                        yield node in module_calls, node, name, options
+
+    decorators = list(registrations())
+    if not decorators:
         return False
     has_future_annotations = any(
         isinstance(node, ast.ImportFrom)
@@ -916,19 +1185,16 @@ def _check_warp_module(tree: ast.Module, rel: str) -> bool:
     calls = [
         node.value for node in tree.body
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-        and warp.get(ast.unparse(node.value.func)) == "set_module_options"
+        and warp.get(node.value.func) == "set_module_options"
     ]
     assert calls, f"{rel} must call wp.set_module_options at module scope"
     for call in calls:
         assert call.args, f"{rel} needs explicit module options"
         _assert_forward_options(call.args[0], rel)
-    strings = _constant_strings(tree)
-    for node, dec, name in decorators:
+    for at_module_scope, use, name, kw in decorators:
         if name != "kernel":
             continue
-        loc = f"{rel}:{dec.lineno}"
-        assert isinstance(dec, ast.Call), f"{loc} needs kernel options"
-        kw = {arg.arg: arg.value for arg in dec.keywords}
+        loc = f"{rel}:{use.lineno}"
         backward = kw.get("enable_backward")
         assert isinstance(backward, ast.Constant) and backward.value is False, loc
         module = kw.get("module")
@@ -936,7 +1202,7 @@ def _check_warp_module(tree: ast.Module, rel: str) -> bool:
         if module is not None:
             assert module_name is not None, f"{loc} needs a constant module name"
         unique = module_name == "unique"
-        if node not in tree.body:
+        if not at_module_scope:
             assert unique, f"{loc} must use a unique module for a kernel closure"
         if unique:
             assert "module_options" in kw, f"{loc} needs explicit unique module options"
@@ -960,6 +1226,8 @@ def test_warp_getattr_mutations(decorator: str) -> None:
 @pytest.mark.parametrize("assignment, decorator", [
     ("k = wp.kernel(enable_backward=False)", "k"),
     ("from functools import partial\nk = partial(wp.kernel, enable_backward=False)", "k"),
+    ("from functools import partial\nK = partial(wp.kernel, enable_backward=False)", "K()"),
+    ("import functools\nK = functools.partial(wp.kernel)\nalias = K", "alias(enable_backward=False)"),
     ("k = wp.kernel(enable_backward=False)\nconfigured = k", "configured"),
 ])
 def test_warp_configured_decorator_in_host_module(assignment: str, decorator: str) -> None:
@@ -970,6 +1238,100 @@ def test_warp_configured_decorator_in_host_module(assignment: str, decorator: st
     options = 'wp.set_module_options({"fuse_fp": False, "enable_backward": False})'
     # Even fully configured kernels must be visible to the host-only file check.
     assert _check_warp_module(ast.parse(f"{source}\n{options}"), rel)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    "def probe(): pass\nprobe = wp.kernel(probe)",
+    "def probe(): pass\nregister = wp.kernel\nprobe = register(f=probe)",
+    "from functools import partial\nK = partial(wp.kernel, enable_backward=False)\n"
+    "@K(enable_backward=True)\ndef probe(): pass",
+])
+def test_warp_registration_requires_kernel_options(source: str) -> None:
+    prefix = "import warp as wp\n"
+    with pytest.raises(AssertionError, match="set_module_options"):
+        _check_warp_module(ast.parse(prefix + source), "probe.py")
+    prefix += 'wp.set_module_options({"fuse_fp": False, "enable_backward": False})\n'
+    with pytest.raises(AssertionError, match="probe.py:"):
+        _check_warp_module(ast.parse(prefix + source), "probe.py")
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    "if cpu: decorate = lambda f: f\n@decorate\ndef probe(): pass",
+    "@decorate\ndef probe(): pass\ndecorate = None",
+])
+def test_rebound_warp_import_still_requires_options(source: str) -> None:
+    prefix = "from warp import kernel as decorate\n"
+    with pytest.raises(AssertionError, match="set_module_options"):
+        _check_warp_module(ast.parse(prefix + source), "probe.py")
+    prefix += 'import warp as wp\nwp.set_module_options({"fuse_fp": False, "enable_backward": False})\n'
+    with pytest.raises(AssertionError, match="probe.py:"):
+        _check_warp_module(ast.parse(prefix + source), "probe.py")
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("registration", [
+    "wp.kernel(enable_backward=False)(probe)",
+    'wp.__dict__.get("kernel")(enable_backward=False)(probe)',
+    'vars(wp)["kernel"](enable_backward=False)(probe)',
+    'partial(wp.__dict__["kernel"], enable_backward=False)(probe)',
+    "partial(wp.kernel, enable_backward=False)(probe)",
+    "partial(partial(wp.kernel, enable_backward=True), enable_backward=False)(probe)",
+    "partial(wp.kernel, enable_backward=True)(enable_backward=False)(probe)",
+    "partial(wp.kernel, enable_backward=True)(probe, enable_backward=False)",
+    "partial(wp.kernel, probe, enable_backward=False)()",
+    "partial(wp.kernel, f=probe, enable_backward=False)()",
+])
+def test_warp_factory_registration_scope(registration: str) -> None:
+    imports = "import warp as wp\nfrom functools import partial\n"
+    body = f"def probe(): pass\nprobe = {registration}"
+    with pytest.raises(AssertionError, match="set_module_options"):
+        _check_warp_module(ast.parse(imports + body), "probe.py")
+    prefix = imports + 'wp.set_module_options({"fuse_fp": False, "enable_backward": False})\n'
+    assert _check_warp_module(ast.parse(prefix + body), "probe.py")
+    closure = "def build():\n    " + body.replace("\n", "\n    ")
+    with pytest.raises(AssertionError, match="must use a unique module"):
+        _check_warp_module(ast.parse(prefix + closure), "probe.py")
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("registration", [
+    "wp.kernel()(probe)",
+    'wp.__dict__.get("kernel")()(probe)',
+    "partial(wp.kernel, enable_backward=False)(probe, enable_backward=True)",
+    "partial(K, enable_backward=True)(probe)",
+    "partial(K, probe)(enable_backward=True)",
+    "alias(enable_backward=True)(probe)",
+    "alias(probe, **{'enable_backward': True})",
+    "alias(module='unique')(probe)",
+    "partial(alias, module='unique', module_options={'fuse_fp': True, 'enable_backward': False})(probe)",
+])
+def test_warp_registration_effective_options(registration: str) -> None:
+    source = (
+        'import warp as wp\nfrom functools import partial\n'
+        'wp.set_module_options({"fuse_fp": False, "enable_backward": False})\n'
+        'K = partial(wp.kernel, enable_backward=False)\nalias = K\n'
+        f'def probe(): pass\nprobe = {registration}'
+    )
+    with pytest.raises(AssertionError, match="probe.py:"):
+        _check_warp_module(ast.parse(source), "probe.py")
+
+
+@pytest.mark.host
+def test_warp_direct_registration_checks_scope() -> None:
+    prefix = 'import warp as wp\nwp.set_module_options({"fuse_fp": False, "enable_backward": False})\n'
+    source = "def probe(): pass\nprobe = wp.kernel(probe, enable_backward=False)"
+    assert _check_warp_module(ast.parse(prefix + source), "probe.py")
+    closure = "def build():\n    " + source.replace("\n", "\n    ")
+    with pytest.raises(AssertionError, match="must use a unique module"):
+        _check_warp_module(ast.parse(prefix + closure), "probe.py")
+    lookup = 'import warp as wp\nregister = getattr(wp, "kernel")'
+    assert not _check_warp_module(ast.parse(lookup), "probe.py")
+    lookup = 'import warp as wp\nregister = wp.__dict__.get("kernel")'
+    assert not _check_warp_module(ast.parse(lookup), "probe.py")
+    scoped = 'def first():\n    import warp as w\ndef second(w):\n    w.kernel(probe)'
+    assert not _check_warp_module(ast.parse(scoped), "probe.py")
 
 
 @pytest.mark.host

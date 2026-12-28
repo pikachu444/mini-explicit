@@ -181,9 +181,17 @@ class Model:
         )
 
     def add_load(self, node_indices: Sequence[int] | np.ndarray,
-                 fx: float = 0.0, fy: float = 0.0, fz: float = 0.0) -> None:
+                 fx: float = 0.0, fy: float = 0.0, fz: float = 0.0,
+                 *, curve_id: Optional[int] = None) -> None:
+        """Apply a force per node, optionally multiplied by a dimensionless curve.
+
+        Curve abscissae are simulation times. Interpolate linearly between
+        knots and hold the endpoint values outside the tabulated interval.
+        Loads are sampled at the start of each step. Set dt_max to resolve
+        the fastest load variation, especially for free point masses.
+        """
         indices = _node_indices(node_indices, "ConcentratedLoad")
-        self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz)))
+        self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz), curve_id))
 
     def add_contact(self, contact: PenaltyContact) -> None:
         if not isinstance(contact, PenaltyContact):
@@ -407,6 +415,10 @@ class Model:
             _validate_node_indices(ld.node_indices, n_nodes, "ConcentratedLoad")
             if not (math.isfinite(ld.fx) and math.isfinite(ld.fy) and math.isfinite(ld.fz)):
                 raise ValueError("ConcentratedLoad components must be finite")
+            if ld.curve_id is not None:
+                cid = _check_int32_id(ld.curve_id, "ConcentratedLoad curve_id")
+                if cid not in self.curves:
+                    raise ValueError(f"ConcentratedLoad references unknown curve_id={cid}")
 
         for mid, mat in self.materials.items():
             mat.validate()

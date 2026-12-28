@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M9)
+## 지원 범위 및 한계 (M0–M10)
 
 - [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -64,7 +64,7 @@ $env:MINIEXP_PRECISION="float32"
 - **요소 정식화 (`miniexp/elements/`)**:
   - `hex8` (`/BRICK`): 1점 감차적분 + Hughes-Winget Jaumann + combined FB hourglass (`Isolid=1, 24`)
   - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
-  - `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`): 4절점 Belytschko-Tsay (`Ishell=1`, `0->1`) 및 QEPH 물리 안정화 쉘(`Ishell=24`, 무차원 스핀 투영, 12열 물리 `IE` vs 점성 `HG`, `Dn=0.015` 기본 점성, 고정 속도 `H/(H+E)` 소성 안정화, 전역 항복 판정, 음의 포아송비 부호 보존), 6-DOF 지연 할당 회전 적분(`cinmas.F` $I = m(t^2/12 + A/9)$), 두께 방향 Gauss-Legendre $N=1..9$ (`0->5`, `N=1` 막 전용) 원자적 단면 적분 및 정밀도별 평면응력 secant, 파손 IP 응력 `0` 래치 및 전 IP 파손 삭제, `Iplas=0` 경고(`->1`) 및 `Iplas=2`/`Ishell=12`/축퇴 `/SHELL`/`FAILIP=1` 명시 거부
+  - `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`): 4절점 Belytschko-Tsay (`Ishell=1`, `0->1`) 및 QEPH 물리 안정화 쉘(`Ishell=24`, 무차원 스핀 투영, 12열 물리 `IE` vs 점성 `HG`, `Dn=0.015` 기본 점성, 고정 속도 `H/(H+E)` 소성 안정화, 전역 항복 판정, 음의 포아송비 부호 보존), 6-DOF 지연 할당 회전 적분(`cinmas.F`, BT $I = m(t^2/12 + A/9)$, QEPH $I=m(t^2+A)/12$), 두께 방향 TYPE1 등간격 적분과 Python 기본 Gauss–Legendre 적분 $N=1..9$ (`0->5`, `N=1` 막 전용) 원자적 단면 적분 및 정밀도별 평면응력 secant, 파손 IP 응력 `0` 래치 및 전 IP 파손 삭제, `Iplas=0` 경고(`->1`) 및 `Iplas=2`/`Ishell=12`/축퇴 `/SHELL`/`FAILIP=1` 명시 거부
   - `tri3` (`/SH3N`, `Ish3n=1/2`, `0->2`): 3절점 C0 삼각형 쉘(무-hourglass `hg_cols=0`, 투영 횡전단 가상일률 쌍대, 중간시점 극회전 응력 이송으로 순환 노드 번호 불변, 전단–회전 연성 안정시간 상한, `N=1` 막 전용)
   - **방향성 쉘** — M7 세 법칙은 BT `shell4`와 C0 `tri3` 전용입니다. 솔리드와 QEPH는 거부합니다. Hill은 `/PROP/TYPE9`(`SH_ORTH`) 또는 등두께 `TYPE10`(`SH_COMP`), LAW25는 `TYPE10` 또는 층별 두께를 받는 `TYPE11`(`SH_SANDW`)을 사용합니다. 덱은 층당 중점 1개, Python API는 층당 Gauss 2점도 지원합니다(최대 9층). 전체 1점은 막 전용입니다.
   - **2절점 구조 요소** — `/TRUSS`는 축력, `/BEAM`은 축력·전단력·비틀림·굽힘을 전달합니다. `/SPRING`은 단면 카드로 축방향 `TYPE4`와 6자유도 `TYPE13`을 선택합니다. 아래 표에서 재료와 단면의 조합을 확인하세요.
@@ -82,7 +82,9 @@ $env:MINIEXP_PRECISION="float32"
 
 ## 마일스톤 현황
 
-상세 개발 명세는 [PLAN.md](PLAN.md) (GitHub Issue #1)에 있습니다. M9 기준 CPU와 CUDA를 함께 사용하면 pytest가 2,614건을 수집합니다. [검증 매뉴얼](docs/verification.md)에서 단위 시험, 다요소 벤치마크와 네이티브 OpenCourant 대조 결과 및 그림 재현 방법을 확인할 수 있습니다.
+[전체 시험과 판정 기준](docs/verification.md)은 CPU·CUDA, 두 정밀도와 OpenCourant 동일 입력 비교를 포함합니다.
+
+상세 개발 명세는 [PLAN.md](PLAN.md) (GitHub Issue #1)에 있습니다. [검증 매뉴얼](docs/verification.md)에서 단위 시험, 다요소 벤치마크와 네이티브 OpenCourant 대조 결과 및 그림 재현 방법을 확인할 수 있습니다.
 
 - [x] Phase 0: 환경 구축, OpenCourant 참조 클론, Warp 1.20.1+cu12 API 검증
 - [x] **M0**: 코어 뼈대 (`Model`, 중앙차분/스태거드 반스텝 루프, 집중 질량, VTK/에너지 이력, 정밀도 전환)
@@ -92,11 +94,12 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M4**: `tet4` (`/TETRA4`, `Itetra4=0/1000`, 오른손 `VTK_TETRA` 정규화, 무-hourglass, `fuse_fp: False` CPU/CUDA 결정성), 정합 Taylor bar `tet4` vs `hex8` 잠김 비교, 네이티브 OpenCourant `/TETRA4` 인장(`IE 0.009% / KE 0.183%`)·압축(`IE 0.009% / KE 0.212%`) 대조 (`513 + 36 = 549` pytest 통과)
 - [x] **M5**: `LAW34`/`/VISC/PRONY` 점탄성(`4c01b07`), `LAW70` 테이블형 폼(`98681bf`), `LAW42` Ogden/Mooney-Rivlin 초탄성(`629c28c`) + 네이티브 OpenCourant 교차검증(`< 1%`) + Pre-M6 커널/호스트 분리 및 단일 추정기 집정리(`5e149f3`, `418/418` CPU/인프라 회귀 + CUDA 스모크 PASS)
 - [x] **M6**: `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`, `Ishell=1`) Belytschko-Tsay / Mindlin-Reissner 쉘 + 6-DOF 지연 할당 회전 적분 + `/BCS` 회전 자유도·`/INIVEL/ROT` 비파괴 합성(`495ff5e`, `18/18` M6 tests + `393/393` M3 + `11/11` Phase C infra + `7/7` M2 PASS; 네이티브 OpenCourant `IE 3.6221% / KE_E0 2.4944% / tip_z 0.4682%`)
-- [x] **M6.5**: `tri3` (`/SH3N`, `Ish3n=1/2`) + `shell4` QEPH (`Ishell=24`, 물리 안정화 `IE`/점성 `HG` 분리, `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부, `N=1` 막 전용) (`c0e337f`; 독립 2차 감사 지적 P0 7+2건·P1 2건 전량 해소, `567/567` 검증 통과; 네이티브 OpenCourant `/SH3N` `IE 0.9296% / tip_z 0.0600%`, QEPH `ν=0.3` `IE 0.3305% / tip_z 0.0040%`)
+- [x] **M6.5**: `tri3` (`/SH3N`, `Ish3n=1/2`) + `shell4` QEPH (`Ishell=24`, 물리 안정화 `IE`/점성 `HG` 분리, `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부, `N=1` 막 전용) (`c0e337f`; 독립 2차 감사 지적 P0 7+2건·P1 2건 전량 해소, `567/567` 검증 통과; 네이티브 OpenCourant `/SH3N` `IE 0.9296% / tip_z 0.0600%`, QEPH `ν=0.3` `IE 0.2667% / tip_z 0.0032%`)
 - [x] **M7**: Hill 이방성 소성(`LAW32`/`LAW43`), 직교이방성 복합재(`LAW25`), 쉘 재료축과 적층 단면(`TYPE9/10/11`), 네이티브 OpenCourant 9건 교차검증
 - [x] **M8** — 트러스, 보, 축방향·6자유도 스프링, `.rad` 단면 입력 및 VTK 선 요소 출력
 - [x] **M9** — 단방향 절점-면 페널티 접촉과 쿨롱 마찰, `/INTER/TYPE7`
-- [ ] **M10–M13** — 자기 접촉, 대칭 접촉, 결합 구속 및 후속 확장
+- [ ] **M10** — 쉘 자기 접촉, 곡선 스트립 준정적 좌굴·제하, 사각 튜브 축압괴. 기준 튜브는 전체 반력 곡선 15% 이내이며 별도 선형 경화 조건은 검증 보류입니다.
+- [ ] **M10.5a·M10.5b·M11** — 대칭 면 접촉과 솔리드 자기 접촉, 모서리 접촉, 결합 구속
 
 ### M9 절점-면 접촉
 
@@ -112,9 +115,36 @@ model.add_contact(PenaltyContact(
 ```
 
 - `/INTER/TYPE7`은 `/GRNOD/NODE`, `/GRNOD/PART`, `/GRNOD/SURF`와 `/SURF/PART`, `/SURF/PART/EXT`, `/SURF/PART/ALL`, `/SURF/SEG`, `/SURF/GRSHEL`을 연결합니다. 솔리드의 외피는 네이티브 호환을 위해 `/EXT`로 지정하세요. 여기서는 일반 `/SURF/PART`도 외피를 추출합니다. `/ALL`은 나열한 파트의 내부 면도 포함합니다.
-- `Istf=0`의 `Stfac`는 무차원 배율이고 `Istf=1`에서는 절대 강성입니다. `Igap=Ifric=Ifiltr=0`, `Idel=0/2`, `Inacti=0/1000`, `Iform=0/1/2`를 지원합니다. 두 초기 관통 옵션은 모두 초기 겹침을 그대로 둡니다. `Tstart`와 `Tstop` 양 끝에서도 접촉을 계산합니다.
+- `Istf=0`의 `Stfac`는 무차원 배율이고 `Istf=1`에서는 절대 강성입니다. `Igap=0/1000`, `Ifric=Ifiltr=0`, `Idel=0/2/1000`, `Inacti=0/1000`, `Iform=0/1/2`를 지원합니다. 두 초기 관통 옵션은 모두 초기 겹침을 그대로 둡니다. `Tstart`와 `Tstop` 양 끝에서도 접촉을 계산합니다.
 - 기본 법칙은 `hyperbolic_gap`입니다. Python에서 `penalty_law="linear"`도 쓸 수 있습니다. 점성 마찰은 작은 하중에서도 서서히 미끄러질 수 있습니다. 증분 마찰은 절점당 한 인터페이스에서 동시 접촉 4개까지 이력을 유지하고 초과 시 상태 5로 중단합니다.
-- CSV의 `contact_normal_work`와 `contact_friction_work`는 양쪽 물체에 한 일을 부호와 함께 기록합니다. 자기 접촉, 대칭 접촉과 `/INTER/TYPE2`·`TYPE24`·`TYPE25`는 지원하지 않습니다. [이론 매뉴얼 §14](docs/theory.md)에서 접촉력, 시간 증분과 검증 범위를 설명합니다.
+- CSV의 `contact_normal_work`와 `contact_friction_work`는 양쪽 물체에 한 일을 부호와 함께 기록합니다. [이론 매뉴얼 §14](docs/theory.md)에서 접촉력과 시간 증분을 설명합니다.
+
+### M10 쉘 자기 접촉
+
+한 파트의 `tri3`·`shell4`가 접혀 양면에서 접촉할 수 있습니다. 예를 들어 1번 파트만 있는 쉘 모델은 다음과 같이 설정합니다.
+
+```python
+model.add_contact(PenaltyContact(
+    ContactSurfaceSpec(part_ids=[1]), range(model.num_nodes),
+    self_contact=True, delete_segments_on_fail=True,
+))
+```
+
+Radioss에서는 종속 절점과 주면 꼭짓점이 겹치면 자동으로 자기 접촉을 선택합니다. `Irem_gap=0/1`은 각 절점이 직접 속한 면만 제외합니다. `Irem_i2=0/3`은 기본값입니다. `Idel=2`에서는 삭제된 면과 연결을 잃은 종속 절점의 이력을 지운 뒤 접촉을 다시 계산합니다. 인터페이스마다 CSR에 `8(N+1)+4K`바이트를 씁니다. N은 전체 절점 수, K는 삼각형 수의 3배와 사각형 수의 4배를 더한 값입니다.
+
+법선력과 마찰력은 모든 인터페이스가 공유하는 배정도 배열 두 개에 누적합니다. 두 배열은 총 48N바이트이며 활성 시각에 따라 구간을 분리하면 48N바이트를 더 씁니다. 단정도 모델은 배열 쌍마다 24N바이트가 늘고 배정도 모델의 사용량은 같습니다.
+
+[폐단면 사각 튜브 시험](docs/m10_tube.md)은 1,200개 QEPH 쉘과 후단 질량 16 kg으로 2.75 ms까지 압괴합니다. TYPE1의 두께 적분, 횡전단 갱신과 소성 안정화 계수를 수정했습니다. CPU 배정도에서 최대 반력은 170.331 kN, OpenCourant는 195.497 kN입니다. 평균 반력과 압괴 적분의 상대오차는 2.607%입니다.
+
+단정도 QEPH는 요소의 힘과 모멘트를 절점마다 입력 순서로 배정도에서 합산합니다. 자유 증분의 CPU·CUDA 반력 곡선 L₂는 단정도 3.96 × 10⁻¹³%, 배정도 0.00000358%이며 교차 정밀도는 4.694602%입니다. 튜브와 스트립 시험은 매 증분의 관측값을 장치에 최대 128개씩 모아 전송합니다. 모든 증분에서 관통과 에너지 수지를 검사합니다.
+
+**전체 반력 곡선 L₂는 자유 증분 12.8955%, 80 ns 13.9014%, 40 ns 14.0941%**로 기준 15% 이내입니다. 자기 접촉 전 250 µs에서 충돌단 평균 높이 차이는 123.565 µm에서 3.711 µm로 줄었습니다. 10번 절점의 국소 오차는 여전히 큽니다. 별도 선형 경화 조건(n=1)은 17.4947%로 15%를 넘었습니다. 이 조건에서 작업 길이 단위만 m에서 mm로 바꾸면 OpenCourant의 반력 곡선은 16.4798%, mini는 0.0000488% 달라졌습니다. [회전 투영과 단위 비교](docs/m10_tube.md)에 측정값과 재현 방법이 있습니다.
+
+[곡선 스트립 시험](docs/m10_strip.md)에서 20·24·28개 쉘에 3 ms 동안 최대 12 N의 하중을 가했습니다. CPU 배정도 기준 가압·제하 전체 오차는 가장 세밀한 격자 대비 4.857%와 2.199%입니다. 초기 5 m/s 충돌에서는 탄성 반발 중 재접촉이 격자에 따라 달라져 제하 곡선이 수렴하지 않았습니다.
+
+Python 모델에서 `model.add_curve(1, times, factors)`로 시간별 배율을 정의하고 `model.add_load(nodes, fz=-6., curve_id=1)`로 각 절점에 적용할 수 있습니다. 배율은 표 안에서 선형 보간하며 양 끝을 벗어나면 해당 끝값을 유지합니다. 매 증분 시작 시점의 배율로 절점 외력을 배정도에서 합산한 뒤 적분과 외부 일에 같은 값을 씁니다. 하중이 있으면 장치 합산 배열과 호스트 초기화 배열에 각각 24N바이트가 필요합니다. CPU 실행과 자동 CPU 전환은 사용한 곡선별로 표본당 16바이트도 포함합니다. 비유한 합력이나 일은 상태 코드 10으로 중단합니다. 하중 변화가 빠르면 `dt_max`를 충분히 작게 지정하세요.
+
+거리 기반 이웃 배제, 가변 간격, 솔리드 자기 접촉, 대칭 탐색, 모서리 접촉과 `/INTER/TYPE2`·`TYPE24`·`TYPE25`는 지원하지 않습니다. 이동벽과 `Slide=1`을 쓰는 원본 TRITUBV4도 거부합니다. [검증 결과](docs/verification.md)에서 압괴·제하의 적용 한계와 네이티브 비교 덱의 차이를 확인하세요.
 
 ### M8 트러스·보·스프링 입력
 
@@ -193,7 +223,7 @@ CPU와 CUDA에서 `float64`와 `float32`로 방향별 항복과 Lankford 비, �
 | `.rad` 단위 불변성 (`tri3`/`qeph`, `f64`) | `tri3 4.57e-13`, `qeph 1.89e-13` | `/INIVEL/TRA`+`ROT` 동시 보존 확인 |
 | 네이티브 OpenCourant `/SHELL` BT (`Ishell=1`, `N=5`) | `IE 3.6221%`, `KE/E0 2.4944%`, `tip_z 0.4682%` | 허용치 5% 이내 PASS |
 | 네이티브 OpenCourant `/SH3N` (`Ish3n=2`, `N=5`, `ν=0.3`) | `IE 0.9296%`, `KE/E0 0.6822%`, `tip_z 0.0600%` | 허용치 5% 이내 PASS |
-| 네이티브 OpenCourant `/SHELL` QEPH (`Ishell=24`, `ν=0.0` / `0.3`) | `ν=0`: `IE 1.0347% / tip_z 0.0218%` / `ν=0.3`: `IE 0.3305% / tip_z 0.0040%` | `Dn=0.015` 반영, PASS |
+| 네이티브 OpenCourant `/SHELL` QEPH (`Ishell=24`, `ν=0.0` / `0.3`) | `ν=0`: `IE 0.4577% / tip_z 0.0241%` / `ν=0.3`: `IE 0.2667% / tip_z 0.0032%` | `Dn=0.015` 반영, PASS |
 
 ### M5 비선형 물성 네이티브 OpenCourant 교차검증 요약 (`float64` / `float32`, CPU + CUDA)
 

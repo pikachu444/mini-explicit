@@ -6,6 +6,7 @@
 #   - hm_cfg_files/config/CFG/radioss2025/PROP/prop_p1_shell.cfg
 #   - hm_cfg_files/config/CFG/radioss2026/RWALL/plane.cfg
 #   - starter/source/properties/solid/hm_read_prop14.F
+#   - starter/source/tools/admas/hm_read_admas.F
 #   - hm_cfg_files/config/CFG/radioss41/ELEM/truss.cfg
 #   - hm_cfg_files/config/CFG/radioss41/ELEM/beam.cfg
 #   - hm_cfg_files/config/CFG/radioss41/ELEM/spring.cfg
@@ -63,6 +64,7 @@ class _RadState:
     shell_groups: dict[int, tuple[list[str], str]] = field(default_factory=dict)
     surfaces: dict[int, tuple[str, list[str], str]] = field(default_factory=dict)
     interfaces: dict[int, _PendingType7] = field(default_factory=dict)
+    added_masses: dict[int, tuple[float, int]] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
     inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
     rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int]] = field(
@@ -295,6 +297,20 @@ def _parse_inivel(st: _RadState, hdr: List[str], lines: List[str], lineno: int) 
     st.inivel_raw.append((sub, v1, v2, v3, gid))
 
 
+def _parse_admas_node(st: _RadState, hdr: list[str], lines: list[str], lineno: int) -> None:
+    """ADMAS type 0 specifies mass per node, not the group total (type 1)."""
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 3 or len(lines) != 2:
+        raise ValueError(f"Expected /ADMAS/0/<id>, title and one mass/group row in {ctx}")
+    aid = _parse_id(hdr[2], "added mass ID", ctx)
+    if aid in st.added_masses:
+        raise ValueError(f"Duplicate /ADMAS ID={aid} in {ctx}")
+    mass, gid = _parse_mixed_row(lines[1], [("f", 20), ("i", 10)], required=2, ctx=ctx)
+    if mass <= 0 or gid <= 0:
+        raise ValueError(f"Positive mass and node group ID required in {ctx}")
+    st.added_masses[aid] = mass, gid
+
+
 def _parse_rwall_plane(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(lines) != 5:
@@ -378,6 +394,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "GRSHEL/SHEL": _parse_grshel,
     "SURF": _parse_surface,
     "INTER/TYPE7": _parse_type7,
+    "ADMAS/0": _parse_admas_node,
     "BCS": _parse_bcs,
     "INIVEL": _parse_inivel,
     "RWALL/PLANE": _parse_rwall_plane,

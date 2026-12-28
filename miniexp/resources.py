@@ -37,7 +37,7 @@ _DATACENTER_GPU_TOKENS = ("a100", "h100", "h200", "v100", "p100", "b100", "b200"
 
 @dataclass(frozen=True)
 class MemoryBreakdown:
-    """Estimated device-resident byte footprint by solver subsystem."""
+    """Device allocations and additional host storage for concentrated loads."""
 
     precision: str
     nodal_bytes: int
@@ -46,6 +46,17 @@ class MemoryBreakdown:
     contact_bytes: int
     load_bytes: int
     total_bytes: int
+    host_curve_bytes: int = 0
+    host_load_scratch_bytes: int = 0
+
+    @property
+    def host_load_bytes(self) -> int:
+        """Host RAM needed for snapshots and packing, even on CUDA."""
+        return self.host_curve_bytes + self.host_load_scratch_bytes
+
+    @property
+    def cpu_total_bytes(self) -> int:
+        return self.total_bytes + self.host_load_bytes
 
     @property
     def total_mb(self) -> float:
@@ -106,19 +117,22 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     from miniexp.model.contact import extract_surface
 
     # Nodal stiffness, two force vectors, pre-kick velocity, shared by interfaces.
-    # Stability sums stay double even for single-precision positions.
-    total = model.num_nodes * (9 * fsize + 3 * 8) + fsize  # frozen sweep horizon
+    # Stability sums and contact reactions stay double even for single-precision positions.
+    total = model.num_nodes * (3 * fsize + 9 * 8) + fsize  # frozen sweep horizon
     if model.rigid_walls:
         total += model.num_nodes * 2 * 8  # wall projection displacement and speed bounds
     end = model.output.t_end if model.output else 0.0
     if any(0 < t < end for spec in model.contacts for t in (spec.t_start, spec.t_stop)):
-        total += model.num_nodes * 6 * fsize  # split impulses at window boundaries
+        total += model.num_nodes * 6 * 8  # split impulses at window boundaries
     scratch = 0
     for spec in model.contacts:
         data = extract_surface(model, spec.surface, blocks=blocks, contact=spec)
         n = len(data.conn)
         # Connectivity, activity, area, half thickness, gap, stiffness, two float3 boxes.
         total += n * (16 + 4 + 4 * fsize + 24)
+        if spec.self_contact:
+            # Immutable int64 offsets and int32 facet IDs. Triangle padding is absent.
+            total += 8 * (model.num_nodes + 1) + 4 * int(np.count_nonzero(data.conn >= 0))
         if spec.delete_segments_on_fail:
             total += 8 * int((data.parent_block >= 0).sum())
             total += len(spec.slave_nodes) * 4  # initial incident element counts
@@ -174,8 +188,18 @@ def estimate_model_memory(
     if len(model.rigid_walls) > 1:
         contact_bytes += n_nodes * 3 * fsize  # _rwall_v_ref
 
-    load_entries = sum(int(ld.node_indices.size) for ld in model.loads)
-    load_bytes = load_entries * (4 + 3 * fsize)
+    group_sizes: dict[Optional[int], int] = {}
+    for ld in model.loads:
+        if ld.node_indices.size:
+            group_sizes[ld.curve_id] = group_sizes.get(ld.curve_id, 0) + int(ld.node_indices.size)
+    load_entries = sum(group_sizes.values())
+    # One vec3d resultant per node, shared by all active load groups.
+    entry_bytes = 4 + 3 * fsize
+    nodal_load_bytes = 24 * n_nodes if load_entries else 0
+    load_bytes = load_entries * entry_bytes + nodal_load_bytes
+    host_curve_bytes = 16 * sum(int(model.curves[cid].x.size) for cid in group_sizes if cid is not None)
+    # The per-DOF bound coexists with one group's packed indices and vectors.
+    host_scratch = nodal_load_bytes + max(group_sizes.values(), default=0) * entry_bytes
 
     # Tiny scalar buffers (dt_min, energy_buf, ke_buf, mom_buf, status_buf)
     scalar_bytes = fsize + 7 * 8 + 8 + 24 + 16
@@ -188,6 +212,8 @@ def estimate_model_memory(
         contact_bytes=contact_bytes,
         load_bytes=load_bytes,
         total_bytes=total,
+        host_curve_bytes=host_curve_bytes,
+        host_load_scratch_bytes=host_scratch,
     )
 
 
@@ -251,12 +277,18 @@ def query_device_memory(device: str) -> DeviceMemoryInfo:
     ensure_warp_init()
     dev = wp.get_device(device)
     if getattr(dev, "is_cuda", False):
+        total = getattr(dev, "total_memory", None)
+        free = getattr(dev, "free_memory", None)
+        # All-zero counters indicate missing telemetry. A GPU with known
+        # capacity and no free bytes has no usable allocation budget.
+        if free == 0 and not total:
+            free = None
         return DeviceMemoryInfo(
             device=str(dev),
             name=str(getattr(dev, "name", device)),
             is_cuda=True,
-            total_bytes=int(getattr(dev, "total_memory", 0)) or None,
-            free_bytes=int(getattr(dev, "free_memory", 0)) or None,
+            total_bytes=int(total) if total else None,
+            free_bytes=int(free) if free is not None else None,
             arch=getattr(dev, "arch", None),
             sm_count=getattr(dev, "sm_count", None),
         )
@@ -314,18 +346,27 @@ def plan_execution(
     advisories: List[str] = []
     usable: Optional[int] = (
         int(dev_mem.free_bytes * (1.0 - memory_buffer_frac))
-        if dev_mem.free_bytes is not None and dev_mem.free_bytes > 0
+        if dev_mem.free_bytes is not None
         else None
     )
 
-    if check_memory and usable is not None and estimate.total_bytes > usable:
+    host_usable = (
+        int(host_mem.available_bytes * (1.0 - memory_buffer_frac))
+        if host_mem.available_bytes > 0 or host_mem.total_bytes > 0
+        else None
+    )
+    if not dev_mem.is_cuda and host_usable is not None:
+        usable = min(usable, host_usable) if usable is not None else host_usable
+    if check_memory and dev_mem.is_cuda and host_usable is not None and estimate.host_load_bytes > host_usable:
+        raise MemoryError(
+            f"Insufficient host RAM for load snapshots and packing on {dev_mem.device}: "
+            f"requires {estimate.host_load_bytes} bytes but only {host_usable} are usable "
+            f"after {memory_buffer_frac:.0%} buffer."
+        )
+    required = estimate.total_bytes if dev_mem.is_cuda else estimate.cpu_total_bytes
+    if check_memory and usable is not None and required > usable:
         if dev_mem.is_cuda:
-            host_usable = (
-                int(host_mem.available_bytes * (1.0 - memory_buffer_frac))
-                if host_mem.available_bytes > 0
-                else None
-            )
-            if req == "auto" and allow_cpu_fallback and (host_usable is None or estimate.total_bytes <= host_usable):
+            if req == "auto" and allow_cpu_fallback and (host_usable is None or estimate.cpu_total_bytes <= host_usable):
                 selected = "cpu"
                 fell_back = True
                 usable = host_usable
@@ -345,7 +386,7 @@ def plan_execution(
                 )
         else:
             raise MemoryError(
-                f"Insufficient host RAM: model requires ~{_format_bytes(estimate.total_bytes)} "
+                f"Insufficient host RAM: model requires ~{_format_bytes(estimate.cpu_total_bytes)} "
                 f"({estimate.precision}) but only {_format_bytes(usable)} is usable after "
                 f"{memory_buffer_frac:.0%} buffer (available={_format_bytes(dev_mem.free_bytes or 0)})."
             )

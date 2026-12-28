@@ -68,6 +68,10 @@ class Material:
             return
         if elem_type not in ("shell4", "tri3") or not shell:
             raise ValueError(f"{self.law_type} is a shell-only plane-stress law")
+        if prop.type1_integration:
+            # Even the default ply axis can rotate relative to the element.
+            # TYPE1 bending work requires both stresses in the element frame.
+            raise ValueError(f"TYPE1 integration is incompatible with plane-stress law {self.law_type}")
         if elem_type == "shell4" and prop.ishell == 24:
             # QEPH limits hourglass forces with a von Mises surface and scalar E.
             raise ValueError(f"Anisotropic QEPH (Ishell=24) unsupported for {self.law_type}")

@@ -27,7 +27,7 @@ from miniexp.precision import Precision
 
 
 def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval: Any = None,
-                   *, uniaxial: bool = False) -> Any:
+                   *, uniaxial: bool = False, use_section_rate: bool = False) -> Any:
     """Specialize the update at law construction time in the cached law factory."""
     f_t = prec.wp_float
     m_t = prec.wp_mat33
@@ -46,6 +46,7 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
         ip: wp.int32,
         aux_f: wp.array(dtype=f_t),
         aux_i: wp.array(dtype=wp.int32),
+        section_rate: f_t = f_t(0.0),
     ) -> tuple[m_t, f_t, wp.int32]:
         """Return stress, work density and convergence. Commit n_state = 3 only on success."""
         if dt <= f_t(0.0):
@@ -68,10 +69,15 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
             s_eq = wp.sqrt(f_t(1.5) * wp.ddot(s_tr, s_tr))
             modulus = f_t(3.0) * params.G
 
-        # mstrain_rate.F:57-79 uses tensor shear components in the norms.
+        # mstrain_rate.F:57-79 uses tensor shear in the 3D norms. TYPE1
+        # total rate is fixed across fibers and plane-stress iterations
+        # (engine/source/materials/mat/mat002/sigeps02c.F:135-138).
         fixed_rate = f_t(0.0)
         if params.rate_mode == 0:
-            fixed_rate = wp.sqrt(wp.ddot(D, D))
+            if wp.static(use_section_rate):
+                fixed_rate = section_rate
+            else:
+                fixed_rate = wp.sqrt(wp.ddot(D, D))
         elif params.rate_mode == 2:
             dev = D - (trD * third) * eye
             fixed_rate = wp.sqrt((f_t(2.0) * third) * wp.ddot(dev, dev))

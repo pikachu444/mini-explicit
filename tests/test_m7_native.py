@@ -90,7 +90,10 @@ def _deck(law: int, case: str) -> tuple[str, str]:
     return "\n".join(rows) + "\n", "\n".join(engine) + "\n"
 
 
-def _native(folder: Path, starter: str, engine: str) -> tuple[bytes, str, int]:
+def _native(
+    folder: Path, starter: str, engine: str, *,
+    starter_warnings: tuple[int, ...] = (), timeout: int = 60,
+) -> tuple[bytes, str, int]:
     folder.mkdir()
     env = dict(os.environ, OPENRADIOSS_PATH=str(ROOT), RAD_CFG_PATH=str(ROOT / "hm_cfg_files"),
                OMP_NUM_THREADS="1")
@@ -99,7 +102,7 @@ def _native(folder: Path, starter: str, engine: str) -> tuple[bytes, str, int]:
 
     def run(name: str, *args: str) -> str:
         result = subprocess.run([str(ROOT / "exec" / f"{name}_win64.exe"), *args], cwd=folder,
-                                env=env, capture_output=True, text=True, errors="replace", timeout=60)
+                                env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
         assert result.returncode == 0, result.stdout[-1000:] + result.stderr[-1000:]
         return result.stdout
 
@@ -108,7 +111,12 @@ def _native(folder: Path, starter: str, engine: str) -> tuple[bytes, str, int]:
         path.write_text(text, encoding="ascii")
         run(name, "-i", path.name)
         log = path.with_suffix(".out").read_text(errors="replace")
-        assert "NORMAL TERMINATION" in log, log[-1000:]
+        if name == "starter" and starter_warnings:
+            warnings = tuple(map(int, re.findall(r"^WARNING ID\s*:\s*(\d+)", log, re.M)))
+            assert warnings == starter_warnings and "TERMINATION WITH WARNING" in log, log[-1500:]
+            assert re.search(r"^\s*0 ERROR\(S\)", log, re.M)
+        else:
+            assert "NORMAL TERMINATION" in log, log[-1000:]
     cycles = int(re.search(r"TOTAL NUMBER OF CYCLES\s*:\s*(\d+)", log).group(1))
     run("th_to_csv", "xpullT01")
     last = max(folder.glob("xpullA*"), key=lambda path: int(path.name.split("A")[-1]))

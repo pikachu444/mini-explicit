@@ -174,10 +174,25 @@ class ElementBlock:
         # Density is float64. Non-tabulated blocks keep two one-entry auxiliary arrays.
         return len(self.materials) * ((31 + 6) * fsize + 8) + fsize + 4
 
+    @property
+    def type1_integration(self) -> bool:
+        """The integration rule is specialized once per homogeneous shell block."""
+        rule = next(iter(self.properties.values())).type1_integration
+        if any(p.type1_integration != rule for p in self.properties.values()):
+            raise ValueError("Mixed shell integration rules in one block")
+        return rule
+
+    @property
+    def has_section_viscosity(self) -> bool:
+        return any(p.dm for p in self.properties.values()) or any(
+            mat.has_membrane_viscosity for mat in self.materials.values()
+        )
+
     def shell_property_bytes(self, fsize: int) -> int:
         """Include struct alignment and any per-element orientation and viscosity."""
         if not any(mat.is_plane_stress for mat in self.materials.values()):
-            return 7 * fsize * len(self.properties)  # six scalars and a padded int32
+            history = 3 * len(self.conn) if self.has_section_viscosity else 0
+            return (8 * len(self.properties) + history) * fsize  # seven scalars and padded int32
         vectors = 2 if any(mat.has_membrane_viscosity for mat in self.materials.values()) else 1
         # Oriented properties store 7 scalars, a vector, 18x4 quadrature and two int32.
         return vectors * 3 * len(self.conn) * fsize + (82 * fsize + 8) * len(self.properties)
@@ -221,12 +236,13 @@ class InitialVelocity:
 
 @dataclass
 class ConcentratedLoad:
-    """Constant external nodal force on a node set."""
+    """External force per node, optionally scaled by a time curve."""
 
     node_indices: np.ndarray  # int32
     fx: float = 0.0
     fy: float = 0.0
     fz: float = 0.0
+    curve_id: Optional[int] = None
 
 
 @dataclass

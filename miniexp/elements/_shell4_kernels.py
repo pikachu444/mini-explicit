@@ -34,7 +34,9 @@ from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
 from miniexp.elements._shell_common import _get_prop_struct, make_reference_projection
-from miniexp.elements._shell_section import add_deletion_work, make_membrane_viscosity, make_section
+from miniexp.elements._shell_section import (
+    add_deletion_work, courant_damping, make_membrane_viscosity, make_section,
+)
 
 
 @functools.lru_cache(maxsize=4)
@@ -188,7 +190,8 @@ def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool =
 
 @functools.lru_cache(maxsize=32)
 def _build_shell4_kernels(
-    law_type: str, failure_type: Optional[str], prec: Precision
+    law_type: str, failure_type: Optional[str], prec: Precision,
+    *, type1_integration: bool = False,
 ) -> Dict[str, Any]:
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
@@ -208,9 +211,11 @@ def _build_shell4_kernels(
     oriented = mat_spec.is_plane_stress
     PropParams = _get_prop_struct(prec, oriented)
     Result = wp.types.vector(length=8, dtype=f_t)
-    integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 5)
+    integrate = make_section(
+        mat_spec, call_mat_update, fail_spec, prec, 5, type1_integration=type1_integration,
+    )
     has_dm = mat_spec.has_membrane_viscosity
-    add_viscosity = make_membrane_viscosity(prec)
+    add_viscosity = make_membrane_viscosity(prec, mat_spec) if has_dm else None
     local_frame, shape_derivs_and_area, init_shell4_geom, shell4_reassemble_active_mass = (
         make_quad_geometry(prec, 9.0, oriented)
     )
@@ -354,11 +359,8 @@ def _build_shell4_kernels(
         if ok != 1:
             return
         if wp.static(has_dm):
-            # GLOBMAT uses the laminate's A11/rho for TYPE11 damping.
-            ssp = wp.where(prop_p.layered_ssp != 0, mat_p.ssp_layered, mat_p.ssp)
-            res, visc_work, damping = add_viscosity(
-                e, viscous, rate, res, area, thk, dt_old,
-                mat_p.rho, ssp, prop_p.dm,
+            res, visc_work = add_viscosity(
+                e, viscous, rate, res, area, dt_old, mat_p, prop_p,
                 wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
             )
             dE_int += visc_work
@@ -497,7 +499,7 @@ def _build_shell4_kernels(
         # 3D dilatational speed or the plane-stress law's stiffness bound.
         dt_e = cfl * l_char / c_sound
         if wp.static(has_dm):
-            dt_e *= damping
+            dt_e *= courant_damping(prop_p.dm)
 
         if not (
             wp.isfinite(dt_e) and dt_e > f_t(0.0) and wp.isfinite(dE_int)

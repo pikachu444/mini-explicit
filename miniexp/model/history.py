@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
@@ -84,6 +85,8 @@ class EnergyHistory:
 
         W_ext uses dx = dt * v_new. This timing difference can contribute
         an O(dt) discrepancy to either single-step ratio under load.
+        With zero reference energy each ratio is unity for a zero numerator
+        and undefined (NaN) otherwise. Reject overflow before publishing a sample.
         """
         total = kinetic_energy + internal_energy + hourglass_energy - external_work
         balanced = total - (rwall_normal_work + rwall_friction_work + contact_normal_work + contact_friction_work)
@@ -92,9 +95,19 @@ class EnergyHistory:
             if initial_energy is not None
             else (self.records[0].total_energy if self.records else total)
         )
-        if abs(ref) > 0.0:
+        if not math.isfinite(total):
+            raise RuntimeError(f"Nonfinite diagnostic total energy at cycle={cycle}")
+        if not math.isfinite(balanced):
+            raise RuntimeError(f"Nonfinite diagnostic balanced energy at cycle={cycle}")
+        if not math.isfinite(ref):
+            raise RuntimeError(f"Nonfinite diagnostic reference energy at cycle={cycle}")
+        if ref != 0.0:
             ratio = total / ref
             bal_ratio = balanced / ref
+            if not math.isfinite(ratio):
+                raise RuntimeError(f"Nonfinite diagnostic energy ratio at cycle={cycle}")
+            if not math.isfinite(bal_ratio):
+                raise RuntimeError(f"Nonfinite diagnostic energy balance ratio at cycle={cycle}")
         else:
             ratio = 1.0 if abs(total) == 0.0 else float("nan")
             bal_ratio = 1.0 if abs(balanced) == 0.0 else float("nan")

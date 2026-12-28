@@ -25,7 +25,9 @@ from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
 from miniexp.elements._shell_common import _get_prop_struct, make_reference_projection
-from miniexp.elements._shell_section import add_deletion_work, make_membrane_viscosity, make_section
+from miniexp.elements._shell_section import (
+    add_deletion_work, courant_damping, make_membrane_viscosity, make_section,
+)
 
 
 @functools.lru_cache(maxsize=4)
@@ -113,7 +115,8 @@ def make_tri3_geometry(prec: Precision, oriented: bool):
 
 @functools.lru_cache(maxsize=32)
 def _build_tri3_kernels(
-    law_type: str, failure_type: Optional[str], ish3n: int, prec: Precision
+    law_type: str, failure_type: Optional[str], ish3n: int, prec: Precision, section_viscosity: bool = False,
+    *, type1_integration: bool = False,
 ) -> Dict[str, Any]:
     if ish3n not in (1, 2):
         raise ValueError(f"Unsupported Ish3n={ish3n}")
@@ -136,9 +139,11 @@ def _build_tri3_kernels(
     geometry, init_tri3_geom, tri3_reassemble_active_mass = make_tri3_geometry(prec, oriented)
     Result = wp.types.vector(length=8, dtype=f_t)
     mat_g = mat_spec.tangent_shear
-    integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 0, rotate_stress=True)
-    has_dm = mat_spec.has_membrane_viscosity
-    add_viscosity = make_membrane_viscosity(prec, rotate_stress=True)
+    integrate = make_section(
+        mat_spec, call_mat_update, fail_spec, prec, 0, rotate_stress=True, type1_integration=type1_integration,
+    )
+    has_dm = mat_spec.has_membrane_viscosity or section_viscosity
+    add_viscosity = make_membrane_viscosity(prec, mat_spec, rotate_stress=True) if has_dm else None
 
     @wp.func
     def rotation(c: f_t, s: f_t) -> mat33_t:
@@ -299,10 +304,9 @@ def _build_tri3_kernels(
         if ok != 1:
             return
         if wp.static(has_dm):
-            ssp = wp.where(prop.layered_ssp != 0, mat.ssp_layered, mat.ssp)
-            res, visc_work, damping = add_viscosity(
-                e, viscous, rate, res, area, prop.thickness, dt_old,
-                mat.rho, ssp, prop.dm, old_to_mid, mid_to_cur,
+            res, visc_work = add_viscosity(
+                e, viscous, rate, res, area, dt_old, mat, prop,
+                old_to_mid, mid_to_cur,
             )
             work += visc_work
         if wp.static(oriented):
@@ -322,7 +326,7 @@ def _build_tri3_kernels(
         stable = stability_limit(area, f_t(area0[e]), prop, cs2, cd, px, py, ux, uy, vx, vy)
         dt_e = cfl * wp.min(length / cd, stable)
         if wp.static(has_dm):
-            dt_e *= damping
+            dt_e *= courant_damping(prop.dm)
         nx, ny, nxy = res[0], res[1], res[2]
         # Negative transpose of the current-configuration strain operator.
         # The A-weighted derivatives cancel the 1/A in that operator.

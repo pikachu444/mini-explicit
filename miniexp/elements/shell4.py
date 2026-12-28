@@ -31,7 +31,7 @@ from miniexp.model.entities import shell_hourglass_columns
 from miniexp.model.materials import LAW_PLASTIC_STATE_COLS
 from miniexp.precision import Precision
 
-_SHELL_PROP_FLOAT_FIELDS = ("thickness", "ashear", "hm", "hf", "hr", "vol_min_ratio")
+_SHELL_PROP_FLOAT_FIELDS = ("thickness", "ashear", "hm", "hf", "hr", "vol_min_ratio", "dm")
 
 
 @dataclass
@@ -65,6 +65,9 @@ class Shell4BlockState:
     _x0_init: Any = None
     orientation: Any = None
     viscous: Any = None
+    corner_order: Any = None
+    corner_force: Any = None
+    corner_moment: Any = None
 
 
 class _ShellHandler:
@@ -121,7 +124,6 @@ class _ShellHandler:
                 setattr(ps, name, float(val))
             if mat_spec.is_plane_stress:
                 ps.reference = prec.wp_vec3(*pr.unit_reference())
-                ps.dm = pr.dm
                 # TYPE11 builds a global material even with identical plies.
                 ps.layered_ssp = int(bool(pr.plies) and pr.plies[0].material_id is not None)
                 points = pr.section_points()
@@ -143,7 +145,15 @@ class _ShellHandler:
         n_ip_total = n_elem * max_ipts
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
         f_t, m_t = prec.wp_float, prec.wp_mat33
+        order = corner_f = corner_m = None
+        if kernels.get("gather") is not None:
+            if block.conn.size > np.iinfo(np.int32).max:
+                raise ValueError("Shell corner count exceeds device int32 indexing")
+            order = to_int32_device(np.argsort(block.conn, axis=None, kind="stable"), device)
+            corner_f = wp.empty(block.conn.size, dtype=prec.wp_vec3, device=device)
+            corner_m = wp.empty(block.conn.size, dtype=prec.wp_vec3, device=device)
         return self.state_type(
+            corner_order=order, corner_force=corner_f, corner_moment=corner_m,
             block=block, device=device, prec=prec, kernels=kernels,
             n_elem=n_elem, max_ipts=max_ipts,
             conn=conn,
@@ -162,7 +172,7 @@ class _ShellHandler:
             orientation=(wp.zeros(n_elem, dtype=prec.wp_vec3, device=device)
                          if mat_spec.is_plane_stress else None),
             viscous=(wp.zeros(n_elem, dtype=prec.wp_vec3, device=device)
-                     if mat_spec.has_membrane_viscosity else None),
+                     if block.has_section_viscosity else None),
             _x0_init=(
                 nodes if isinstance(nodes, wp.array)
                 else wp.array(nodes, dtype=wp.vec3d, device=device)
@@ -237,10 +247,12 @@ class _ShellHandler:
         if omega is None or moment is None:
             raise RuntimeError(f"{self.elem_type}.launch_internal_forces requires omega and moment")
         f_t = b.prec.wp_float
+        gather = b.kernels.get("gather")
+        out_f, out_m = (b.corner_force, b.corner_moment) if gather is not None else (f, moment)
         wp.launch(
             b.kernels["internal_forces"], dim=b.n_elem, device=b.device,
             inputs=[
-                b.conn, b.elem_ids, x, v, omega, f, moment,
+                b.conn, b.elem_ids, x, v, omega, out_f, out_m,
                 b.elem_mat_idx, b.elem_prop_idx,
                 b.mat_params_arr, b.aux_f, b.aux_i, b.fail_params_arr, b.prop_params_arr,
                 b.area0, b.active, b.stress, b.state, b.fail_state, b.hg_state,
@@ -248,6 +260,9 @@ class _ShellHandler:
                 b.orientation, b.viscous,
             ],
         )
+        if gather is not None:
+            wp.launch(gather, dim=len(b.corner_order), device=b.device,
+                      inputs=[b.conn, b.corner_order, b.active, out_f, out_m, f, moment])
 
     def extract_cell_fields(self, block_state: Shell4BlockState) -> Dict[str, np.ndarray]:
         b = block_state
@@ -271,8 +286,8 @@ class _ShellHandler:
             "pressure": np.sum(pressure, axis=1) / elem_n_ipts,
             "active": np.asarray(b.active.numpy(), dtype=np.int32),
         }
-        if b.orientation is not None:
-            # An arithmetic IP average biases unequal layers and Gauss weights.
+        if b.orientation is not None or b.block.type1_integration:
+            # Unequal ply thicknesses and TYPE1 endpoint weights preclude a simple mean.
             for pid, prop in b.block.properties.items():
                 rows = b.block.prop_ids == pid
                 weights = prop.section_points()[:, 1] / prop.thickness
@@ -299,9 +314,14 @@ class Shell4Handler(_ShellHandler):
     @staticmethod
     def _kernels(block: ElementBlock, prec: Precision) -> Dict[str, Any]:
         if block.formulation == 1:
-            return _build_shell4_kernels(block.law_type, block.failure_type, prec)
+            return _build_shell4_kernels(
+                block.law_type, block.failure_type, prec, type1_integration=block.type1_integration,
+            )
         if block.formulation == 24:
             from ._shell4_qeph_kernels import _build_shell4_qeph_kernels
 
-            return _build_shell4_qeph_kernels(block.law_type, block.failure_type, prec)
+            return _build_shell4_qeph_kernels(
+                block.law_type, block.failure_type, prec, block.has_section_viscosity,
+                type1_integration=block.type1_integration,
+            )
         raise ValueError(f"Unsupported Ishell={block.formulation}")

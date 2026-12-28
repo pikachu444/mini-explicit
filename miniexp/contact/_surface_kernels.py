@@ -17,6 +17,21 @@ wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 FLOAT32_CUTOFF = 5.0e-4
 
 
+@wp.func
+def incident(
+    indptr: wp.array(dtype=wp.int64), indices: wp.array(dtype=wp.int32), n: int, s: int,
+):
+    # OpenCourant engine/source/interfaces/intsort/inter7_candidate_pairs.F90:227-247.
+    # Rows are short and sorted. A neighbouring facet sharing some other
+    # vertex remains eligible even if it belongs to the very same part.
+    i = indptr[n]
+    while i < indptr[n + 1]:
+        if indices[i] >= s:
+            return indices[i] == s
+        i += wp.int64(1)
+    return False
+
+
 @wp.kernel(enable_backward=False)
 def sync_active(
     owners: wp.array2d(dtype=wp.int32),
@@ -42,6 +57,7 @@ def detach_slaves(
     nodes: wp.array(dtype=wp.int32),
     initial_count: wp.array(dtype=wp.int32),
     count: wp.array(dtype=wp.int32),
+    active: wp.array(dtype=wp.int32),
     slot_seg_id: wp.array2d(dtype=wp.int32),
     slot_side: wp.array2d(dtype=wp.int32),
     slot_ft: wp.array2d(dtype=Any),
@@ -52,9 +68,13 @@ def detach_slaves(
     n = nodes[i]
     if n >= 0 and initial_count[i] > 0 and count[n] == 0:
         nodes[i] = -1
-        # Only incremental interfaces allocate history rows.
-        if slot_seg_id.shape[0] > 0:
-            for j in range(4):
+    # OpenCourant engine/source/interfaces/interf/check_surface_state.F:166-204.
+    # Also invalidate a surviving secondary's history on a deleted facet,
+    # including when the current time is outside the force window.
+    if slot_seg_id.shape[0] > 0:
+        for j in range(4):
+            s = slot_seg_id[i, j]
+            if nodes[i] < 0 or (s >= 0 and active[s] == 0):
                 clear_friction_slot(i, j, slot_seg_id, slot_side, slot_ft)
 
 
@@ -125,14 +145,15 @@ def get_bounds_kernel(prec: Precision):
     return bounds
 
 
-@lru_cache(maxsize=1)
-def get_initial_separation_kernel():
+@lru_cache(maxsize=2)
+def get_initial_separation_kernel(self_contact: bool):
     """Compare the same bilinear/triangular projection before and after coordinate packing."""
     project = get_projection(get_precision("float64"))
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def check(
         bvh_id: wp.uint64, reference_node: int, conn: wp.array2d(dtype=wp.int32),
+        indptr: wp.array(dtype=wp.int64), indices: wp.array(dtype=wp.int32),
         slaves: wp.array(dtype=wp.int32), original: wp.array(dtype=wp.vec3d),
         packed: wp.array(dtype=wp.vec3f), gap: wp.array(dtype=wp.float32),
         original_gap: wp.float64, master_error: wp.vec3d,
@@ -152,6 +173,9 @@ def get_initial_separation_kernel():
         query = wp.bvh_query_aabb(bvh_id, lower, upper)
         s = int(0)
         while wp.bvh_query_next(query, s):
+            if wp.static(self_contact):
+                if incident(indptr, indices, n, s):
+                    continue
             a = conn[s, 0]
             b = conn[s, 1]
             c = conn[s, 2]
@@ -162,7 +186,9 @@ def get_initial_separation_kernel():
                 wp.vec3d(packed[c]), wp.vec3d(packed[d]), count,
             )
             exact, normal, w = project(original[n], original[a], original[b], original[c], original[d], count)
-            distance = wp.length(wp.vec3d(wp.vec3f(delta)))
+            # The penalty kernel keeps the packed geometry's projection
+            # in double precision through branch selection.
+            distance = wp.length(delta)
             before = wp.length(exact)
             # Apply the same float32 singularity rule to both geometries
             # to distinguish genuine cutoff events from packing artifacts.

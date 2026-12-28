@@ -27,4 +27,7 @@ class Tri3Handler(_ShellHandler):
     def _kernels(block: ElementBlock, prec: Precision) -> Dict[str, Any]:
         from ._tri3_kernels import _build_tri3_kernels
 
-        return _build_tri3_kernels(block.law_type, block.failure_type, block.formulation, prec)
+        return _build_tri3_kernels(
+            block.law_type, block.failure_type, block.formulation, prec,
+            block.has_section_viscosity, type1_integration=block.type1_integration,
+        )

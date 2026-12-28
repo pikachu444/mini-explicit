@@ -46,6 +46,13 @@ class ContactSurface:
         # Both build and query fetch this same point directly on the device.
         self.reference_node = int(data.conn[0, 0])
         self.conn = wp.array(data.conn, dtype=wp.int32, device=self.device)
+        if spec.self_contact:
+            indptr, indices = data.node_to_segments(model.num_nodes)
+            self.excluded_csr_indptr = wp.array(indptr, dtype=wp.int64, device=self.device)
+            self.excluded_csr_indices = wp.array(indices, dtype=wp.int32, device=self.device)
+        else:
+            self.excluded_csr_indptr = wp.empty(0, dtype=wp.int64, device=self.device)
+            self.excluded_csr_indices = wp.empty(0, dtype=wp.int32, device=self.device)
         self.seg_active = wp.ones(self.count, dtype=wp.int32, device=self.device)
         self.owners: list[tuple[wp.array, wp.array]] = []
         if spec.delete_segments_on_fail:
@@ -78,8 +85,9 @@ class ContactSurface:
             master = nodes[data.node_indices]
             error = np.max(np.abs(master - master.astype(np.float32)), axis=0)
             wp.launch(
-                get_initial_separation_kernel(), dim=len(slave_nodes), device=self.device,
-                inputs=[self.bvh.id, self.reference_node, self.conn, slave_nodes,
+                get_initial_separation_kernel(spec.self_contact), dim=len(slave_nodes), device=self.device,
+                inputs=[self.bvh.id, self.reference_node, self.conn,
+                        self.excluded_csr_indptr, self.excluded_csr_indices, slave_nodes,
                         wp.array(nodes, dtype=wp.vec3d, device=self.device), x, self.gap,
                         float(data.gap[0]), wp.vec3d(*error),
                         spec.penalty_law == "hyperbolic_gap", status],
@@ -95,13 +103,15 @@ class ContactSurface:
         self, x: wp.array, v: wp.array, predicted: wp.array, horizon: wp.array, status: wp.array,
         wall_bounds: wp.array,
     ) -> None:
-        for pairs, active in self.owners:
-            wp.launch(sync_active, dim=len(pairs), inputs=[pairs, active, self.seg_active], device=self.device)
         wp.launch(
             self._bounds, dim=self.count, device=self.device,
             inputs=[x, v, predicted, self.reference_node, self.conn, self.seg_active, self.gap,
                     self.half_thickness, horizon, self.lower, self.upper, status, wall_bounds],
         )
+
+    def sync_owners(self) -> None:
+        for pairs, active in self.owners:
+            wp.launch(sync_active, dim=len(pairs), inputs=[pairs, active, self.seg_active], device=self.device)
 
     def update(
         self, x: wp.array, v: wp.array, predicted: wp.array, horizon: wp.array,

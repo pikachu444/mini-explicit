@@ -199,6 +199,8 @@ def make_johnson_cook_failure_spec(prec: Precision) -> FailureLawSpec:
 
     return FailureLawSpec(
         fail_type="fail_johnson_cook",
+        # engine/source/materials/fail/johnson_cook/fail_johnson_c.F:110-119
+        shell_in_plane_stress=True,
         n_fail_state=1,
         param_struct=JohnsonCookFailParams,
         pack_params=pack_params,

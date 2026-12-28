@@ -48,7 +48,10 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, make_j2_hardening, make_j2_yield_stress
+from miniexp.materials.base import (
+    MaterialLawSpec, make_j2_hardening, make_j2_yield_stress, make_power_law_evaluators,
+    packed_young_modulus, uniaxial_membrane_speed,
+)
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, JohnsonCookMaterial
 from miniexp.precision import Precision
@@ -84,21 +87,24 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
         return f_t(1.0)
 
     @wp.func
-    def eval_yield(
-        ep: f_t,
-        ep_dot: f_t,
-        p: Law02Params,
-        aux_f: wp.array(dtype=f_t),
-        aux_i: wp.array(dtype=wp.int32),
+    def hardening_power(strain: f_t, exponent: f_t) -> f_t:
+        # CPU and CUDA powf can round differently even for a square root.
+        # Evaluate both the yield and its derivative consistently before narrowing.
+        return f_t(wp.pow(wp.float64(strain), wp.float64(exponent)))
+
+    @wp.func
+    def evaluate(
+        ep: f_t, derivative_ep: f_t, ep_dot: f_t, p: Law02Params,
     ) -> tuple[f_t, f_t, f_t]:
         base = p.A
         hard = f_t(0.0)
         if p.B > f_t(0.0):
             if ep > f_t(0.0):
-                base = base + p.B * wp.pow(ep, p.n)
-                hard = p.B * p.n * wp.pow(ep, p.n - f_t(1.0))
+                base = base + p.B * hardening_power(ep, p.n)
             elif p.n == f_t(0.0):
                 base = base + p.B
+            if derivative_ep > f_t(0.0):
+                hard = p.B * p.n * hardening_power(derivative_ep, p.n - f_t(1.0))
 
         factor = rate_factor(p, ep_dot)
         d_factor = f_t(0.0)
@@ -113,6 +119,7 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
                 return cap, f_t(0.0), d_cap
         return sy, hard * factor, base * d_factor
 
+    eval_yield, trial_factors = make_power_law_evaluators(prec, Law02Params, evaluate)
     update_stress = make_j2_update(prec, Law02Params, eval_yield)
 
     @wp.func
@@ -182,6 +189,10 @@ def make_law02_spec(prec: Precision) -> MaterialLawSpec:
         pack_params=pack_params,
         update_stress=update_stress,
         sound_speed=sound_speed,
+        membrane_speed=uniaxial_membrane_speed,
+        elastic_transverse_shear=True,
+        type1_rate_update=make_j2_update(prec, Law02Params, eval_yield, use_section_rate=True),
+        shell_trial_factors=trial_factors,
         tangent_shear=tangent_shear,
         young_modulus=packed_young_modulus,
         beam_work_factor=rate_factor,

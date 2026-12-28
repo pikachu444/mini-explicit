@@ -11,9 +11,12 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - `warp_perf.md` — Warp JIT cache behavior, compile-time drivers, CPU vs CUDA crossover measurements
 - `opencourant_map.md` — Exact OpenCourant Fortran ↔ `miniexp` Python module correspondence and sign conventions
 
-## Current Architectural Baseline (post-M7 / Pre-M8)
+## Current Architectural Baseline (post-M10)
 
-- **Milestones complete**: **M0–M7**
+- **Milestones complete**: **M0–M10** (M9 baseline: `2,614 passed`; M10 full unfiltered run: `3,214 passed, 0 failed, 0 errors, 0 skipped`, followed by approved fast post-fix rerun: `3,012 passed` fast suite + `885 passed` targeted 8-file suite, `0 failed, 0 errors, 0 skipped`; Design & Correctness auditors both `PASS WITH NOTES` with zero P0/P1).
+  - M8 introduced 1D `truss`, `beam`, and `spring` elements with polymorphic `Property` capability selection.
+  - M9 introduced directed `/INTER/TYPE7` penalty contact and Coulomb friction (`fa43632`), extracted event orchestration into `miniexp/_contact_orchestrator.py` (`0742f84`), and added `docs/verification.md` with simulation-generated SVGs (`06d6e81`).
+  - M10 adds `tri3`/`shell4` `/INTER/TYPE7` self-contact (`self_contact=True`), device-resident CSR direct-incidence adjacency exclusion (`excluded_csr_indptr`/`excluded_csr_indices`), `wp.vec3d` contact/load accumulators, deletion-aware friction cleanup, `separated()`/convex-Hessian optimizations, time-varying load curves with independent host preflight, overflow-safe KE, exact CSR memory accounting, plus shell correctness fixes uncovered by `dt`-matched closed-tube debugging (OpenCourant TYPE1 `Dm=0.015` membrane viscosity with `MaterialLawSpec` wave-speed hook, plane-stress secant convergence past return-map switches, TYPE1 integration/transverse-shear/plastic-stabilization fixes, deterministic QEPH corner gather with f64 force/moment accumulation, f64 LAW2 hardening/rigid-spin projection, and Hill/TYPE1 fail-fast validation). Closed square-tube native L2 is `12.60%` (f32) / `12.90%` (f64) and `13.90%` at matched 80 ns (`<= 15%` hard gates passing across CPU/CUDA × f32/f64). See `docs/verification.md` and `docs/m10_tube.md`.
   - Elements: `hex8` (`Isolid=1, 24`), `tet4` (`Itetra4=0, 1000`), `shell4` (`Ishell=1` BT, `Ishell=24` QEPH), `tri3` (`Ish3n=1, 2`), rigid wall (`/RWALL/PLANE`).
   - Materials: `LAW1`, `LAW2` (Johnson-Cook + Zerilli-Armstrong), `LAW25` (Tsai-Wu composite shell), `LAW32` (Hill), `LAW34` / `/VISC/PRONY`, `LAW36`, `LAW42`, `LAW43` (Hill tab), `LAW44`, `LAW70`.
   - Composable failures: `none`, `fail_plastic_strain`, `fail_johnson_cook`, `fail_composite`.
@@ -24,7 +27,7 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - **Shared-layer decoupling (`AGENTS.md` §2)**:
   - Shared layers (`elements/`, `model/core.py`, `model/entities.py`, `solver.py`, `_solver_kernels.py`, `resources.py`, `contact/`) contain zero concrete `Material`/`FailureModel` imports/references, zero `isinstance` chains, and zero hardcoded `law_type`/`fail_type` branches.
   - `MaterialLawSpec` and `FailureLawSpec` live in `miniexp/materials/base.py`; `miniexp/materials/failure.py` imports zero `law*` modules.
-- **Independent governance**: `.codex/agents/design_auditor.toml` (`gpt-6.3-astra`, `xhigh`, read-only) audits layering, coupling, capability flags/hooks, Warp invariants, file-size budgets, and AST guardrails before milestone commits.
+- **Independent governance**: `.codex/agents/design_auditor.toml` (`gpt-6.3-astra`, `xhigh`, read-only) audits layering, coupling, capability flags/hooks, Warp invariants, module cohesion, and AST guardrails before milestone commits.
 
 ## Resolved Historical Debts
 
@@ -36,11 +39,10 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - **`R6-H01`** (High, synthetic): `io/rad/cards.py` ambiguous fixed vs free auto-guessing.
 - **`R6-H02` / `R6-H03` / `R6-M01`** (High/Medium, synthetic): `law36_bracket.py` & `law36_plas_tab.py` near-knot/rounding edge cases.
 
-## Upcoming Milestones (M8–M13)
+## Upcoming Milestones (M10.5a–M13)
 
-- **M8**: 1D structural elements (`truss`, `beam`, `spring`, 6-DOF beam kinematics & section properties; separate rotational capability from shell-only assumptions).
-- **M9**: Node-to-surface penalty contact (`wp.HashGrid` / `wp.Bvh` broad phase, Coulomb friction, contact stiffness & memory scaling).
-- **M10**: Self-contact (adjacency exclusion, deletion-aware active surfaces, thin-walled crush stability).
-- **M11**: Tied contact (kinematic constraints, mass/inertia/BCS interactions).
+- **M10.5a**: `/INTER/TYPE24` & `/INTER/TYPE25` symmetric surface-to-surface linear penalty contact + `hex8`/`tet4` outer skin & parent-element exclusion.
+- **M10.5b**: `/INTER/TYPE24` & `/INTER/TYPE25` edge contact (`Iedge`, free-edge updates after deletion) and `/INTER/TYPE11` as specified.
+- **M11**: Tied contact (`/INTER/TYPE2`, kinematic constraints, mass/inertia/BCS interactions).
 - **M12**: LS-DYNA `.k` reader (format-neutral IR & unit conversion reuse, zero Radioss leakage).
 - **M13**: Performance scaling (100k–1M elements on CPU/GPU, specialization-cache churn, precision profiling).

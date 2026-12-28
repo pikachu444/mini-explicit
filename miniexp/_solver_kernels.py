@@ -21,6 +21,8 @@ wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 from miniexp.contact._status import report_contact_error
 from miniexp.precision import Precision
 
+STATUS_LOAD_NUMERICS = 10
+
 
 @functools.lru_cache(maxsize=4)
 def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
@@ -39,31 +41,55 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
             dt_min_buf[0] = dt_max
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
-    def add_constant_loads(
+    def add_loads(
         load_nodes: wp.array(dtype=wp.int32),
         load_forces: wp.array(dtype=vec3_t),
-        f: wp.array(dtype=vec3_t),
+        scale: f_t,
+        external: wp.array(dtype=wp.vec3d),
     ):
         tid = wp.tid()
         nid = load_nodes[tid]
-        wp.atomic_add(f, nid, load_forces[tid])
+        wp.atomic_add(external, nid, wp.vec3d(load_forces[tid]) * wp.float64(scale))
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def resolve_loads(
+        external: wp.array(dtype=wp.vec3d),
+        f: wp.array(dtype=vec3_t),
+        status: wp.array(dtype=wp.int32),
+    ):
+        i = wp.tid()
+        # Round the resultant once. Work must use exactly this same load,
+        # independently of subsequent contact and constraint forces.
+        applied = vec3_t(external[i])
+        total = f[i] + applied
+        if not wp.isfinite(applied) or not wp.isfinite(total):
+            wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+            return
+        external[i] = wp.vec3d(applied)
+        f[i] = total
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def accumulate_load_work(
-        load_nodes: wp.array(dtype=wp.int32),
-        load_forces: wp.array(dtype=vec3_t),
+        external: wp.array(dtype=wp.vec3d),
         v: wp.array(dtype=vec3_t),
+        x: wp.array(dtype=vec3_t),
         mass: wp.array(dtype=wp.float64),
         dt: f_t,
         energy_buf: wp.array(dtype=wp.float64),
+        status: wp.array(dtype=wp.int32),
     ):
-        tid = wp.tid()
-        nid = load_nodes[tid]
+        nid = wp.tid()
+        if not wp.isfinite(v[nid]) or not wp.isfinite(x[nid]):
+            wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+            return
         # An orphan can retain velocity but no longer responds to the load.
         if mass[nid] <= wp.float64(0.0):
             return
-        dw = wp.dot(wp.vec3d(load_forces[tid]), wp.vec3d(v[nid])) * wp.float64(dt)
-        wp.atomic_add(energy_buf, 2, dw)
+        dw = wp.dot(external[nid], wp.vec3d(v[nid]) * wp.float64(dt))
+        if dw != wp.float64(0.0):
+            previous = wp.atomic_add(energy_buf, 2, dw)
+            if not wp.isfinite(previous + dw):
+                wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def predict_contact_velocity(
@@ -71,8 +97,8 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         mass: wp.array(dtype=wp.float64), bc_mask: wp.array(dtype=wp.int32),
         dt_min: wp.array(dtype=f_t), dt_old: wp.float64, cap: f_t,
         horizon: wp.array(dtype=f_t), start: wp.array(dtype=vec3_t), predicted: wp.array(dtype=vec3_t),
-        event: int, prior_n: wp.array(dtype=vec3_t), prior_t: wp.array(dtype=vec3_t),
-        normal: wp.array(dtype=vec3_t), tangent: wp.array(dtype=vec3_t), status: wp.array(dtype=wp.int32),
+        event: int, prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d),
+        normal: wp.array(dtype=wp.vec3d), tangent: wp.array(dtype=wp.vec3d), status: wp.array(dtype=wp.int32),
     ):
         # For any accepted h in [0,H], the drift velocity interpolates these
         # two endpoints. Freeze H before any swept pair can reduce dt_min.
@@ -83,8 +109,8 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         before = wp.vec3d(force[i])
         after = before
         if event != 0:
-            before += wp.vec3d(prior_n[i]) + wp.vec3d(prior_t[i])
-            after += wp.vec3d(normal[i]) + wp.vec3d(tangent[i])
+            before += prior_n[i] + prior_t[i]
+            after += normal[i] + tangent[i]
         lo = wp.vec3d(v[i])
         hi = lo
         if mass[i] > wp.float64(0.0):
@@ -106,9 +132,9 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         nodal_k: wp.array(dtype=wp.float64),
         nodal_kc: wp.array(dtype=wp.vec2d),
         force: wp.array(dtype=vec3_t),
-        normal: wp.array(dtype=vec3_t), friction: wp.array(dtype=vec3_t),
-        prior_n: wp.array(dtype=vec3_t), prior_t: wp.array(dtype=vec3_t),
-        energy: wp.array(dtype=wp.float64),
+        normal: wp.array(dtype=wp.vec3d), friction: wp.array(dtype=wp.vec3d),
+        prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d),
+        assemble: bool, energy: wp.array(dtype=wp.float64),
         dt_min: wp.array(dtype=f_t),
         cfl: f_t,
         bc_mask: wp.array(dtype=wp.int32),
@@ -116,12 +142,16 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
     ):
         # OpenCourant engine/source/time_step/dtnoda.F, nodal stiffness limit.
         i = wp.tid()
+        # Combine all interfaces once, before predicting a sweep. At a window
+        # boundary the split kick must wait for the accepted timestep.
+        if assemble:
+            force[i] = force[i] + vec3_t(normal[i] + friction[i])
         # This also runs at final synchronization, after the last work reduction.
         if i == 0 and (not wp.isfinite(energy[5]) or not wp.isfinite(energy[6])):
             report_contact_error(status, 7)
         if (not wp.isfinite(nodal_k[i]) or not wp.isfinite(nodal_kc[i]) or not wp.isfinite(force[i])
-                or not wp.isfinite(normal[i]) or not wp.isfinite(friction[i])
-                or not wp.isfinite(prior_n[i]) or not wp.isfinite(prior_t[i])):
+                or not wp.isfinite(vec3_t(normal[i])) or not wp.isfinite(vec3_t(friction[i]))
+                or not wp.isfinite(vec3_t(prior_n[i])) or not wp.isfinite(vec3_t(prior_t[i]))):
             report_contact_error(status, 7)
             return
         if mass[i] <= wp.float64(0.0):
@@ -162,21 +192,21 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def assemble_window_kick(
-        force: wp.array(dtype=vec3_t), normal: wp.array(dtype=vec3_t), friction: wp.array(dtype=vec3_t),
-        prior_n: wp.array(dtype=vec3_t), prior_t: wp.array(dtype=vec3_t), previous: f_t, following: f_t,
+        force: wp.array(dtype=vec3_t), normal: wp.array(dtype=wp.vec3d), friction: wp.array(dtype=wp.vec3d),
+        prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d), previous: wp.float64, following: wp.float64,
         status: wp.array(dtype=wp.int32),
     ):
         i = wp.tid()
         normal[i] = previous * prior_n[i] + following * normal[i]
         friction[i] = previous * prior_t[i] + following * friction[i]
-        force[i] = force[i] + normal[i] + friction[i]
-        if not wp.isfinite(force[i]) or not wp.isfinite(normal[i]) or not wp.isfinite(friction[i]):
+        force[i] = force[i] + vec3_t(normal[i] + friction[i])
+        if not wp.isfinite(force[i]) or not wp.isfinite(vec3_t(normal[i])) or not wp.isfinite(vec3_t(friction[i])):
             report_contact_error(status, 7)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def accumulate_contact_work(
-        normal: wp.array(dtype=vec3_t),
-        friction: wp.array(dtype=vec3_t),
+        normal: wp.array(dtype=wp.vec3d),
+        friction: wp.array(dtype=wp.vec3d),
         mass: wp.array(dtype=wp.float64),
         before: wp.array(dtype=vec3_t),
         after: wp.array(dtype=vec3_t),
@@ -194,8 +224,8 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
             mid = half * wp.vec3d(before[i]) + half * wp.vec3d(after[i])
             # A large force times velocity may overflow even when the impulse
             # and its work are finite. Scale before forming the dot product.
-            jn = wp.float64(dt_half) * wp.vec3d(normal[i])
-            jt = wp.float64(dt_half) * wp.vec3d(friction[i])
+            jn = wp.float64(dt_half) * normal[i]
+            jt = wp.float64(dt_half) * friction[i]
             wp.atomic_add(energy, 5, wp.dot(jn, mid))
             wp.atomic_add(energy, 6, wp.dot(jt, mid))
 
@@ -283,8 +313,10 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         ke_out: wp.array(dtype=wp.float64),
     ):
         tid = wp.tid()
-        vi = wp.vec3d(v[tid])
-        ke_i = wp.float64(0.5) * mass[tid] * wp.dot(vi, vi)
+        # A small mass can make KE finite even when |v|² overflows. Apply
+        # the half before the dot so twice the energy need not fit either.
+        vi = wp.sqrt(mass[tid]) * wp.vec3d(v[tid])
+        ke_i = wp.dot(wp.float64(0.5) * vi, vi)
         wp.atomic_add(ke_out, 0, ke_i)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
@@ -380,17 +412,6 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         omega[tid] = vec3_t(wx, wy, wz)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
-    def compute_rot_kinetic_energy_f64(
-        rot_mass: wp.array(dtype=wp.float64),
-        omega: wp.array(dtype=vec3_t),
-        ke_out: wp.array(dtype=wp.float64),
-    ):
-        tid = wp.tid()
-        wi = wp.vec3d(omega[tid])
-        ke_i = wp.float64(0.5) * rot_mass[tid] * wp.dot(wi, wi)
-        wp.atomic_add(ke_out, 0, ke_i)
-
-    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def clamp_orphaned_rot_mass(
         rot_mass: wp.array(dtype=wp.float64),
         node_elem_count: wp.array(dtype=wp.int32),
@@ -401,7 +422,8 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
 
     return {
         "zero_forces_and_dt": zero_forces_and_dt,
-        "add_constant_loads": add_constant_loads,
+        "add_loads": add_loads,
+        "resolve_loads": resolve_loads,
         "accumulate_load_work": accumulate_load_work,
         "limit_contact_dt": limit_contact_dt,
         "predict_contact_velocity": predict_contact_velocity,
@@ -417,7 +439,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         "project_bc_rot_velocity": project_bc_rot_velocity,
         "compute_rot_acceleration_and_bc": compute_rot_acceleration_and_bc,
         "leapfrog_rot_step": leapfrog_rot_step,
-        "compute_rot_kinetic_energy_f64": compute_rot_kinetic_energy_f64,
+        "compute_rot_kinetic_energy_f64": compute_kinetic_energy_f64,
         "clamp_orphaned_rot_mass": clamp_orphaned_rot_mass,
     }
 

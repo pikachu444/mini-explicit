@@ -52,7 +52,7 @@ class _PendingType7:
 
     def resolve(
         self, interface_id: int, surfaces: dict[int, ContactSurfaceSpec],
-        resolve_grnod: Callable[[int], np.ndarray],
+        resolve_grnod: Callable[[int], np.ndarray], resolve_surface_nodes: Callable[[int], np.ndarray],
     ) -> PenaltyContact:
         if self.surface_id not in surfaces:
             raise ValueError(f"{self.ctx}: undefined surface ID={self.surface_id}")
@@ -60,8 +60,12 @@ class _PendingType7:
             slave_nodes = resolve_grnod(self.group_id)
         except KeyError as exc:
             raise ValueError(f"{self.ctx}: undefined node group ID={self.group_id}") from exc
+        # TYPE7 has no separate self-contact flag. Distinct group IDs can
+        # share vertices, including /GRNOD/NODE against an explicit /SURF/SEG.
+        overlap = np.isin(slave_nodes, resolve_surface_nodes(self.surface_id)).any()
         return PenaltyContact(
             surface=surfaces[self.surface_id], slave_nodes=slave_nodes, interface_id=interface_id,
+            self_contact=bool(overlap),
             stiffness_scale=self.stiffness_scale, stiffness=self.stiffness,
             friction_coeff=self.friction_coeff, gap_min=self.gap_min,
             t_start=self.t_start, t_stop=self.t_stop, vis_n=self.vis_n, vis_t=self.vis_t,
@@ -94,20 +98,23 @@ def _parse_type7(st: _RadState, hdr: list[str], lines: list[str], lineno: int) -
         friction, [_I, _I, _F, _I, _I, _I, _F, _I], ctx=ctx,
     )
     for name, value in (
-        ("Ithe", ithe), ("Igap", igap), ("Iedge/Multimp", reserved), ("Ibag", ibag),
+        ("Ithe", ithe), ("Iedge/Multimp", reserved), ("Ibag", ibag),
         ("Icurv", icurv), ("Iadm", iadm), ("Fscale_gap", fscale), ("Gap_max", gapmax),
         ("Fpenmax", fpenmax), ("Itied", itied), ("Ists", ists), ("Stmin", stmin),
-        ("Stmax", stmax), ("%mesh_size", size), ("Dtmin", dtmin), ("Irem_gap", irem_gap),
-        ("Irem_i2", irem_i2), ("IBC", ibc), ("Bumult", bumult), ("Ifric", ifric),
+        ("Stmax", stmax), ("%mesh_size", size), ("Dtmin", dtmin),
+        ("IBC", ibc), ("Bumult", bumult), ("Ifric", ifric),
         ("Ifiltr", ifiltr), ("Xfreq", freq), ("sens_ID", sensor), ("fct_IDF", curve),
         ("AscaleF", ascale), ("fric_ID", fric_id),
     ):
         if value:
             raise ValueError(f"Unsupported {name}={value} in {ctx}")
-    # definter.F maps Inacti=0 and 1000 to the same no-action mode when
-    # /DEFAULT/INTER/TYPE7 is absent. No initial displacement or gap change.
+    # Without /DEFAULT/INTER/TYPE7, definter.F and hm_read_inter_type07.F
+    # map explicit Igap/Idel/Inacti=1000 and Irem_i2=3 to internal zero.
+    # Both Irem_gap=0 and 1 keep only the unconditional vertex exclusion
+    # in engine/source/interfaces/intsort/inter7_candidate_pairs.F90.
     for name, value, supported in (
-        ("Istf", istf, (0, 1)), ("Idel", idel, (0, 2)),
+        ("Istf", istf, (0, 1)), ("Igap", igap, (0, 1000)), ("Idel", idel, (0, 2, 1000)),
+        ("Irem_gap", irem_gap, (0, 1)), ("Irem_i2", irem_i2, (0, 3)),
         ("Inacti", inacti, (0, 1000)), ("Iform", iform, (0, 1, 2)),
     ):
         if value not in supported:

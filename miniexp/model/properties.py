@@ -201,14 +201,18 @@ class ShellPly:
 class ShellProperty(Property):
     """Shell element property card (OpenCourant /PROP/SHELL, /PROP/TYPE1).
 
-    BT (1), QEPH (24), and C0 triangles (1/2) share 1..9 Gauss points.
+    BT (1), QEPH (24), and C0 triangles (1/2) use 1..9 Gauss points by
+    default. Imported TYPE1 sections integrate piecewise-linear stresses
+    between uniformly spaced fibers, including the two shell surfaces.
     Oriented BT and C0 laminates use one midpoint per ply on native cards,
     or two Gauss points per ply for exact elastic bending in the Python API.
     The initial global reference projects onto the shell. Angles are degrees
     about its positive normal. A missing Python reference uses local axis 1.
     For QEPH, hm, hf and hr weight membrane, transverse and rotational
     viscosity respectively. Zero coefficients leave the physical stiffness
-    intact. Imported QEPH cards set all three to Dn (default 0.015).
+    intact. Imported QEPH cards set all three to Dn (default 0.015)
+    and independently set dm=0.015 for membrane resultants. Direct Python
+    sections retain explicit control of membrane viscosity (zero by default).
     Stabilization limits Poisson's ratio to [-0.999, 0.499] and retains
     the sign of the off-diagonal elastic stiffness.
     """
@@ -231,6 +235,7 @@ class ShellProperty(Property):
     plies: Tuple[ShellPly, ...] = ()
     oriented: bool = False
     dm: float = 0.0
+    type1_integration: bool = False
 
     def contact_surface_topology(self, elem_type: str) -> tuple[tuple[int, ...], ...]:
         self.validate_for_element(elem_type)
@@ -252,7 +257,8 @@ class ShellProperty(Property):
 
     @property
     def has_orientation(self) -> bool:
-        return bool(self.oriented or self.reference is not None or self.phi_ref or self.plies or self.dm)
+        return bool(self.oriented or self.reference is not None or self.phi_ref or self.plies
+                    or (self.dm and self.ishell != 24))
 
     def validate(self) -> None:
         prop_id = self.prop_id
@@ -288,18 +294,33 @@ class ShellProperty(Property):
         shell_hourglass_columns(elem_type, formulation)
         return int(formulation)
 
+    def block_group_key(self, elem_type: str) -> tuple[int, bool]:
+        return self.formulation_for(elem_type), self.type1_integration
+
     def estimate_block_bytes(self, block: Any, fsize: int) -> int:
         hg = shell_hourglass_columns(block.elem_type, block.formulation)
+        if any(p.type1_integration != self.type1_integration for p in block.properties.values()):
+            raise ValueError("Mixed shell integration rules in one block")
         points = max(p.integration_points() for p in block.properties.values())
-        return _material_bytes(block, fsize, 9, points=points, extra=hg) + block.shell_property_bytes(fsize)
+        # Float32 QEPH gathers a stable permutation and two vec3f per corner.
+        gather = block.elem_type == "shell4" and block.formulation == 24 and fsize == 4
+        corners = block.conn.size * (4 + 6 * fsize) if gather else 0
+        return (_material_bytes(block, fsize, 9, points=points, extra=hg)
+                + block.shell_property_bytes(fsize) + corners)
 
     def integration_points(self) -> int:
+        if self.ishell == 24 and self.dm not in (0., .015):
+            raise ValueError("QEPH membrane viscosity Dm must be 0 or 0.015")
         if not all(isinstance(ply, ShellPly) for ply in self.plies):
             raise ValueError("Laminate layers must be ShellPly instances")
         return _shell_quadrature.integration_points(self)
 
     def section_points(self) -> np.ndarray:
         return _shell_quadrature.section_points(self)
+
+    def moment_weights(self) -> np.ndarray:
+        """Signed section weights for bending moments, in units of length squared."""
+        return _shell_quadrature.moment_weights(self)
 
 
 @dataclass

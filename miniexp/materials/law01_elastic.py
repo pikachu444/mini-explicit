@@ -32,7 +32,9 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, midpoint_work
+from miniexp.materials.base import (
+    MaterialLawSpec, midpoint_work, packed_young_modulus, uniaxial_membrane_speed,
+)
 from miniexp.model import ElasticMaterial
 from miniexp.precision import Precision
 
@@ -123,6 +125,7 @@ def make_law01_spec(prec: Precision) -> MaterialLawSpec:
         pack_params=pack_params,
         update_stress=update_stress,
         sound_speed=sound_speed,
+        membrane_speed=uniaxial_membrane_speed,
         tangent_shear=tangent_shear,
         young_modulus=packed_young_modulus,
         uniaxial_update=uniaxial_update,

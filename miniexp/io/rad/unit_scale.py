@@ -103,6 +103,7 @@ def _apply_unit_scale(st: _RadState) -> None:
                                for i, k in enumerate(prop.k))
                 prop.c = tuple(c * lam * (u.damping if i < 3 else u.rot_damping)
                                for i, c in enumerate(prop.c))
+    st.added_masses = {aid: (mass * u.mass, gid) for aid, (mass, gid) in st.added_masses.items()}
     st.rwall_raw = [
         (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid)
         for wid, (ox, oy, oz), normal, fric, gid in st.rwall_raw

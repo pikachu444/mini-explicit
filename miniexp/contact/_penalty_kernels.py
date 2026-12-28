@@ -13,9 +13,9 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from miniexp.contact._projection import get_projection
+from miniexp.contact._projection import get_projection, packing_tilt, projection_error
 from miniexp.contact._status import report_contact_error
-from miniexp.contact._surface_kernels import FLOAT32_CUTOFF, clear_friction_slot
+from miniexp.contact._surface_kernels import FLOAT32_CUTOFF, clear_friction_slot, incident
 from miniexp.precision import Precision
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
@@ -49,8 +49,8 @@ def _next_segment(
     return result
 
 
-@lru_cache(maxsize=8)
-def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) -> Any:
+@lru_cache(maxsize=16)
+def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, self_contact: bool = False) -> Any:
     """Build one specialization per precision, force law and friction law."""
     if penalty_law not in ("linear", "hyperbolic_gap"):
         raise ValueError(f"Unknown penalty_law {penalty_law!r}")
@@ -60,7 +60,6 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
     incremental = friction_form == "incremental"
     F = prec.wp_float
     V = prec.wp_vec3
-    W = wp.vec4d if F == wp.float64 else wp.vec4f
     D = wp.float64
     History = wp.types.matrix(shape=(4, 3), dtype=F)
     project = get_projection(prec)
@@ -68,7 +67,8 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
     # divergent branch. Use a dimensionless threshold in either unit system.
     cutoff = FLOAT32_CUTOFF if F == wp.float32 else 1.0e-10
     rounding = float(8 * np.finfo(np.float32).eps)
-    tol = float(32 * np.finfo(prec.np_float).eps)
+    packing = float(.5 * np.finfo(prec.np_float).eps)
+    tol = float(32 * np.finfo(np.float64).eps)
 
     @wp.func
     def reduce_dt(candidate: D, dt: wp.array(dtype=F), status: wp.array(dtype=wp.int32)):
@@ -84,18 +84,80 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
         return project(x[n], x[ids[0]], x[ids[1]], x[ids[2]], x[wp.max(0, ids[3])], count)
 
     @wp.func
+    def errors(x: wp.array(dtype=V), n: int, ids: wp.vec4i, w: wp.vec4d, face: wp.vec3d, distance: D):
+        return projection_error(
+            wp.vec3d(x[n]),
+            wp.vec3d(x[ids[0]]), wp.vec3d(x[ids[1]]), wp.vec3d(x[ids[2]]),
+            wp.vec3d(x[wp.max(0, ids[3])]), ids[3] >= 0, w, face, distance, D(tol), D(packing),
+        )
+
+    @wp.func
+    def strictly_inactive(
+        x: wp.array(dtype=V), n: int, ids: wp.vec4i, a: int, w: wp.vec4d,
+        delta: wp.vec3d, distance: D, dr: D,
+    ):
+        # Differentiate half the squared distance along the parameter-space
+        # line from the foot toward vertex a. A strictly positive derivative
+        # locks at least one constraint needed for that weight to turn on.
+        direction = (wp.vec3d(x[ids[a]]) - wp.vec3d(x[n])) + delta
+        if ids[3] >= 0:
+            # The bilinear chord also contains a quadratic term du*dv*h.
+            du = (D(1.0) if a == 1 or a == 2 else D(0.0)) - (w[1] + w[2])
+            dv = (D(1.0) if a >= 2 else D(0.0)) - (w[2] + w[3])
+            h = ((wp.vec3d(x[ids[2]]) - wp.vec3d(x[ids[1]]))
+                 - (wp.vec3d(x[ids[3]]) - wp.vec3d(x[ids[0]])))
+            direction -= (du * dv) * h
+        return -wp.dot(delta, direction) > dr * (distance + wp.length(direction))
+
+    @wp.func
+    def separated(
+        x: wp.array(dtype=V), n: int, ids: wp.vec4i, gap: F, horizon: F,
+        start: wp.array(dtype=V), predicted: wp.array(dtype=V), wall: wp.array(dtype=wp.vec2d),
+    ):
+        # Every patch point is in the vertex box. Relative drift velocity
+        # interpolates the two predictor endpoints. Bound all combinations
+        # of material point and time by the largest vertex displacement.
+        lo = wp.vec3d(x[n]) - wp.vec3d(x[ids[0]])
+        hi = lo
+        travel = D(0.0)
+        for a in range(4):
+            j = ids[a]
+            if j >= 0:
+                offset = wp.vec3d(x[n]) - wp.vec3d(x[j])
+                lo = wp.min(lo, offset)
+                hi = wp.max(hi, offset)
+                if horizon > F(0.0):
+                    speed = wp.max(wp.length(wp.vec3d(start[n]) - wp.vec3d(start[j])),
+                                   wp.length(wp.vec3d(predicted[n]) - wp.vec3d(predicted[j])))
+                    bound = D(horizon) * speed
+                    if wall.shape[0] > 0:
+                        extra = wall[n] + wall[j]
+                        bound += extra[0] + D(horizon) * extra[1]
+                    travel = wp.max(travel, bound)
+        distance = wp.length(wp.max(wp.vec3d(), wp.max(lo, -hi)))
+        # Certify both no entry and the half-clearance rule before omitting
+        # a nonlinear projection. Leave roundoff ties to the full test.
+        limit = wp.max(D(gap) + travel, D(2.0) * travel)
+        return distance > limit * (D(1.0) + D(rounding))
+
+    @wp.func
     def shadowed(
         bvh: wp.uint64, point: wp.vec3f, conn: wp.array2d(dtype=wp.int32),
         active: wp.array(dtype=wp.int32), gap: wp.array(dtype=F),
+        indptr: wp.array(dtype=wp.int64), indices: wp.array(dtype=wp.int32),
         x: wp.array(dtype=V), n: int, s: int, ids: wp.vec4i,
-        face: V, weights: W,
+        face: wp.vec3d, weights: wp.vec4d, distance: D, distance_error: D, angle_error: D,
+        weight_error: D, boundary: D,
     ):
         # Only an edge or vertex can be shared. A closer projection on an
-        # incident coplanar face wins, with the lower id breaking exact ties.
+        # incident coplanar face wins, with connectivity breaking exact ties.
         # Never merge separate sheets or the two sides of a crease.
+        # Packing a tilted sheet can move both feet slightly inside their
+        # respective triangles. Broaden the candidate search only. Retain
+        # double precision when deciding which side has an interior foot.
         support = int(0)
         for a in range(4):
-            if weights[a] > F(tol):
+            if weights[a] > boundary:
                 support += 1
         if support > 2:
             return False
@@ -106,28 +168,59 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
                 continue
             if other == s:
                 continue
+            if wp.static(self_contact):
+                if incident(indptr, indices, n, other):
+                    continue
             adjacent = _nodes(conn, other)
-            if _contains(adjacent, n):
-                continue
-            shared = bool(True)
+            own = D(0.0)
+            own_node = x.shape[0]
+            shared = bool(False)
             for a in range(4):
-                if weights[a] > F(tol) and not _contains(adjacent, ids[a]):
-                    shared = False
-            if not shared:
+                if ids[a] < 0:
+                    continue
+                if _contains(adjacent, ids[a]):
+                    shared = True
+                else:
+                    own = wp.max(own, weights[a])
+                    own_node = wp.min(own_node, ids[a])
+            if not shared or own > boundary:
                 continue
             off, normal, w = closest(x, n, adjacent)
-            if wp.dot(normal, normal) == F(0.0) or wp.length(wp.cross(face, normal)) > F(tol):
+            if wp.dot(normal, normal) == D(0.0):
                 continue
             d = wp.length(off)
-            if d >= gap[other]:
+            if d >= D(gap[other]):
                 continue
-            # The neighbour contains the entire shared feature, hence its
-            # minimum cannot be farther. Only tie-break by id if the foot
-            # is on the same feature (even for gaps wider than a face).
+            dr, angle, dw, other_boundary = errors(x, n, adjacent, w, normal, d)
+            axis = wp.cross(face, normal)
+            sine = wp.length(axis)
+            if sine > angle_error + angle:
+                # Use the acute angle for oppositely wound facets.
+                axis = wp.sign(wp.dot(face, normal)) * (axis / sine)
+                tilt = packing_tilt(x, axis, D(packing), ids, weights, face, adjacent, w, normal)
+                if sine > (angle_error + angle) + tilt:
+                    continue
+            uncertainty = distance_error + dr
+            if d - distance > uncertainty:
+                continue
+            if distance - d > uncertainty:
+                return True
+            # Distances overlap within projection roundoff. Prefer a
+            # resolved interior over an edge, then break shared-feature
+            # ties symmetrically, including two packed near-edge feet.
+            neighbor = D(0.0)
+            other_node = x.shape[0]
             for a in range(4):
-                if w[a] > F(tol) and not _contains(ids, adjacent[a]):
-                    return True
-            if other < s:
+                if adjacent[a] >= 0 and not _contains(ids, adjacent[a]):
+                    neighbor = wp.max(neighbor, w[a])
+                    other_node = wp.min(other_node, adjacent[a])
+            if neighbor > other_boundary or (neighbor > dw and own <= weight_error):
+                return True
+            if own > weight_error and neighbor <= dw:
+                continue
+            # The smallest nonshared node identifies the same physical
+            # owner after facet reordering, cycling or winding reversal.
+            if other_node < own_node or (other_node == own_node and other < s):
                 return True
         return False
 
@@ -145,36 +238,36 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
 
     @wp.func
     def accumulate(
-        node: int, weight: F, fn: V, ft: V, k: D, kc: wp.vec2d, total: wp.array(dtype=V),
-        normal: wp.array(dtype=V), tangent: wp.array(dtype=V), nodal_k: wp.array(dtype=D),
-        nodal_kc: wp.array(dtype=wp.vec2d), phases: int, prior_n: wp.array(dtype=V), prior_t: wp.array(dtype=V),
+        node: int, weight: D, fn: wp.vec3d, ft: wp.vec3d, k: D, kc: wp.vec2d,
+        normal: wp.array(dtype=wp.vec3d), tangent: wp.array(dtype=wp.vec3d), nodal_k: wp.array(dtype=D),
+        nodal_kc: wp.array(dtype=wp.vec2d), phases: int,
+        prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d),
     ):
         # At activation/stop events integrate only the active half of the
         # kick. Its duration is known after the device timestep reduction.
-        if phases == 0:
-            wp.atomic_add(total, node, weight * (fn + ft))
         if (phases & 1) != 0:
             wp.atomic_add(prior_n, node, weight * fn)
             wp.atomic_add(prior_t, node, weight * ft)
         if phases != 1:
             wp.atomic_add(normal, node, weight * fn)
             wp.atomic_add(tangent, node, weight * ft)
-        wp.atomic_add(nodal_k, node, D(wp.abs(weight)) * k)
-        wp.atomic_add(nodal_kc, node, D(wp.abs(weight)) * kc)
+        wp.atomic_add(nodal_k, node, wp.abs(weight) * k)
+        wp.atomic_add(nodal_kc, node, wp.abs(weight) * kc)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def penalty(
         bvh_id: wp.uint64, reference_node: int, conn: wp.array2d(dtype=wp.int32),
-        seg_active: wp.array(dtype=wp.int32), gap: wp.array(dtype=F),
+        seg_active: wp.array(dtype=wp.int32),
+        indptr: wp.array(dtype=wp.int64), indices: wp.array(dtype=wp.int32), gap: wp.array(dtype=F),
         stiffness: wp.array(dtype=F), slave_nodes: wp.array(dtype=wp.int32),
         x: wp.array(dtype=V), v: wp.array(dtype=V), mass: wp.array(dtype=wp.float64),
         status_buf: wp.array(dtype=wp.int32), dt_old: D, dt12: D, vis_n: F, vis_t: F, friction_coeff: F,
         slot_seg_id: wp.array2d(dtype=wp.int32), slot_ft: wp.array2d(dtype=V),
-        slot_side: wp.array2d(dtype=wp.int32), f_total: wp.array(dtype=V),
-        f_normal: wp.array(dtype=V), f_tangent: wp.array(dtype=V),
+        slot_side: wp.array2d(dtype=wp.int32),
+        f_normal: wp.array(dtype=wp.vec3d), f_tangent: wp.array(dtype=wp.vec3d),
         nodal_k: wp.array(dtype=D), dt_min_buf: wp.array(dtype=F), interval: wp.array(dtype=F), incremental_scale: F,
         nodal_kc: wp.array(dtype=wp.vec2d), start: wp.array(dtype=V), predicted: wp.array(dtype=V), bc_mask: wp.array(dtype=wp.int32),
-        phases: int, prior_n: wp.array(dtype=V), prior_t: wp.array(dtype=V),
+        phases: int, prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d),
         sweep_only: bool, deactivations: wp.array(dtype=wp.int32),
         wall_bounds: wp.array(dtype=wp.vec2d), expires: bool,
     ):
@@ -220,14 +313,20 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
             s = _next_segment(bvh_id, lower, upper, seg_active, s)
             if s == seg_active.shape[0]:
                 break
+            # Both force and sweep traverse the same eligible set. Disjoint
+            # interfaces have already passed the all-parent overlap check.
+            if wp.static(self_contact):
+                if incident(indptr, indices, n, s):
+                    continue
             ids = _nodes(conn, s)
-            if _contains(ids, n):
-                continue
+            if wp.static(self_contact):
+                if separated(x, n, ids, gap[s], horizon, start, predicted, wall_bounds):
+                    continue
             delta, face, weights = closest(x, n, ids)
-            if not wp.isfinite(delta) or not wp.isfinite(face) or wp.dot(face, face) == F(0.0):
+            if not wp.isfinite(delta) or not wp.isfinite(face) or wp.dot(face, face) == D(0.0):
                 report_contact_error(status_buf, 8)
                 return
-            d = wp.length(wp.vec3d(delta))
+            d = wp.length(delta)
             g = D(gap[s])
             if not sweep_only and d >= g:
                 continue
@@ -239,9 +338,9 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
                         wp.atomic_min(deactivations, 1, n)
                         slave_nodes[i] = -1
                     continue
-            normal = wp.vec3d(face)
+            normal = face
             if d > D(0.0):
-                normal = wp.vec3d(delta) / d
+                normal = delta / d
             if sweep_only:
                 if d <= D(0.0) or horizon <= F(0.0):
                     continue
@@ -298,13 +397,47 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
                     reduce_dt(D(horizon) * (D(2.0) * budget / denom), dt_min_buf, status_buf)
                 if d < g or clearance > D(2.0) * g or clearance - g > shift + travel:
                     continue
-            velocity = wp.vec3d(v[n])
-            for a in range(4):
-                if ids[a] >= 0:
-                    velocity -= D(weights[a]) * wp.vec3d(v[ids[a]])
-            vn = wp.dot(velocity, normal)
-            if shadowed(bvh_id, wp.vec3f(shifted), conn, seg_active, gap, x, n, s, ids, face, weights):
+            dr, angle, dw, boundary = errors(x, n, ids, weights, face, d)
+            if shadowed(bvh_id, wp.vec3f(shifted), conn, seg_active, gap,
+                        indptr, indices, x, n, s, ids, face, weights, d, dr, angle, dw, boundary):
                 continue
+            # Center velocity differences on the largest contributor. This
+            # removes rigid drift before weighting and prevents a zero-weight
+            # vertex from polluting an edge or corner interpolation.
+            anchor = int(0)
+            for a in range(1, 4):
+                if weights[a] > weights[anchor]:
+                    anchor = a
+            base = wp.vec3d(v[ids[anchor]])
+            velocity = wp.vec3d(v[n]) - base
+            magnitude = wp.dot(wp.abs(velocity), wp.abs(normal))
+            interpolation_error = D(0.0)
+            for a in range(4):
+                if ids[a] >= 0 and a != anchor:
+                    if weights[a] == D(0.0) and strictly_inactive(x, n, ids, a, weights, delta, d, dr):
+                        continue
+                    diff = wp.vec3d(v[ids[a]]) - base
+                    component = wp.dot(wp.abs(diff), wp.abs(normal))
+                    magnitude += weights[a] * component
+                    # At an ambiguous boundary an exact zero weight can
+                    # round up by dw. Only the unweighted normal speed
+                    # contributes to vn through this change in weight.
+                    interpolation_error += dw * wp.abs(wp.dot(diff, normal))
+                    velocity -= weights[a] * diff
+            vn = wp.dot(velocity, normal)
+            # Project before guarding the branch so a rounded normal
+            # velocity cannot leak into the tangential traction.
+            slip = velocity - vn * normal
+            # Bound cancellation before interpolation and leakage of slip
+            # into the constructed normal. At a constrained foot we also
+            # normalize a residual of length d. Packing is excluded here:
+            # a genuine slow closure can be resolved in packed velocities.
+            direction_error = angle
+            if d > D(0.0) and wp.length(wp.cross(normal, face)) > angle:
+                direction_error = dr / d
+            vn_error = interpolation_error + angle * magnitude
+            if wp.abs(vn) <= vn_error + direction_error * wp.length(slip):
+                vn = D(0.0)
 
             # i7for3.F:934-980,1075-1116. FNI there acts on the master.
             # The slave force below has the opposite sign. MSI is the
@@ -318,7 +451,7 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
             inv_mass = inverse_normal_mass(n, normal, mass, bc_mask)
             for a in range(4):
                 if ids[a] >= 0:
-                    w = D(weights[a])
+                    w = weights[a]
                     inv_mass += w * w * inverse_normal_mass(ids[a], normal, mass, bc_mask)
             if inv_mass > D(0.0):
                 # Limit phase advance at the local tangent frequency. The
@@ -356,7 +489,7 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
                 wp.atomic_add(nodal_kc, n, kc)
                 for a in range(4):
                     if ids[a] >= 0:
-                        wp.atomic_add(nodal_kc, ids[a], D(wp.abs(weights[a])) * kc)
+                        wp.atomic_add(nodal_kc, ids[a], wp.abs(weights[a]) * kc)
                 continue
             fn = secant * (g - d) - cn * vn
             k = tangent
@@ -365,7 +498,7 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
 
             ft = wp.vec3d()
             if friction_coeff > F(0.0):
-                side = 1 if wp.dot(face, delta) >= F(0.0) else -1
+                side = 1 if wp.dot(face, delta) >= D(0.0) else -1
                 if wp.static(incremental):
                     # i7for3.F:2319-2339 uses the preceding staggered DT12.
                     if used == 4:
@@ -377,7 +510,7 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
                     ft -= (D(incremental_scale) * k0 * dt12) * velocity
                     ft -= wp.dot(ft, normal) * normal
                 else:
-                    ft = -ct * (velocity - vn * normal)
+                    ft = -ct * slip
                 limit = D(friction_coeff) * wp.abs(fn)
                 trial = wp.length(ft)
                 if trial > limit:
@@ -394,18 +527,18 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str) ->
             # i7for3.F:4100-4115, i7ass3.F:755-779. Shape functions put
             # the resultant at the foot. Normal forces are collinear. Offset
             # friction leaves the native couple delta x ft.
-            force = V(fn * normal)
-            if not wp.isfinite(force) or not wp.isfinite(V(ft)) or not wp.isfinite(k):
+            force = fn * normal
+            if not wp.isfinite(V(force)) or not wp.isfinite(V(ft)) or not wp.isfinite(k):
                 report_contact_error(status_buf, 7)
                 return
-            if (fn != D(0.0) and force == V()) or (not (ft == wp.vec3d()) and V(ft) == V()):
+            if (fn != D(0.0) and V(force) == V()) or (not (ft == wp.vec3d()) and V(ft) == V()):
                 report_contact_error(status_buf, 7)
                 return
-            accumulate(n, F(1.0), force, V(ft), k, kc, f_total, f_normal, f_tangent, nodal_k, nodal_kc,
+            accumulate(n, D(1.0), force, ft, k, kc, f_normal, f_tangent, nodal_k, nodal_kc,
                        phases, prior_n, prior_t)
             for a in range(4):
                 if ids[a] >= 0:
-                    accumulate(ids[a], -weights[a], force, V(ft), k, kc, f_total, f_normal, f_tangent, nodal_k, nodal_kc,
+                    accumulate(ids[a], -weights[a], force, ft, k, kc, f_normal, f_tangent, nodal_k, nodal_kc,
                        phases, prior_n, prior_t)
 
     return penalty

@@ -154,11 +154,11 @@ class _ContactOrchestrator:
             self._wall_bounds = wp.zeros(
                 self.num_nodes if model.rigid_walls else 0, dtype=wp.vec2d, device=self.device,
             )
-            self.contact_normal_force = wp.zeros_like(self.f)
-            self.contact_friction_force = wp.zeros_like(self.f)
+            self.contact_normal_force = wp.zeros(self.num_nodes, dtype=wp.vec3d, device=self.device)
+            self.contact_friction_force = wp.zeros_like(self.contact_normal_force)
             self._contact_v_start = wp.empty_like(self.v)
-            self._prior_n = wp.zeros_like(self.f) if self._contact_events else self.contact_normal_force
-            self._prior_t = wp.zeros_like(self.f) if self._contact_events else self.contact_friction_force
+            self._prior_n = wp.zeros_like(self.contact_normal_force) if self._contact_events else self.contact_normal_force
+            self._prior_t = wp.zeros_like(self.contact_normal_force) if self._contact_events else self.contact_friction_force
             free_massless = (mass_check <= 0) & ((bc_np & 7) != 7)
             for spec in model.contacts:
                 self.contact_states.append(PenaltyContactHandler(
@@ -225,7 +225,7 @@ class _ContactOrchestrator:
             for state in self.contact_states:
                 state.apply(
                     cycle, t, dt_old, dt12, self._contact_horizon, deleted and not sweep,
-                    self.x, self.v, self.mass, self.status_buf, self.f,
+                    self.x, self.v, self.mass, self.status_buf,
                     self.contact_normal_force, self.contact_friction_force,
                     self.nodal_k_contact, self.dt_min_buf, self.node_elem_count, self._contact_kc,
                     self.a if sweep else self.v, self._contact_v_start if sweep else self.v,
@@ -235,16 +235,15 @@ class _ContactOrchestrator:
                 self._kernels["limit_contact_dt"], dim=self.num_nodes, device=self.device,
                 inputs=[self.mass, self.nodal_k_contact, self._contact_kc, self.f,
                         self.contact_normal_force, self.contact_friction_force, self._prior_n, self._prior_t,
-                        self.energy_buf, self.dt_min_buf,
+                        not sweep and event is None, self.energy_buf, self.dt_min_buf,
                         self.prec.wp_float(self.output.cfl), self.bc_mask, self.status_buf],
             )
 
     def _assemble_window_kick(self, dt_old: float, dt: float) -> None:
-        f_t = self.prec.wp_float
         wp.launch(
             self._kernels["assemble_window_kick"], dim=self.num_nodes, device=self.device,
             inputs=[self.f, self.contact_normal_force, self.contact_friction_force,
-                    self._prior_n, self._prior_t, f_t(dt_old / (dt + dt_old)), f_t(dt / (dt + dt_old)),
+                    self._prior_n, self._prior_t, wp.float64(dt_old / (dt + dt_old)), wp.float64(dt / (dt + dt_old)),
                     self.status_buf],
         )
 

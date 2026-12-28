@@ -8,7 +8,11 @@
 #   - engine/source/elements/shell/coquez/czfintce.F
 #   - engine/source/elements/shell/coquez/czfintn.F
 #   - engine/source/elements/shell/coquez/czproj.F
+#   - engine/source/elements/shell/coquez/czcorp5.F
 #   - starter/source/elements/shell/coque/cinmas.F
+#   - starter/source/elements/shell/coque/set_elgroup_param.F
+#   - engine/source/materials/mat_share/mulawc.F90
+#   - engine/source/elements/sh3n/coquedk/cncoef3.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -25,14 +29,47 @@ from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
 from miniexp.elements._shell_common import _get_prop_struct
-from miniexp.elements._shell_section import add_deletion_work, make_section
+from miniexp.elements._shell_section import (
+    add_deletion_work, courant_damping, make_membrane_viscosity, make_section,
+)
 from miniexp.elements._shell4_kernels import make_quad_geometry
+
+
+@wp.kernel(enable_backward=False)
+def _gather_corners(
+    conn: wp.array2d(dtype=wp.int32), order: wp.array(dtype=wp.int32),
+    active: wp.array(dtype=wp.int32), corner_f: wp.array(dtype=wp.vec3f),
+    corner_m: wp.array(dtype=wp.vec3f), f: wp.array(dtype=wp.vec3f), m: wp.array(dtype=wp.vec3f),
+):
+    # One writer per node. Traverse its corners in input order, summing
+    # before narrowing so balanced loads survive large opposing reactions.
+    i = wp.tid()
+    first = order[i]
+    node = conn[first // 4, first % 4]
+    if i > 0:
+        prev = order[i - 1]
+        if conn[prev // 4, prev % 4] == node:
+            return
+    force = wp.vec3d(f[node])
+    moment = wp.vec3d(m[node])
+    for j in range(i, order.shape[0]):
+        corner = order[j]
+        e = corner // 4
+        if conn[e, corner % 4] != node:
+            break
+        if active[e] != 0:
+            force += wp.vec3d(corner_f[corner])
+            moment += wp.vec3d(corner_m[corner])
+    f[node] = wp.vec3f(force)
+    m[node] = wp.vec3f(moment)
 
 
 @functools.lru_cache(maxsize=32)
 def _build_shell4_qeph_kernels(
-    law_type: str, failure_type: Optional[str], prec: Precision
+    law_type: str, failure_type: Optional[str], prec: Precision, section_viscosity: bool = False,
+    *, type1_integration: bool = False,
 ) -> Dict[str, Any]:
+    gather = prec.wp_float == wp.float32
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
     mat33_t = prec.wp_mat33
@@ -55,12 +92,16 @@ def _build_shell4_qeph_kernels(
     FailParams = fail_spec.param_struct
     PropParams = _get_prop_struct(prec, False)
     Result = wp.types.vector(length=8, dtype=f_t)
-    integrate = make_section(mat_spec, call_mat_update, fail_spec, prec, 12)
+    integrate = make_section(
+        mat_spec, call_mat_update, fail_spec, prec, 12, type1_integration=type1_integration,
+    )
+    add_viscosity = make_membrane_viscosity(prec, mat_spec) if section_viscosity else None
     local_frame, _shape, init_shell4_geom, shell4_reassemble_active_mass = (
         make_quad_geometry(prec, 12.0)
     )
 
     Nodes = wp.types.matrix(shape=(4, 3), dtype=f_t)
+    DoubleNodes = wp.types.matrix(shape=(4, 3), dtype=wp.float64)
     Modes = wp.types.vector(length=6, dtype=f_t)
     Glass = wp.types.vector(length=12, dtype=f_t)
     Coeff = wp.types.vector(length=14, dtype=f_t)
@@ -79,24 +120,31 @@ def _build_shell4_qeph_kernels(
     @wp.func
     def project(p: Nodes, u: Nodes, w: Nodes, weight: f_t) -> tuple[Nodes, Nodes]:
         # CZCORC / CZPROJ with p=r/s, s=sqrt(area). Inverting the dimensionless
-        # matrix avoids a determinant proportional to area^3. Reciprocal weights
-        # s for rates and 1/s for forces make the two projections transposes.
-        eye = wp.identity(n=3, dtype=f_t)
-        d = mat33_t()
-        rhs = vec3_t()
-        normals = Nodes()
+        # matrix avoids a determinant proportional to area^3. CZCORP5:217-251
+        # adds an unscaled normal projector to squared lengths. Here C/A + P
+        # is unit invariant. Reciprocal rate/force weights preserve virtual work.
+        # Accumulate the normal equations and remove the rigid component
+        # in double. In nearly rigid motion both differences below cancel.
+        eye = wp.identity(n=3, dtype=wp.float64)
+        d = wp.mat33d()
+        rhs = wp.vec3d()
+        normals = DoubleNodes()
+        scale = wp.float64(weight)
         for a in range(4):
-            n = wp.normalize(wp.cross(p[(a + 1) % 4] - p[a], p[(a + 3) % 4] - p[a]))
+            r = wp.vec3d(p[a])
+            edge = wp.vec3d(p[(a + 1) % 4]) - r
+            other = wp.vec3d(p[(a + 3) % 4]) - r
+            n = wp.normalize(wp.cross(edge, other))
             normals[a] = n
             tangent = eye - wp.outer(n, n)
-            d += wp.dot(p[a], p[a]) * eye - wp.outer(p[a], p[a]) + tangent
-            rhs += wp.cross(p[a], u[a]) + weight * (tangent * w[a])
+            d += wp.dot(r, r) * eye - wp.outer(r, r) + tangent
+            rhs += wp.cross(r, wp.vec3d(u[a])) + scale * (tangent * wp.vec3d(w[a]))
         spin = wp.inverse(d) * rhs
         up, wp_t = Nodes(), Nodes()
         for a in range(4):
-            up[a] = u[a] - wp.cross(spin, p[a])
-            rot = w[a] - spin / weight
-            wp_t[a] = rot - wp.dot(rot, normals[a]) * normals[a]
+            up[a] = vec3_t(wp.vec3d(u[a]) - wp.cross(spin, wp.vec3d(p[a])))
+            rot = wp.vec3d(w[a]) - spin / scale
+            wp_t[a] = vec3_t(rot - wp.dot(rot, normals[a]) * normals[a])
         return up, wp_t
 
     @wp.func
@@ -330,6 +378,11 @@ def _build_shell4_qeph_kernels(
         if active[e] == 0:
             return
 
+        if wp.static(gather):
+            # A rejected update must not gather stale forces from the prior step.
+            for a in range(4):
+                f[4 * e + a] = vec3_t()
+                moment[4 * e + a] = vec3_t()
         prop = prop_params_arr[elem_prop_idx[e]]
         mat = mat_params_arr[elem_mat_idx[e]]
         fail = fail_params_arr[elem_mat_idx[e]]
@@ -358,8 +411,16 @@ def _build_shell4_qeph_kernels(
         )
         if ok == 2:
             add_deletion_work(work, energy_buf, status_buf, elem_ids[e])
+            if wp.static(section_viscosity):
+                viscous[e] = vec3_t()
         if ok != 1:
             return
+        if wp.static(section_viscosity):
+            res, visc_work = add_viscosity(
+                e, viscous, rate, res, area, dt_old, mat, prop,
+                wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
+            )
+            work += visc_work
         c = call_sound_speed(mat, state, e * max_ipts)
         g = mat_g(mat, state, e * max_ipts)
         glass, visc, physical, loss = stabilize(
@@ -374,19 +435,30 @@ def _build_shell4_qeph_kernels(
         for a in range(4):
             length = wp.min(length, wp.length(pos[a] - pos[(a+1) % 4]))
         dt_e = cfl * length / c
+        # CNDT3 applies max(Dm,Dn) once, even without membrane history.
+        # Imported Dn supplies all three stabilization coefficients.
+        dn = wp.max(prop.hm, wp.max(prop.hf, prop.hr))
+        dt_e *= courant_damping(wp.max(prop.dm, dn))
         if not (wp.isfinite(dt_e) and dt_e > f_t(0.0) and wp.isfinite(fp) and wp.isfinite(mp)
                 and wp.isfinite(work + physical) and wp.isfinite(loss)):
             wp.atomic_max(status_buf, 0, 1)
             wp.atomic_min(status_buf, 1, elem_ids[e])
             return
         for a in range(4):
-            wp.atomic_add(f, conn[e, a], wp.transpose(frame) * (-fp[a]))
-            wp.atomic_add(moment, conn[e, a], wp.transpose(frame) * (-mp[a]))
+            force = wp.transpose(frame) * (-fp[a])
+            torque = wp.transpose(frame) * (-mp[a])
+            if wp.static(gather):
+                f[4 * e + a] = force
+                moment[4 * e + a] = torque
+            else:
+                wp.atomic_add(f, conn[e, a], force)
+                wp.atomic_add(moment, conn[e, a], torque)
         wp.atomic_add(energy_buf, 0, work + physical)
         wp.atomic_add(energy_buf, 1, loss)
         wp.atomic_min(dt_min_buf, 0, dt_e)
 
     return {
+        "gather": _gather_corners if gather else None,
         "init_geom": init_shell4_geom,
         "reassemble_active_mass": shell4_reassemble_active_mass,
         "internal_forces": qeph_internal_forces,

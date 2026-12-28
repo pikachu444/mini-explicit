@@ -14,8 +14,8 @@
 
 Per-cycle sequence (OpenCourant RESOL):
   1. Zero nodal forces and reset dt_min_buf
-  2. External concentrated loads
-  3. Element block internal forces, Courant dt_min, internal/hourglass energy increments
+  2. Sum external concentrated loads in float64
+  3. Element internal forces, Courant dt_min, internal/hourglass energy increments, resolve nodal loads
   3a/b. Sync segment activity, assemble contact forces and limit the time step
   4. Read back scalar dt (and status flag) ONLY
   4b. Output triggers (energy history CSV, VTK .vtu/.pvd) — synchronized at exact time t
@@ -45,6 +45,7 @@ Status codes:
   - STATUS_CONTACT_NUMERICS = 7 (unrepresentable force, stability limit or state)
   - STATUS_CONTACT_PROJECTION = 8 (degenerate or unconverged projection)
   - STATUS_CONTACT_BVH = 9 (unrepresentable shifted bounds or query)
+  - STATUS_LOAD_NUMERICS = 10 (nonfinite assembled force, loaded state or external work)
 """
 
 from dataclasses import dataclass, field
@@ -60,9 +61,9 @@ from miniexp._contact_orchestrator import (
     STATUS_CONTACT_BVH, STATUS_CONTACT_NUMERICS, STATUS_CONTACT_OVERFLOW,
     STATUS_CONTACT_PROJECTION, STATUS_ORPHAN_CONTACT,
 )
-from miniexp._solver_kernels import _get_solver_kernels
+from miniexp._solver_kernels import STATUS_LOAD_NUMERICS, _get_solver_kernels
 from miniexp.elements import get_element_handler
-from miniexp.model import ElementBlock, EnergyHistory, Model, OutputRequest, RigidWall
+from miniexp.model import ConcentratedLoad, Curve, ElementBlock, EnergyHistory, Model, OutputRequest, RigidWall
 from miniexp.model.history import get_default_output_sink_factory, register_output_sink_factory
 from miniexp.precision import Precision, get_precision, select_device
 from miniexp.resources import ResourcePlan, plan_execution
@@ -82,6 +83,16 @@ ENERGY_RWALL_NORMAL = 3
 ENERGY_RWALL_FRICTION = 4
 ENERGY_CONTACT_NORMAL = 5
 ENERGY_CONTACT_FRICTION = 6
+
+
+@dataclass
+class _LoadGroup:
+    """Device-resident force vectors sharing one scalar multiplier per kick."""
+
+    nodes: wp.array
+    forces: wp.array
+    curve: Optional[Curve]
+    min_component: float
 
 
 class OutputSink(Protocol):
@@ -263,28 +274,6 @@ class Solver(_ContactOrchestrator):
             np.array([0, 2147483647, 0, 2147483647], dtype=np.int32), dtype=wp.int32, device=self.device
         )
 
-        # Constant external loads (optional)
-        load_nodes_list: List[np.ndarray] = []
-        load_forces_list: List[np.ndarray] = []
-        for ld in model.loads:
-            if ld.node_indices.size == 0:
-                continue
-            load_nodes_list.append(ld.node_indices.astype(np.int32))
-            fv = np.tile(np.array([ld.fx, ld.fy, ld.fz], dtype=np_f), (ld.node_indices.size, 1))
-            load_forces_list.append(fv)
-        if load_nodes_list:
-            self._load_nodes: Optional[wp.array] = wp.array(
-                np.concatenate(load_nodes_list), dtype=wp.int32, device=self.device
-            )
-            self._load_forces: Optional[wp.array] = wp.array(
-                np.vstack(load_forces_list), dtype=vec3_t, device=self.device
-            )
-            self._n_loads = int(self._load_nodes.shape[0])
-        else:
-            self._load_nodes = None
-            self._load_forces = None
-            self._n_loads = 0
-
         # Initialize specialized element blocks with a single temporary float64 coordinate upload
         self.block_states: List[tuple[Any, Any]] = []
         if self.element_blocks:
@@ -313,11 +302,61 @@ class Solver(_ContactOrchestrator):
             rot_check = self.rot_mass.numpy()
             if not np.all(np.isfinite(rot_check)) or not np.all(rot_check >= 0.0):
                 raise ValueError("Assembled rotational inertias contain non-finite or negative values")
-        if self._n_loads > 0:
-            lnodes = np.concatenate(load_nodes_list)
-            zero_loaded = lnodes[(mass_check[lnodes] <= 0.0) & (bc_np[lnodes] != 7)]
-            if zero_loaded.size > 0:
-                raise ValueError(f"Loaded node(s) have zero mass: {np.unique(zero_loaded).tolist()[:10]}")
+        # Group once so even a large node set needs just one scalar
+        # interpolation per distinct time curve and no device readback.
+        groups: Dict[Optional[int], List[ConcentratedLoad]] = {}
+        for ld in model.loads:
+            if ld.node_indices.size:
+                groups.setdefault(ld.curve_id, []).append(ld)
+        self._loads: List[_LoadGroup] = []
+        self._external_force = wp.empty(self.num_nodes, dtype=wp.vec3d, device=self.device) if groups else None
+        if groups:
+            # Finish the mass check before allocating the larger packing buffers.
+            invalid_mass = (mass_check <= 0.0) & (bc_np != 7)
+            for ld in model.loads:
+                if np.any(invalid_mass[ld.node_indices]):
+                    bad = ld.node_indices[invalid_mass[ld.node_indices]]
+                    raise ValueError(f"Loaded node(s) have zero mass: {np.unique(bad)[:10].tolist()}")
+            del invalid_mass
+        # Atomic addition order is unspecified. Bound the absolute sum at
+        # each loaded DOF, including duplicates and different time curves.
+        load_bound = np.zeros((self.num_nodes, 3), dtype=np.float64) if groups else None
+        for cid, loads in groups.items():
+            curve = None
+            if cid is not None:
+                src = model.curves[cid]
+                curve = Curve.from_arrays(cid, src.name, src.x, src.y)
+            # Pack directly in solver precision. Only these two arrays scale
+            # with the group size, and neither survives the upload.
+            count = sum(ld.node_indices.size for ld in loads)
+            lnodes = np.empty(count, dtype=np.int32)
+            packed = np.empty((count, 3), dtype=np_f)
+            start = 0
+            smallest = math.inf
+            with np.errstate(over="ignore", invalid="ignore"):
+                peak = np_f(max(abs(curve.y.min()), abs(curve.y.max()))) if curve is not None else np_f(1.)
+                for ld in loads:
+                    stop = start + ld.node_indices.size
+                    lnodes[start:stop] = ld.node_indices
+                    for axis, value in enumerate((ld.fx, ld.fy, ld.fz)):
+                        component = np_f(value)
+                        if not np.isfinite(component * peak) or (value != 0. and component == 0.):
+                            raise ValueError(f"ConcentratedLoad exceeds {self.prec.name} range")
+                        packed[start:stop, axis] = component
+                        if component != 0.:
+                            magnitude = abs(float(component))
+                            smallest = min(smallest, magnitude)
+                            np.add.at(load_bound[:, axis], ld.node_indices, magnitude * float(peak))
+                    start = stop
+            self._loads.append(_LoadGroup(
+                wp.array(lnodes, dtype=wp.int32, device=self.device),
+                wp.array(packed, dtype=vec3_t, device=self.device),
+                curve, smallest if smallest < math.inf else 1.,
+            ))
+            del lnodes, packed
+        if load_bound is not None and load_bound.max() > np.finfo(np_f).max:
+            raise ValueError(f"Overlapping concentrated loads may exceed {self.prec.name} range")
+        del load_bound
 
         # Project initial velocities onto admissible free DOFs before initial KE/VTK
         wp.launch(
@@ -337,7 +376,7 @@ class Solver(_ContactOrchestrator):
         self.last_status_code: int = STATUS_OK
         self._init_contacts(bc_np, mass_check, initial_count)
 
-    def compute_kinetic_energy(self) -> float:
+    def _launch_kinetic_energy(self) -> None:
         self.ke_buf.zero_()
         wp.launch(
             self._kernels["compute_kinetic_energy_f64"],
@@ -352,7 +391,13 @@ class Solver(_ContactOrchestrator):
                 inputs=[self.rot_mass, self.omega, self.ke_buf],
                 device=self.device,
             )
-        return float(self.ke_buf.numpy()[0])
+
+    def compute_kinetic_energy(self) -> float:
+        self._launch_kinetic_energy()
+        ke = float(self.ke_buf.numpy()[0])
+        if not math.isfinite(ke):
+            raise RuntimeError("Nonfinite diagnostic kinetic energy")
+        return ke
 
     def compute_linear_momentum(self) -> np.ndarray:
         self.mom_buf.zero_()
@@ -364,23 +409,30 @@ class Solver(_ContactOrchestrator):
         )
         return np.array(self.mom_buf.numpy()[0], dtype=np.float64, copy=True)
 
-    def _read_energies(self, initial_energy: float, cycle: int, time: float, dt: float) -> Dict[str, Any]:
+    def _record_energies(
+        self, history: EnergyHistory, initial_energy: float, cycle: int, time: float, dt: float,
+    ) -> None:
         ke = self.compute_kinetic_energy()
-        eb = self.energy_buf.numpy()
-        return {
-            "cycle": cycle,
-            "time": time,
-            "dt": dt,
-            "kinetic_energy": ke,
-            "internal_energy": float(eb[ENERGY_INTERNAL]),
-            "hourglass_energy": float(eb[ENERGY_HOURGLASS]),
-            "external_work": float(eb[ENERGY_EXTERNAL]),
-            "initial_energy": initial_energy,
-            "rwall_normal_work": float(eb[ENERGY_RWALL_NORMAL]),
-            "rwall_friction_work": float(eb[ENERGY_RWALL_FRICTION]),
-            "contact_normal_work": float(eb[ENERGY_CONTACT_NORMAL]),
-            "contact_friction_work": float(eb[ENERGY_CONTACT_FRICTION]),
-        }
+        self._append_energies(history, initial_energy, cycle, time, dt, ke, self.energy_buf.numpy())
+
+    @staticmethod
+    def _append_energies(
+        history: EnergyHistory, initial_energy: float, cycle: int, time: float, dt: float,
+        ke: float, eb: np.ndarray,
+    ) -> None:
+        if not np.isfinite(eb).all():
+            raise RuntimeError(f"Nonfinite diagnostic energy at cycle={cycle}")
+        history.append(
+            cycle=cycle, time=time, dt=dt, kinetic_energy=ke,
+            internal_energy=float(eb[ENERGY_INTERNAL]),
+            hourglass_energy=float(eb[ENERGY_HOURGLASS]),
+            external_work=float(eb[ENERGY_EXTERNAL]),
+            initial_energy=initial_energy,
+            rwall_normal_work=float(eb[ENERGY_RWALL_NORMAL]),
+            rwall_friction_work=float(eb[ENERGY_RWALL_FRICTION]),
+            contact_normal_work=float(eb[ENERGY_CONTACT_NORMAL]),
+            contact_friction_work=float(eb[ENERGY_CONTACT_FRICTION]),
+        )
 
     def _collect_cell_fields(self) -> Dict[str, np.ndarray]:
         if not self.block_states:
@@ -472,6 +524,8 @@ class Solver(_ContactOrchestrator):
         st = int(st_arr[0])
         if st != STATUS_OK:
             self.last_status_code = st
+            if st == STATUS_LOAD_NUMERICS:
+                raise RuntimeError(f"Nonfinite assembled force, loaded state or external work at cycle={cycle}")
             raise_contact_error(st, cycle)
             if self.config.abort_on_inversion:
                 context = f"cycle={cycle}, t={t:.6e}, status={st}"
@@ -546,7 +600,7 @@ class Solver(_ContactOrchestrator):
         f_t = self.prec.wp_float
 
         z_kern = self._kernels["zero_forces_and_dt"]
-        ld_kern = self._kernels["add_constant_loads"]
+        ld_kern = self._kernels["add_loads"]
         lw_kern = self._kernels["accumulate_load_work"]
         acc_kern = self._kernels["compute_acceleration_and_bc"]
         lf_kern = self._kernels["leapfrog_step"]
@@ -576,16 +630,31 @@ class Solver(_ContactOrchestrator):
                 )
 
             # 2. External loads
-            if self._n_loads > 0:
+            if self._external_force is not None:
+                self._external_force.zero_()
+            for load in self._loads:
+                scale = 1.
+                if load.curve is not None:
+                    scale = float(np.interp(t, load.curve.x, load.curve.y))
+                    scalar = self.prec.np_float(scale)
+                    if not math.isfinite(scale) or (scale != 0. and scalar == 0.):
+                        raise ValueError(f"Unrepresentable load multiplier for curve_id={load.curve.curve_id} at t={t}")
+                    if scalar != 0. and self.prec.np_float(load.min_component) * scalar == 0.:
+                        raise ValueError(f"Scaled force underflows for curve_id={load.curve.curve_id} at t={t}")
                 wp.launch(
                     ld_kern,
-                    dim=self._n_loads,
-                    inputs=[self._load_nodes, self._load_forces, self.f],
+                    dim=load.nodes.shape[0],
+                    inputs=[load.nodes, load.forces, f_t(scale), self._external_force],
                     device=self.device,
                 )
 
             # 3. Element block internal forces & Courant stable dt
             self._launch_internal_forces(dt_old, cfl)
+            if self._external_force is not None:
+                wp.launch(
+                    self._kernels["resolve_loads"], dim=self.num_nodes,
+                    inputs=[self._external_force, self.f, self.status_buf], device=self.device,
+                )
 
             # 3a/b. Refit from the current configuration after element failure.
             if self.contact_states:
@@ -593,13 +662,14 @@ class Solver(_ContactOrchestrator):
                 self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12)
 
             # 4. Check deletion before reading the single final scalar dt.
-            if self.block_states or self.contact_states:
+            if self.block_states or self.contact_states or self._loads:
                 st = self._check_status_or_raise(
                     cycle, t, dt_old, min(step_dt_cap, t_end - t), event=event, dt12=dt12,
                 )
                 if st != 0:
                     status_code = st
                     break
+            if self.block_states or self.contact_states:
                 dt = float(self.dt_min_buf.numpy()[0])
                 # Recover only the actual rounded cap, preserving smaller Courant steps.
                 if self.prec.name == "float32" and dt == float(np.float32(step_dt_cap)):
@@ -619,7 +689,7 @@ class Solver(_ContactOrchestrator):
                     record_hist = True
 
                 if record_hist:
-                    history.append(**self._read_energies(initial_energy, cycle, t, dt_old))
+                    self._record_energies(history, initial_energy, cycle, t, dt_old)
 
                 if vtk_writer is not None and next_vtk_t is not None and t >= next_vtk_t - t_tol:
                     if t < t_end - t_tol:
@@ -691,11 +761,11 @@ class Solver(_ContactOrchestrator):
                 )
 
             # 7b. Accumulate external work consistent with actual dx = dt * v_new
-            if self._n_loads > 0:
+            if self._external_force is not None:
                 wp.launch(
                     lw_kern,
-                    dim=self._n_loads,
-                    inputs=[self._load_nodes, self._load_forces, self.v, self.mass, f_t(dt), self.energy_buf],
+                    dim=self.num_nodes,
+                    inputs=[self._external_force, self.v, self.x, self.mass, f_t(dt), self.energy_buf, self.status_buf],
                     device=self.device,
                 )
 
@@ -734,6 +804,9 @@ class Solver(_ContactOrchestrator):
             st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)
             if st != 0:
                 status_code = st
+        elif cycle > 0 and self._loads and status_code == STATUS_OK:
+            # Point masses have no final internal-force pass to check the last drift.
+            status_code = self._check_status_or_raise(cycle, t)
 
         reached_t_end = t >= t_end
         if status_code == STATUS_OK and terminated_by_max_cycles and not reached_t_end:
@@ -748,10 +821,9 @@ class Solver(_ContactOrchestrator):
         self.last_status_code = status_code
 
         # Record final energy sample cleanly (replace if already logged at final cycle)
-        final_energies = self._read_energies(initial_energy, cycle, t, dt_old)
         if history.records and history.records[-1].cycle == cycle:
             history.records.pop()
-        history.append(**final_energies)
+        self._record_energies(history, initial_energy, cycle, t, dt_old)
 
         pvd_path: Optional[Path] = None
         csv_path: Optional[Path] = None

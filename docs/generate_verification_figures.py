@@ -1,7 +1,7 @@
 # Copyright (C) 2026 mini-explicit contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Re-run the verification cases on CPU in float64 and draw standalone SVGs.
+"""Draw verification SVGs from CPU float64 cases and the full tube matrix.
 
 Run from a development checkout. Reuse the test drivers and native deck writer
 so the manual cannot silently drift to a different mesh or contact definition.
@@ -9,6 +9,7 @@ so the manual cannot silently drift to a different mesh or contact definition.
 
 from __future__ import annotations
 
+import argparse
 import csv
 from html import escape
 import os
@@ -76,8 +77,9 @@ class Figure:
 
 
 def chart(fig: Figure, x: int, y: int, height: int, title: str, note: str,
-          xticks: list[int], yticks: list[float], curves: list[tuple]) -> None:
-    """Plot time in microseconds. Dashed overlays expose coincident histories."""
+          xticks: list[float], yticks: list[float], curves: list[tuple],
+          xlabel: str = "시간 (µs)", xscale: float = 1e6) -> None:
+    """Plot histories on the declared axes. Dashes expose coincident histories."""
     w = 326
     fig.text(x, y - 16, title, 14, bold=True)
     fig.text(x + w, y - 16, note, 12, MUTED, "end")
@@ -87,14 +89,14 @@ def chart(fig: Figure, x: int, y: int, height: int, title: str, note: str,
         fig.path([(x, v), (x + w, v)], MUTED if value == 0 else GRID)
         fig.text(x - 9, v + 4, f"{value:g}", 12, MUTED, "end")
     for t in xticks:
-        u = x + w * t / xticks[-1]
+        u = x + w * (t - xticks[0]) / (xticks[-1] - xticks[0])
         fig.path([(u, y + height), (u, y + height + 4)], MUTED)
         fig.text(u, y + height + 19, str(t), 12, MUTED, "middle")
-    fig.text(x + w / 2, y + height + 39, "시간 (µs)", 12, MUTED, "middle")
+    fig.text(x + w / 2, y + height + 39, xlabel, 12, MUTED, "middle")
     for times, values, color, dash in curves:
         if values.min() < lo - 1e-9 or values.max() > hi + 1e-9:
             raise ValueError(f"{title} exceeds plot limits: {values.min()} to {values.max()}")
-        u = x + w * times * 1e6 / xticks[-1]
+        u = x + w * (times * xscale - xticks[0]) / (xticks[-1] - xticks[0])
         v = y + height * (hi - values) / (hi - lo)
         fig.path(np.column_stack((u, v)), color, 2.4, dash)
 
@@ -320,8 +322,152 @@ def oblique() -> None:
     fig.save("m9_native_oblique")
 
 
+def strip_response() -> None:
+    """Plot the two bounding meshes, retaining both branches and gap peaks."""
+    from examples.m10_strip import MESHES
+    from test_m10_strip import simulate_strip
+
+    loads, gaps = [], []
+    for n, color, dash in [(MESHES[0], BLUE, ""), (MESHES[-1], ORANGE, "7 5")]:
+        trace = simulate_strip(n)
+        start = np.arange(0, len(trace.time), 16)
+        sample = np.unique(np.r_[start, trace.stroke.argmax(), len(trace.time)-1])
+        loads.append((trace.stroke[sample], trace.force[sample], color, dash))
+        gaps.append((trace.time[start], 100*np.maximum.reduceat(trace.compression, start), color, dash))
+    fig = Figure("M10   곡선 스트립의 준정적 좌굴과 제하", 337,
+                 "20개와 28개 쉘의 하중과 상단 변위, 접촉 중 간격 압축률을 비교한다.")
+    fig.legend("20개 쉘", "28개 쉘")
+    chart(fig, 64, 91, 166, "상단 하중 (N)", "가압과 제하",
+          [-.05, 0, .1, .2, .3, .35], [0, 3, 6, 9, 12], loads, "상단 변위 (mm)", 1e3)
+    chart(fig, 472, 91, 166, "간격 압축률 (%)", "16증분별 최댓값",
+          [0, 500, 1000, 1500, 2000, 2500, 3000], [0, .05, .1, .15, .2, .25], gaps)
+    fig.text(420, 320, "상단이 약 0.232 mm 이동하면 두 굽힘부가 닿고, 최대 하중을 지나 제하 중에 다시 분리됩니다.",
+             13, MUTED, "middle")
+    fig.save("m10_strip")
+
+
+def native_fold() -> None:
+    from test_m10_native import CASES, collect_reference, compare_reference
+
+    fig = Figure("M10   곡면 쉘의 자기 접촉", 565,
+                 "동일 입력을 사용한 두 솔버의 운동에너지와 최대 간격 압축률.")
+    fig.legend("mini-explicit", "OpenCourant")
+    for case, y, name in zip(CASES, (92, 328), ("반원통 · tri3", "곡면 · shell4"), strict=True):
+        with TemporaryDirectory(prefix="verify-m10-") as temp:
+            ref = collect_reference(Path(temp) / "xpull", case)
+            q = compare_reference(ref, "cpu", "float64")
+        for x, field, label, scale, ticks in [
+            (64, "ke", "운동에너지 (mJ)", 1e3, [0, 10, 20, 30, 40, 50]),
+            (472, "pg", "간격 압축률 (%)", 100, [0, .5, 1, 1.5, 2, 2.5]),
+        ]:
+            chart(fig, x, y, 157, label, name, [0, 2, 4, 6, 8], ticks,
+                  [(q["time"], scale*q["mini_" + field], BLUE, ""),
+                   (q["time"], scale*q["native_" + field], ORANGE, "7 5")])
+    fig.save("m10_native")
+
+
+def precontact_response(results: Path) -> None:
+    """Use the two every-step archives written by tests/m10_precontact.py."""
+    from examples.m10_tube import THICKNESS
+
+    fig = Figure("M10   자기 접촉 전의 충격 응답", 580,
+                 "80 ns 고정 증분. 전단 절점 40개의 평균 높이와 첫 쉘의 응력, 전단력 및 굽힘 모멘트.")
+    fig.legend("CPU f64", "OpenCourant")
+    panels = [[], [], [], []]
+    for key, color, dash in (("mini", BLUE, ""), ("native", ORANGE, "7 5")):
+        with np.load(results / f"{key}.npz") as q:
+            rows = slice(625, 3126)
+            t = q["time"][rows]
+            for curves, values in zip(panels, (
+                q["DZ"][rows, :40].mean(axis=1)*1.e6, q["SY_1"][rows, 0]*1.e-6,
+                q["Q2"][rows, 0]*1.e-6, q["M2"][rows, 0]*THICKNESS**2,
+            ), strict=True):
+                curves.append((t, values, color, dash))
+    ticks = [50, 100, 150, 200, 250]
+    chart(fig, 64, 90, 160, "충돌단 평균 높이 (µm)", "40개 절점", ticks,
+          [0, 150, 300, 450, 600], panels[0])
+    chart(fig, 472, 90, 160, "축응력 (MPa)", "쉘 1 · SY_1", ticks,
+          [-450, -300, -150, 0, 150], panels[1])
+    chart(fig, 64, 346, 160, "두께로 나눈 전단력 (MPa)", "쉘 1 · xz", ticks,
+          [-300, -200, -100, 0, 100], panels[2])
+    chart(fig, 472, 346, 160, "단위 폭당 굽힘 모멘트 (N)", "쉘 1 · M₂", ticks,
+          [-250, -150, -50, 50], panels[3])
+    fig.save("m10_precontact")
+
+
+def tube_response(results: Path | None = None) -> None:
+    """Read a single pytest run, or run all four cases and one native deck."""
+    from m10_native_tube import _bin, collect_native_tube, compare_tube
+    from test_m10_tube import crush
+
+    styles = [
+        ("cpu", "float64", BLUE, ""), ("cpu", "float32", "#7c3aed", "9 4"),
+        ("cuda", "float64", TEAL, "4 4"), ("cuda", "float32", "#334155", "2 6"),
+    ]
+    if results is None:
+        runs = [crush(device, precision) for device, precision, _, _ in styles]
+        with TemporaryDirectory(prefix="verify-tube-") as temp:
+            native = collect_native_tube(Path(temp) / "xpull")
+    else:
+        def read(pattern: str) -> dict[str, np.ndarray]:
+            path, = results.glob(pattern)
+            with np.load(path) as data:
+                return dict(data)
+        runs = [read(f"tube-results*/{device}-{prec}.npz") for device, prec, _, _ in styles]
+        native = read("native-tube*/xpull/native.npz")
+
+    fig = Figure("M10   사각 튜브 축압괴  ·  1,200개 쉘", 625,
+                 "동일 덱의 CPU와 CUDA, OpenCourant 결과. 초기 최대 반력과 후반 접힘 시점에 차이가 있다.")
+    styles.append(("OpenCourant", "", ORANGE, "7 4"))
+    loads, gaps, energies, errors = [], [], [], []
+    curve_errors = []
+    for index, (q, (device, prec, color, dash)) in enumerate(zip([*runs, native], styles, strict=True)):
+        x = 44 + index * 152
+        fig.path([(x, 59), (x + 29, 59)], color, 2.6, dash)
+        label = f"{device.upper()} f{prec[-2:]}" if prec else device
+        fig.text(x + 36, 64, label, 13, color, bold=True)
+        if prec:
+            curve_errors.append(compare_tube(native, q)["l2"])
+        t = q["time"]
+        aligned = _bin(t, q["impulse"], q["travel"], native["time"][-1])
+        loads.append((aligned["stroke"].repeat(2)[1:-1], aligned["force"].repeat(2)*.001, color, dash))
+        # Keep the maxima in every block. Native samples are less frequent.
+        bins = np.arange(0, len(t)-1, 32 if prec else 10)
+        gaps.append((t[1:][bins], np.maximum.reduceat(q["compression"], bins)*100, color, dash))
+        sample = np.r_[bins, len(t)-1]
+        energies.append((t[sample], q["ie"][sample]*.001, color, dash))
+        errors.append((t[bins], np.maximum.reduceat(abs(q["balance"]-1), bins)*100, color, dash))
+    ticks = [0, 500, 1000, 1500, 2000, 2500, 2750]
+    chart(fig, 64, 115, 157, "벽 반력 (kN)", "10 µs 구간 평균",
+          [0, 20, 40, 60, 80, 100], [0, 50, 100, 150, 200], loads, "후단 이동량 (mm)", 1e3)
+    chart(fig, 472, 115, 157, "간격 압축률 (%)", "구간 최댓값", ticks, [0, 1, 2, 3, 4, 5], gaps)
+    chart(fig, 64, 360, 157, "내부에너지 (kJ)", "IE", ticks, [0, 1, 2, 3, 4, 5], energies)
+    chart(fig, 472, 360, 157, "에너지 수지 편차 (%)", "구간 최댓값", ticks,
+          [0, .03, .06, .09, .12, .15], errors)
+    fig.text(420, 594, f"네 조합의 전체 반력 곡선 L₂ 오차는 {min(curve_errors):.2%}–{max(curve_errors):.2%}입니다. 허용 한계는 15%입니다.",
+             13, MUTED, "middle")
+    fig.save("m10_tube")
+
+
 if __name__ == "__main__":
-    oblique()
-    sliding()
-    punch_exit()
-    taylor_bar()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--m10", action="store_true", help="Only regenerate the self-contact figures")
+    parser.add_argument("--strip", action="store_true", help="Only regenerate the M10 strip figure")
+    parser.add_argument("--tube-results", type=Path, help="Only redraw the tube from one pytest base temp directory")
+    parser.add_argument("--precontact-results", type=Path, help="Redraw the 80 ns pre-contact traces")
+    args = parser.parse_args()
+    if args.precontact_results:
+        precontact_response(args.precontact_results)
+        sys.exit(0)
+    if args.tube_results:
+        tube_response(args.tube_results)
+        sys.exit(0)
+    if not (args.m10 or args.strip):
+        oblique()
+        sliding()
+        punch_exit()
+        taylor_bar()
+    strip_response()
+    if not args.strip:
+        native_fold()
+        tube_response()

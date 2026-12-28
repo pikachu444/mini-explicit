@@ -49,7 +49,9 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, packed_young_modulus, make_j2_hardening, make_j2_yield_stress
+from miniexp.materials.base import (
+    MaterialLawSpec, make_j2_hardening, make_j2_yield_stress, packed_young_modulus, plane_stress_membrane_speed,
+)
 from miniexp.materials.return_mapping import make_j2_update
 from miniexp.model import _rate_mode_code, CowperSymondsMaterial
 from miniexp.precision import Precision
@@ -179,6 +181,9 @@ def make_law44_spec(prec: Precision) -> MaterialLawSpec:
         pack_params=pack_params,
         update_stress=update_stress,
         sound_speed=sound_speed,
+        membrane_speed=plane_stress_membrane_speed,
+        # engine/source/materials/mat/mat044/sigeps44c.F:186-187,339-345
+        elastic_transverse_shear=True,
         tangent_shear=tangent_shear,
         young_modulus=packed_young_modulus,
         uniaxial_update=make_j2_update(prec, Law44Params, eval_yield, uniaxial=True),

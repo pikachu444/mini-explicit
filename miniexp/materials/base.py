@@ -25,6 +25,31 @@ def packed_young_modulus(params: Any):
 
 
 @wp.func
+def uniaxial_membrane_speed(params: Any, prop: Any):
+    """CNCOEF3B retains PM(27) when the shell law leaves SSP unchanged.
+
+    OpenCourant engine/source/elements/sh3n/coquedk/cncoef3.F:396 and
+    starter/source/materials/mat/mat001/hm_read_mat01.F:120,131,
+    starter/source/materials/mat/mat002/hm_read_mat02_jc.F90:237,244 and
+    starter/source/materials/mat/mat002/hm_read_mat02_zerilli.F90:200,207.
+    """
+    return wp.sqrt(params.E / params.rho)
+
+
+@wp.func
+def plane_stress_membrane_speed(params: Any, prop: Any):
+    """The shell update overwrites SSP with sqrt(A11/rho) before MULAWC damping.
+
+    OpenCourant starter/source/materials/mat/mat036/hm_read_mat36.F:300,
+    starter/source/materials/mat/mat044/hm_read_mat44.F:248,280,
+    engine/source/materials/mat/mat036/sigeps36c.F:187,207 and
+    engine/source/materials/mat/mat044/sigeps44c.F:150,192.
+    """
+    nu = params.nu
+    return wp.sqrt(params.E / (type(nu)(1.0) - nu * nu) / params.rho)
+
+
+@wp.func
 def midpoint_work(sigma: Any, sigma_new: Any, D: Any, dt: Any) -> wp.float64:
     # The stress power can overflow float32 even when its time integral fits.
     stress_sum = wp.mat33d(sigma) + wp.mat33d(sigma_new)
@@ -63,6 +88,32 @@ def make_j2_hardening(prec: Precision, Params: Any, eval_yield: Any) -> Any:
     return hardening_modulus
 
 
+def make_power_law_evaluators(prec: Precision, Params: Any, evaluate: Any) -> tuple[Any, Any]:
+    """OpenCourant engine/source/materials/mat/mat002/m2cplr.F:186-192,274-280.
+
+    The yield stress and cap test always use incoming plastic strain. Only
+    the TYPE1 trial tangent uses a shifted strain to regularize first yield.
+    """
+    f_t = prec.wp_float
+
+    @wp.func
+    def eval_yield(
+        ep: f_t, rate: f_t, mat: Params,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[f_t, f_t, f_t]:
+        return evaluate(ep, ep, rate, mat)
+
+    @wp.func
+    def trial_factors(
+        mat: Params, ep: f_t, state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[f_t, f_t]:
+        sy, h, _dr = evaluate(ep, ep + f_t(1.e-7), state[ip, 2], mat)
+        return sy, h
+
+    return eval_yield, trial_factors
+
+
 @dataclass(frozen=True)
 class MaterialLawSpec:
     """Precision-specialized material law definition bound into element kernels."""
@@ -87,6 +138,10 @@ class MaterialLawSpec:
     hardening_modulus: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t
     is_plane_stress: bool = False  # Shell-only. The update directly enforces sigma_zz = 0.
     has_membrane_viscosity: bool = False
+    membrane_speed: Any = None  # @wp.func(params, shell_prop) -> SSP for Dm, independent of CFL
+    elastic_transverse_shear: bool = False  # TYPE1 updates xz, yz outside the in-plane return.
+    type1_rate_update: Any = None  # update_stress with an extra section-equivalent rate argument
+    shell_trial_factors: Any = None  # TYPE1 unweighted mean of trial yield and tangent factors
     # Output hook (state by element and fiber, packed block state, cell fields).
     extract_shell_cell_fields: Optional[Callable[[Any, Any, Dict[str, Any]], None]] = None
     young_modulus: Any = None  # @wp.func(params) for truss and beam wave speeds
@@ -108,3 +163,4 @@ class FailureLawSpec:
     check_failure: Any
     validate_material_pair: Optional[Callable[[Any, Optional[Any], Precision], None]] = None
     progressive_shell_rupture: bool = False
+    shell_in_plane_stress: bool = False  # Shell damage uses xx, yy and xy only.

@@ -2,6 +2,53 @@
 
 > Tracked residual findings from M3 Independent Audit Round 6 (`gpt-6.3-astra xhigh`, thread `01a29e47-1dea-70a3-a030-13cc172eeee5`) and deferred architectural debt. Nothing here is silently waived: every reproducible failure mode is recorded verbatim with its root cause and planned resolution.
 
+## M10 closed square tube · linear hardening remains BLOCK
+
+The primary n=0.5 case meets the 15% full force–stroke L₂ limit in
+CPU float64 at free steps (12.8955%), 80 ns (13.9014%) and 40 ns
+(14.0941%). The separate n=1 control reaches **17.4947%** at 80 ns.
+Its cumulative error first crosses 15% at 2.61 ms. A total of 86.11%
+of the squared force error occurs after 50 mm. Peak error is 0.0056%
+and the mean and EA errors are 1.8109%. This control remains open.
+
+At n=0.5 the 80 ns ring height difference at 250 µs fell from
+123.565 to 3.711 µm after correcting TYPE1 force and moment weights,
+elastic transverse shear and the incoming LAW2 stabilization factors.
+The maximum individual difference is still 628.71 µm at node 10.
+Shell 1 moments and shear remain sensitive to the trajectory.
+The largest identified sensitivity is the native dimensional spin
+projection in `engine/source/elements/shell/coquez/czcorp5.F:217–251`.
+Substituting it in an SI replay reduces n=1 L₂ to 3.2078%. Changing
+only the work length from m to mm changes the n=1 OpenCourant curve
+by 16.4798% and mini by 0.0000488%. The normalized production projection
+preserves unit invariance. The first-yield difference persists in the
+projection replay. A unique cause for every residual remains unproven.
+Local field accuracy, mesh convergence, pure edge–edge crossings and
+the final 62 ns of native free stepping remain unverified.
+
+Run `.venv\Scripts\python.exe tests/m10_tube_trace.py scratch/control1 --exponent 1`
+with the environment in [the tube report](m10_tube.md). The command
+writes both histories and exits nonzero on the 15% check. The main
+test suite independently enforces 15% on the primary free and matched
+80 ns full strokes. The short n=1 regression covers only the first
+250 µs. It requests the native stop at 250.12 µs so the 250.08 µs row
+is available to center the final impulse. No acceptance threshold was relaxed.
+
+## M10 curved-strip impact · RECORD
+
+The original free recoil at 5 m/s per pin is sensitive to elastic wave
+phase near the 0.600 mm gap. The 72-quad strip stays open during recoil,
+while 88 and 104 quads close again. Their combined force errors against
+104 quads were 38.815% and 18.191%. The dynamic force curve remains
+unqualified. Independent projection and force reconstruction reproduced
+the observed recoil forces within 2.62 × 10⁻¹³ N.
+
+The §1.8.1 quasi-static test starts from rest and applies a smooth 12 N
+cycle. Its CPU float64 combined errors are 4.857% and 2.199% on 20 and
+24 quads against 28. See [the impact diagnosis and separate quasi-static
+measurements](m10_strip.md) for the mesh and step studies, energy checks
+and reproduction commands.
+
 ## M3 Verification Baseline
 
 Before freezing M3, the full test suite and native cross-checks passed:
@@ -210,7 +257,7 @@ m.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
 ```
 
   In `float32`: CPU gives `ep=0.002999999793` (`active=1`, `mass=1300 kg`), CUDA gives `ep=0.003000000026` (`active=0`, `mass=0 kg`). Same class affects `hex8` (357/150,000 randomized boundary cases) and `tet4` (369/150,000).
-- **Decision**: Per precision-mode contract, `float32` stays pure single precision for speed rather than mixing `float64` transcendental promotion into constitutive laws. Use the default `float64` mode when maximum numerical precision is required.
+- **M10 update**: The values above describe the M4 implementation. Johnson–Cook and Zerilli–Armstrong now evaluate the hardening powers for yield and tangent in `float64` before rounding to working precision. Other transcendental operations can still differ near a failure threshold. Use the default `float64` mode when maximum numerical precision is required.
 
 ---
 
@@ -218,9 +265,9 @@ m.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
 
 - **Severity**: Note (intentional formulation choice & explicit fail-fast boundaries)
 - **Locations**: `miniexp/elements/_shell_common.py`, `miniexp/elements/_shell_section.py`, `miniexp/io/rad/properties.py`
-- **Description**: `shell4` (`Ishell=1` BT and `Ishell=24` QEPH) and `tri3` (`/SH3N`, `Ish3n=1/2`) enforce $\sigma_{zz} = 0$ via precision-aware, scale-invariant secant iterations reusing the 3D `MaterialLawSpec` kernels, equivalent to Radioss `Iplas=1` (iterative plane stress).
+- **Description**: `shell4` (`Ishell=1` BT and `Ishell=24` QEPH) and `tri3` (`/SH3N`, `Ish3n=1/2`) enforce $\sigma_{zz} = 0$ via precision-aware, scale-invariant secant iterations reusing the 3D `MaterialLawSpec` kernels, corresponding to Radioss `Iplas=1` (iterative plane stress). The stopping and hardening updates differ from the native LAW2 path, as the M10 tube demonstrates.
   - In `.rad` import, `Iplas=1` is accepted silently, `Iplas=0` emits a `UserWarning` and runs `Iplas=1` (OpenCourant defaults `Iplas=0` to non-iterative radial return `Iplas=2`), and `Iplas=2` raises `ValueError`.
-  - **Implemented (M6 + M6.5)**: `Ishell=1` (`0->1`), `Ishell=24` (QEPH, `Dn` default `0.015`), `Ish3n=1/2` (`0->2`), `Ismstr=0/2`, `N=1..9` (`0->5`, with `N=1` membrane-only), and `/FAIL/JOHNSON` `FAILIP=0` (all-IP deletion with per-IP zero-stress latching).
+  - **Implemented (M6 + M6.5)**: `Ishell=1` (`0->1`), `Ishell=24` (QEPH, default `Dn=0.015` and effective TYPE1 group `Dm=0.015`), `Ish3n=1/2` (`0->2`), `Ismstr=0/2`, `N=1..9` (`0->5`, with `N=1` membrane-only), and `/FAIL/JOHNSON` `FAILIP=0` (all-IP deletion with per-IP zero-stress latching).
   - **Explicitly rejected (`ValueError`)**: `Iplas=2`, `Ishell=12` (QBAT), `Ish3n=30/31`, `Idrill`, `Ipinch`, `Ithick`, `Ipos`, `Istrain`, `P_Thick_Fail`, `Dm != 0`, `Dn < 0`, `Dn != 0` on non-QEPH shells, degenerate 3-node `/SHELL` (`n3 == n4`), and `FAILIP=1` on multi-IP shells.
 
 ---
@@ -228,5 +275,5 @@ m.output = OutputRequest(t_end=1e-6, dt_max=1e-6)
 ## M6.5-N01 — QEPH mixed-fiber `fac_m` weighting (Gauss vs OpenCourant arithmetic mean)
 
 - **Severity**: Low / Note (Round 2 Audit P2, intentional weighting choice)
-- **Location**: `miniexp/elements/_shell_section.py:167-195`
-- **Description**: For QEPH physical stabilization, `miniexp` computes the live-fiber average plastic factor `fac_m` and `sigy_eff` using Gauss-Legendre weights `wt_gl` normalized over surviving fibers. OpenCourant `engine/source/materials/mat_share/mulawc.F90:2836-2845` uses an unweighted arithmetic mean (`1 / npt`) for homogeneous `LAW2`. On a 3-IP section with yielding outer faces and an elastic center, Gauss weighting yields `fac_m = 4/9` whereas arithmetic averaging yields `1/3`. Both converge smoothly under section refinement; the Gauss-weighted choice is documented here rather than altered silently.
+- **Location**: `miniexp/elements/_shell_section.py`
+- The direct Python Gauss default weights live fibers by their surviving integration weights. A three-point section with yielding faces and an elastic center has `fac_m = 4/9`. Homogeneous TYPE1 LAW2 uses the arithmetic mean in `engine/source/materials/mat_share/mulawc.F90:2836–2845` and gives `1/3`. The reader selects TYPE1 automatically, and Python callers can specify `type1_integration=True`.

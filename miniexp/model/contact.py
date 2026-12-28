@@ -108,6 +108,8 @@ class PenaltyContact:
     Omitted tangential damping defaults to one for nonzero viscous friction and
     zero otherwise. An optional interface ID identifies the original input in diagnostics.
     Initial overlap is retained and produces the corresponding contact force.
+    Self-contact permits overlapping shell sets and excludes only the actual
+    vertices of each facet (OpenCourant engine/source/interfaces/intsort/inter7_candidate_pairs.F90).
     """
 
     surface: ContactSurfaceSpec
@@ -169,19 +171,20 @@ class PenaltyContact:
     def validate(self, model: Model) -> None:
         self.slave_nodes = _as_checked_int32(self.slave_nodes, "Contact slave_nodes", copy=False)
         self._validate_options()
-        if self.self_contact:
-            raise ValueError("self_contact=True requires M10 self-contact")
         if self.symmetric:
             raise ValueError("symmetric=True is unsupported")
         _validate_node_indices(self.slave_nodes, model.num_nodes, "Contact slave")
         self.surface.validate(model)
         blocks = model.build_element_blocks()
         faces = _select_faces(blocks, self.surface, self, all_parents=True)
+        if self.self_contact:
+            return  # _select_faces checked all owners before any deduplication.
         # Even a slave on the opposite side of a solid belongs to the same
         # parent. A per-segment incident-node exclusion cannot handle that case.
         label = "Contact" if self.interface_id is None else f"Contact {self.interface_id}"
         message = (f"{label} slave nodes overlap the master "
-                   "surface or its parent elements, requiring M10 self-contact")
+                   "surface or its parent elements. M10 self-contact requires "
+                   "self_contact=True and shell parents")
         if np.isin(faces[:, :4], self.slave_nodes).any():
             raise ValueError(message)
         for b, block in enumerate(blocks):
@@ -207,13 +210,23 @@ class ExtractedSurface:
         return np.unique(self.conn[self.conn >= 0])
 
     def node_to_segments(self, num_nodes: int) -> tuple[np.ndarray, np.ndarray]:
-        """Optional CSR incidence for exclusion of adjacent faces in self-contact."""
-        segment, vertex = np.nonzero(self.conn >= 0)
-        node = self.conn[segment, vertex]
+        """Dense node to sorted, directly incident segment IDs, including empty rows."""
+        if (isinstance(num_nodes, bool) or not isinstance(num_nodes, (int, np.integer))
+                or not 0 < num_nodes <= np.iinfo(np.int32).max):
+            raise ValueError("Invalid CSR node count")
+        num_nodes = int(num_nodes)
+        conn = _segments(self.conn)
+        if len(conn) > np.iinfo(np.int32).max or conn.max() >= num_nodes:
+            raise ValueError("Contact CSR index out of bounds")
+        segment, vertex = np.nonzero(conn >= 0)
+        node = conn[segment, vertex]
         offsets = np.empty(num_nodes + 1, dtype=np.int64)
         offsets[0] = 0
         np.cumsum(np.bincount(node, minlength=num_nodes), out=offsets[1:])
-        return offsets, segment[np.argsort(node, kind="stable")].astype(np.int32)
+        indices = segment[np.argsort(node, kind="stable")].astype(np.int32)
+        if offsets[-1] != len(indices) or np.any(offsets[1:] < offsets[:-1]):
+            raise ValueError("Invalid contact CSR offsets")
+        return offsets, indices
 
 
 def _boundary_faces(faces: np.ndarray) -> np.ndarray:
@@ -244,6 +257,19 @@ def _explicit_faces(
     _, inverse = np.unique(keys, return_inverse=True, axis=0)
     owner_keys, requested = np.split(inverse.ravel(), [len(faces)])
     count = np.bincount(owner_keys, minlength=len(keys))
+    if contact is not None and contact.self_contact:
+        if np.any(count[requested] > 1):
+            raise ValueError("Ambiguous parent for explicit self-contact segment")
+        # Equal vertex sets alone admit a crossed quad. Rotation or reversal
+        # of the parent cycle must preserve the opposite vertex of N1.
+        quads = (segments[:, 3] >= 0) & (count[requested] == 1)
+        if quads.any():
+            parent = np.empty(len(keys), dtype=np.int64)
+            parent[owner_keys] = np.arange(len(faces))
+            cycle = faces[parent[requested[quads]], :4]
+            first = np.argmax(cycle == segments[quads, :1], axis=1)
+            if np.any(cycle[np.arange(len(cycle)), (first + 2) % 4] != segments[quads, 2]):
+                raise ValueError("Self-contact quad does not follow its parent perimeter")
     if contact is not None and contact.delete_segments_on_fail and np.any(count[requested] > 1):
         raise ValueError("Ambiguous parent for explicit segment with contact deletion")
     if contact is not None and contact.stiffness is None:
@@ -313,13 +339,19 @@ def _select_faces(
         chunks.append(chunk.reshape(-1, 7))
     faces = np.vstack(chunks) if chunks else np.empty((0, 7), dtype=np.int32)
     if spec.segments is not None:
-        return _explicit_faces(faces, spec.segments, contact, all_parents=all_parents)
+        faces = _explicit_faces(faces, spec.segments, contact, all_parents=all_parents)
     if spec.shell_ids is not None and len(faces) != len(spec.shell_ids):
         raise ValueError("Unknown or non-shell element ID in contact shell_ids")
-    if not spec.include_interior:
+    if spec.segments is None and not spec.include_interior:
         faces = _boundary_faces(faces)
     if not len(faces):
         raise ValueError("Contact surface has no segments")
+    if contact is not None and contact.self_contact:
+        if np.any(faces[:, 6] != 1):
+            label = "Contact" if contact.interface_id is None else f"Contact {contact.interface_id}"
+            raise ValueError(f"{label}: Self-contact requires tri3 or shell4 parents (self_contact=True)")
+        # Coincident triangles/quads cannot share a history or deletion owner.
+        _segments(faces[:, :4])
     return faces
 
 

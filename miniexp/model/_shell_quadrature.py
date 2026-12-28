@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Derivative work referencing OpenCourant (https://github.com/OpenCourant/OpenCourant).
+#   engine/source/elements/shell/coqini.F (Z0, WF and WM)
+#   engine/source/elements/shell/coque/layini.F (TYPE1 fiber positions and weights)
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -21,7 +23,11 @@ if TYPE_CHECKING:
 
 def integration_points(section: ShellProperty) -> int:
     """Validate before narrowing to the device integer. N=1 disables bending."""
+    if not isinstance(section.type1_integration, bool):
+        raise ValueError("Shell type1_integration must be a bool")
     if section.has_orientation:
+        if section.type1_integration:
+            raise ValueError("TYPE1 integration is incompatible with oriented shell sections")
         section.unit_reference()
         if not math.isfinite(section.phi_ref) or section.dm not in (0.0, 0.05):
             raise ValueError("Shell phi_ref must be finite and Dm must be 0 or 0.05")
@@ -55,7 +61,15 @@ def section_points(section: ShellProperty) -> np.ndarray:
     """
     count = section.integration_points()
     points = np.empty((count, 4))
-    if section.plies:
+    if section.type1_integration:
+        points[:, 2:] = 1., 0.
+        if count == 1:
+            points[0, :2] = 0., section.thickness
+        else:
+            points[:, 0] = section.thickness * np.linspace(-.5, .5, count)
+            points[:, 1] = section.thickness / (count - 1)
+            points[[0, -1], 1] *= .5
+    elif section.plies:
         per_ply = count // len(section.plies)
         bottom = -0.5 * section.thickness
         for i, ply in enumerate(section.plies):
@@ -74,3 +88,16 @@ def section_points(section: ShellProperty) -> np.ndarray:
         points[:, 1] = w * (0.5 * section.thickness)
         points[:, 2:] = math.cos(angle), math.sin(angle)
     return points
+
+
+def moment_weights(section: ShellProperty) -> np.ndarray:
+    """Integrate z times the linear stress interpolant on each TYPE1 interval."""
+    points = section_points(section)
+    weights = points[:, 0] * points[:, 1]
+    if section.type1_integration and len(weights) > 1:
+        # The outer fibers have only one adjacent interval. COQINI WM
+        # therefore differs from Z0 * WF at both free surfaces.
+        h = 1. / (len(weights) - 1)
+        outer = section.thickness**2 * h * (.25 - h/6.)
+        weights[0], weights[-1] = -outer, outer
+    return weights

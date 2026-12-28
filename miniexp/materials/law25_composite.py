@@ -222,6 +222,11 @@ def make_law25_spec(prec: Precision) -> MaterialLawSpec:
         return p.speed
 
     @wp.func
+    def membrane_speed(p: Law25Params, prop: Any):
+        # GLOBMAT uses the laminate's A11/rho for TYPE11 damping.
+        return wp.where(prop.layered_ssp != 0, p.ssp_layered, p.ssp)
+
+    @wp.func
     def tangent_shear(p: Law25Params, state: wp.array2d(dtype=f_t), ip: wp.int32) -> f_t:
         return wp.max(p.G12, wp.max(p.G23, p.G31))  # Starter PM(22), for BT stabilization
 
@@ -274,5 +279,6 @@ def make_law25_spec(prec: Precision) -> MaterialLawSpec:
         law_type="law25_composite", n_state=6, param_struct=Law25Params,
         pack_params=pack_params, update_stress=update_stress, sound_speed=sound_speed,
         tangent_shear=tangent_shear, is_plane_stress=True,
+        membrane_speed=membrane_speed,
         has_membrane_viscosity=True, extract_shell_cell_fields=_extract_law25_shell_fields,
     )

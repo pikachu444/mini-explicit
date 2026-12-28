@@ -197,6 +197,12 @@ def _resolve_starter(st: _RadState) -> Model:
 
     surfaces = _resolve_surfaces(st, nid_to_idx)
     surface_nodes: dict[int, np.ndarray] = {}
+
+    def resolve_surface_nodes(sid: int) -> np.ndarray:
+        if sid not in surface_nodes:
+            surface_nodes[sid] = extract_surface(model, surfaces[sid]).node_indices
+        return surface_nodes[sid]
+
     grnod_surfaces: dict[int, np.ndarray] = {}
     grnod_nodes: Dict[int, List[int]] = {}
     grnod_parts: Dict[int, List[int]] = {}
@@ -209,9 +215,7 @@ def _resolve_starter(st: _RadState) -> Model:
             for sid in ids:
                 if sid not in surfaces:
                     raise ValueError(f"{ctx}: undefined surface ID={sid}")
-                if sid not in surface_nodes:
-                    surface_nodes[sid] = extract_surface(model, surfaces[sid]).node_indices
-            grnod_surfaces[gid] = np.unique(np.concatenate([surface_nodes[sid] for sid in ids]))
+            grnod_surfaces[gid] = np.unique(np.concatenate([resolve_surface_nodes(sid) for sid in ids]))
         else:
             groups = grnod_nodes if sub == "NODE" else grnod_parts
             groups[gid] = ids
@@ -236,7 +240,14 @@ def _resolve_starter(st: _RadState) -> Model:
         raise KeyError(f"{st.source_name}: Undefined node group ID={gid}")
 
     for iid, interface in st.interfaces.items():
-        model.add_contact(interface.resolve(iid, surfaces, resolve_grnod))
+        model.add_contact(interface.resolve(iid, surfaces, resolve_grnod, resolve_surface_nodes))
+
+    for aid, (mass, gid) in st.added_masses.items():
+        try:
+            indices = resolve_grnod(gid)
+        except KeyError as exc:
+            raise ValueError(f"/ADMAS/0/{aid}: undefined node group ID={gid}") from exc
+        model.add_point_mass(indices, mass)
 
     for tr_code, rot_code, _skew_id, gid in st.bcs_raw:
         nidx = resolve_grnod(gid)
