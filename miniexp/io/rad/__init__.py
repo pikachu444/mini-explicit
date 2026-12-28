@@ -9,7 +9,7 @@
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
-"""Strict SI Radioss reader for Starter and optional Engine files.
+"""Radioss reader for Starter and optional Engine files in consistent units.
 
 Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /TRUSS, /BEAM, /SPRING, /PROP/TYPE2, TYPE3, TYPE4 and TYPE13,
@@ -19,7 +19,8 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /MAT/LAW32 (HILL), /MAT/LAW43 (HILL_TAB), /MAT/LAW25 (COMPSH, Tsai-Wu),
 /MAT/LAW1 or /MAT/ELAST, /MAT/LAW2 or /MAT/PLAS_JOHNS, /MAT/PLAS_ZERIL,
 /MAT/LAW36 or /MAT/PLAS_TAB (single curve), /MAT/LAW44 or /MAT/COWPER, /FAIL/JOHNSON,
-/GRNOD/NODE, /GRNOD/PART, /INIVEL, /INIVEL/TRA, /BCS and /RWALL/PLANE.
+/GRNOD/NODE, /GRNOD/PART, /GRNOD/SURF, /INIVEL, /INIVEL/TRA, /BCS, /RWALL/PLANE,
+/SURF/PART (also /EXT and /ALL), /SURF/SEG, /SURF/GRSHEL, /GRSHEL/SHEL and /INTER/TYPE7.
 Engine: /RUN/name[/number], /ANIM/DT, /TFILE, /DT, /PRINT[/integer], /END.
 """
 

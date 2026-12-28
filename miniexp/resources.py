@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 import warnings
 
+import numpy as np
+
 from miniexp.model.core import Model
 from miniexp.model.entities import ElementBlock
 
@@ -99,6 +101,40 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     return block.estimate_block_bytes(fsize)
 
 
+def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> tuple[int, int]:
+    """Resident contact storage, using CUDA's larger tree for either device."""
+    from miniexp.model.contact import extract_surface
+
+    # Nodal stiffness, two force vectors, pre-kick velocity, shared by interfaces.
+    # Stability sums stay double even for single-precision positions.
+    total = model.num_nodes * (9 * fsize + 3 * 8) + fsize  # frozen sweep horizon
+    if model.rigid_walls:
+        total += model.num_nodes * 2 * 8  # wall projection displacement and speed bounds
+    end = model.output.t_end if model.output else 0.0
+    if any(0 < t < end for spec in model.contacts for t in (spec.t_start, spec.t_stop)):
+        total += model.num_nodes * 6 * fsize  # split impulses at window boundaries
+    scratch = 0
+    for spec in model.contacts:
+        data = extract_surface(model, spec.surface, blocks=blocks, contact=spec)
+        n = len(data.conn)
+        # Connectivity, activity, area, half thickness, gap, stiffness, two float3 boxes.
+        total += n * (16 + 4 + 4 * fsize + 24)
+        if spec.delete_segments_on_fail:
+            total += 8 * int((data.parent_block >= 0).sum())
+            total += len(spec.slave_nodes) * 4  # initial incident element counts
+        # Warp 1.20.1 native/bvh.cu and bvh.h, leaf_size=1. Each tree node
+        # has two packed halves, parent and refit count (CPU omits the count).
+        # Add primitive indices, root and the 64-bit BVH descriptor.
+        total += (2 * n - 1) * 40 + n * 4 + 4 + 112
+        # Native LBVH rebuild buffers are live together, one interface at a
+        # time. Device-specific radix sort workspace still needs headroom.
+        scratch = max(scratch, 28 * n + 12 * (2 * n - 1) + 36)
+        total += len(spec.slave_nodes) * 4 + 8  # singular cutoff count and representative index
+        if spec.friction_form == "incremental":
+            total += len(spec.slave_nodes) * 4 * (8 + 3 * fsize)
+    return total, scratch
+
+
 def estimate_model_memory(
     model: Model,
     blocks: Sequence[ElementBlock],
@@ -124,14 +160,16 @@ def estimate_model_memory(
         # omega, alpha, moment (3 * vec3) + rot_mass (float64)
         nodal_bytes += n_nodes * (3 * 3 * fsize + 8)
     # Shared temporary float64 coordinate upload during init_block / assemble_mass
-    temp_init_bytes = n_nodes * 24 if blocks else 0
+    temp_init_bytes = n_nodes * 24 if blocks or (model.contacts and fsize == 4) else 0
 
     estimator = block_bytes_estimator or _default_block_bytes
     element_bytes = sum(int(estimator(b, norm)) for b in blocks)
 
-    contact_bytes = 0
+    contact_bytes, tree_scratch = _penalty_bytes(model, blocks, fsize) if model.contacts else (0, 0)
+    temp_init_bytes = max(temp_init_bytes, tree_scratch)
     for rw in model.rigid_walls:
-        n_slaves = n_nodes if rw.node_indices is None else int(rw.node_indices.size)
+        # RigidWallHandler packs each slave once to avoid concurrent writes.
+        n_slaves = n_nodes if rw.node_indices is None else int(np.unique(rw.node_indices).size)
         contact_bytes += n_slaves * 4 + 2 * 3 * 8  # normal and friction impulses (vec3d)
     if len(model.rigid_walls) > 1:
         contact_bytes += n_nodes * 3 * fsize  # _rwall_v_ref
@@ -140,7 +178,7 @@ def estimate_model_memory(
     load_bytes = load_entries * (4 + 3 * fsize)
 
     # Tiny scalar buffers (dt_min, energy_buf, ke_buf, mom_buf, status_buf)
-    scalar_bytes = fsize + 5 * 8 + 8 + 24 + 16
+    scalar_bytes = fsize + 7 * 8 + 8 + 24 + 16
     total = nodal_bytes + temp_init_bytes + element_bytes + contact_bytes + load_bytes + scalar_bytes
     return MemoryBreakdown(
         precision=norm,

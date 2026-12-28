@@ -19,13 +19,13 @@
 
   <rect x="197" y="54" width="145" height="58" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
   <text x="269" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">2. 외력 조립</text>
-  <text x="269" y="96" text-anchor="middle" font-size="10.5" fill="#334155">집중 하중 (+ M9 접촉력)</text>
+  <text x="269" y="96" text-anchor="middle" font-size="10.5" fill="#334155">집중 하중</text>
 
   <line x1="342" y1="83" x2="368" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
 
   <rect x="370" y="54" width="190" height="58" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
   <text x="465" y="76" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">3. 요소 내력 · 구성방정식</text>
-  <text x="465" y="96" text-anchor="middle" font-size="10.5" fill="#334155">f_int, HG, q_bv, dt_min, IE/HG</text>
+  <text x="465" y="96" text-anchor="middle" font-size="10.5" fill="#334155">3a/b. 면 갱신 · 접촉력 · dt_min</text>
 
   <line x1="560" y1="83" x2="586" y2="83" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
 
@@ -53,7 +53,7 @@
   <line x1="197" y1="174" x2="171" y2="174" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
   <rect x="24" y="146" width="145" height="56" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
   <text x="96" y="168" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">7. 반스텝 적분</text>
-  <text x="96" y="187" text-anchor="middle" font-size="10.5" fill="#334155">vⁿ⁺¹/², xⁿ⁺¹, W_ext</text>
+  <text x="96" y="187" text-anchor="middle" font-size="10.5" fill="#334155">vⁿ⁺¹/², xⁿ⁺¹, 외력·접촉 일</text>
 
   <!-- Loop back -->
   <path d="M 96 146 L 96 114" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>

@@ -17,6 +17,7 @@ OpenCourant references:
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from typing import TYPE_CHECKING
 
 from miniexp.model import (
@@ -31,6 +32,14 @@ if TYPE_CHECKING:
     from .starter import _RadState
 
 
+def _scaled_contact(value: float, factor: float, field: str, ctx: str) -> float:
+    """Preserve the distinction between explicit inputs and zero-valued defaults."""
+    scaled = value * factor
+    if not math.isfinite(scaled) or (value != 0 and scaled == 0):
+        raise ValueError(f"{ctx}: {field} out of range after unit conversion ({value} * {factor})")
+    return scaled
+
+
 def _apply_unit_scale(st: _RadState) -> None:
     """Convert Starter quantities from `in_units` to `work_units` once `/BEGIN` is confirmed."""
     u = st.unit_scale
@@ -38,6 +47,15 @@ def _apply_unit_scale(st: _RadState) -> None:
         return
     f_l, f_v, f_rho, f_sig, f_rate = u.length, u.velocity, u.density, u.stress, u.strain_rate
     st.nodes = [(nid, x * f_l, y * f_l, z * f_l) for nid, x, y, z in st.nodes]
+    for interface in st.interfaces.values():
+        ctx = interface.ctx
+        interface.gap_min = _scaled_contact(interface.gap_min, f_l, "gap_min", ctx)
+        interface.t_start = _scaled_contact(interface.t_start, u.time, "t_start", ctx)
+        if interface.t_stop != math.inf:  # Omitted stop is the sole unlimited-window sentinel.
+            interface.t_stop = _scaled_contact(interface.t_stop, u.time, "t_stop", ctx)
+        # Only absolute stiffness has units of force per length (M/T²).
+        if interface.stiffness is not None:
+            interface.stiffness = _scaled_contact(interface.stiffness, u.stiffness, "stiffness", ctx)
     # Rotational velocity (/INIVEL/ROT) has dimension 1/T (same as strain_rate), never L/T.
     st.inivel_raw = [
         (kind, v1 * (f_v if kind == "TRA" else f_rate),

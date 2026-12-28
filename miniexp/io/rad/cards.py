@@ -114,6 +114,12 @@ def _fixed_fields(
                     free = True
                 continue
             right = specs[k + 1][0]
+            # Multiple tokens in the very first slot establish free format.
+            # A decimal crossing into a following spacer (TYPE7 VisS) cannot
+            # be two packed numeric fields. A positional IBC still requires
+            # the entire spacer to be empty.
+            if k == 0 and crowded == 0 and right == "blank":
+                continue
             if match.end() < ends[k + 1]:
                 # Inspect only the part of this token in the next slot.
                 # A later whitespace value there cannot erase a packed flag.

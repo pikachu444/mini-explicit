@@ -45,6 +45,7 @@ wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.model import RigidWall
 from miniexp.precision import Precision
+from miniexp.contact._status import report_contact_error
 
 
 def _walls_coupled(a: RigidWall, b: RigidWall, bc_mask: np.ndarray) -> bool:
@@ -66,6 +67,62 @@ def _walls_coupled(a: RigidWall, b: RigidWall, bc_mask: np.ndarray) -> bool:
             if nu > 1e-12 and nv > 1e-12 and abs(u @ v) / (nu * nv) > 1e-6:
                 return True
     return False
+
+
+@functools.lru_cache(maxsize=2)
+def _get_wall_sweep_kernel(prec: Precision) -> Any:
+    V = prec.wp_vec3
+    F = prec.wp_float
+    D = wp.float64
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def bound_wall_projection(
+        nodes: wp.array(dtype=wp.int32), x: wp.array(dtype=V), mass: wp.array(dtype=D),
+        bc: wp.array(dtype=wp.int32), start: wp.array(dtype=V), predicted: wp.array(dtype=V),
+        horizon: wp.array(dtype=F), p0: V, normal: V, mu: F, use_radius: int, radius_sq: F,
+        bounds: wp.array(dtype=wp.vec2d), status: wp.array(dtype=wp.int32),
+    ):
+        # Enclose the correction from apply_rwall_plane for *every* h <= H.
+        # Testing the projection at H alone misses earlier wall impacts.
+        i = nodes[wp.tid()]
+        if mass[i] <= D(0.0):
+            return
+        free = wp.vec3d(normal)
+        for j in range(3):
+            if (bc[i] & (1 << j)) != 0:
+                free[j] = D(0.0)
+        q = wp.dot(free, free)
+        if q <= D(1.e-24):
+            return
+        rel = wp.vec3d(x[i]) - wp.vec3d(p0)
+        gap = wp.dot(rel, wp.vec3d(normal))
+        closing = -wp.min(wp.dot(free, wp.vec3d(start[i])), wp.dot(free, wp.vec3d(predicted[i])))
+        # Previous walls can already have changed displacement by P + h V.
+        # Penetration / q multiplies the free normal. Orthogonal Coulomb
+        # slip is bounded by mu times that multiplier. A radius cutoff can
+        # only remove a correction, so the same envelope covers that branch.
+        prior = bounds[i]
+        nf = wp.sqrt(q)
+        speed = wp.max(D(0.0), closing + nf * prior[1])
+        remaining = gap - nf * prior[0]
+        if remaining >= speed * D(horizon[0]):
+            return
+        if use_radius != 0:
+            # Exclude the disk only if no candidate drift (including prior
+            # wall corrections) can reach it. Being behind the infinite
+            # plane outside that disk does not impose an initial correction.
+            radial = wp.length(rel - gap * wp.vec3d(normal))
+            vmax = wp.max(wp.length(wp.vec3d(start[i])), wp.length(wp.vec3d(predicted[i])))
+            reach = prior[0] + D(horizon[0]) * (prior[1] + vmax)
+            if radial > wp.sqrt(D(radius_sq)) + reach:
+                return
+        factor = wp.sqrt(q + D(mu) * D(mu)) / q
+        extra = wp.vec2d(wp.max(D(0.0), -remaining), speed)
+        bounds[i] = prior + factor * extra
+        if not wp.isfinite(bounds[i]):
+            report_contact_error(status, 7)
+
+    return bound_wall_projection
 
 
 @functools.lru_cache(maxsize=4)
@@ -228,6 +285,18 @@ class RigidWallHandler:
         jn = np.array(self.normal_impulse.numpy()[0], dtype=np.float64, copy=True)
         jt = np.array(self.friction_impulse.numpy()[0], dtype=np.float64, copy=True)
         return jn, jt
+
+    def bound_projection(
+        self, x: wp.array, mass: wp.array, bc: wp.array, start: wp.array, predicted: wp.array,
+        horizon: wp.array, bounds: wp.array, status: wp.array,
+    ) -> None:
+        """Predict the wall's contribution without applying or recording an impulse."""
+        if self.n_slaves:
+            wp.launch(
+                _get_wall_sweep_kernel(self.prec), dim=self.n_slaves, device=self.device,
+                inputs=[self.slave_nodes, x, mass, bc, start, predicted, horizon,
+                        self.p0, self.normal, self.mu, self.use_radius, self.radius_sq, bounds, status],
+            )
 
     def apply(
         self,

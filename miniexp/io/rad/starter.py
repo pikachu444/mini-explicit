@@ -28,6 +28,7 @@ from .cards import (
     _parse_id, _parse_int, _parse_mixed_row, _parse_node_line,
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
+from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
 from .properties import _parse_prop_shell, _parse_prop_solid
 from .properties_1d import (
     _PendingSpringCurve, _parse_prop_beam, _parse_prop_spr_beam, _parse_prop_spring, _parse_prop_truss,
@@ -59,6 +60,9 @@ class _RadState:
     directors: dict[int, tuple[int, tuple[float, float, float]]] = field(default_factory=dict)
     spring_curves: list[_PendingSpringCurve] = field(default_factory=list)
     groups: Dict[int, Tuple[str, List[str], str]] = field(default_factory=dict)
+    shell_groups: dict[int, tuple[list[str], str]] = field(default_factory=dict)
+    surfaces: dict[int, tuple[str, list[str], str]] = field(default_factory=dict)
+    interfaces: dict[int, _PendingType7] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
     inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
     rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int]] = field(
@@ -239,14 +243,14 @@ def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) ->
 def _parse_grnod(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
     ctx = st._ctx(hdr, lineno)
     if len(hdr) != 3:
-        raise ValueError(f"Expected /GRNOD/<NODE|PART>/<id> in {ctx}")
+        raise ValueError(f"Expected /GRNOD/<NODE|PART|SURF>/<id> in {ctx}")
     sub = hdr[1].upper()
     gid = _parse_int(hdr[2], ctx=ctx)
     if gid <= 0:
         raise ValueError(f"/GRNOD group ID must be positive in {ctx}")
     if gid in st.groups:
         raise ValueError(f"Duplicate /GRNOD ID={gid} in {ctx}")
-    if sub not in ("NODE", "PART"):
+    if sub not in ("NODE", "PART", "SURF"):
         raise ValueError(f"Unsupported /GRNOD subtype {sub!r} in {ctx}")
     st.groups[gid] = (sub, lines[1:], ctx)
 
@@ -371,6 +375,9 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "VISC/PRONY": _parse_visc_prony,
     "FAIL/JOHNSON": _parse_fail_johnson,
     "GRNOD": _parse_grnod,
+    "GRSHEL/SHEL": _parse_grshel,
+    "SURF": _parse_surface,
+    "INTER/TYPE7": _parse_type7,
     "BCS": _parse_bcs,
     "INIVEL": _parse_inivel,
     "RWALL/PLANE": _parse_rwall_plane,

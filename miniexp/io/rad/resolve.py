@@ -20,9 +20,10 @@ import numpy as np
 
 from miniexp.model import (
     CompositeShellMaterial, HillMaterial, HillTabMaterial, JohnsonCookFailure,
-    Model, ShellProperty, SolidProperty, ZerilliArmstrongMaterial,
+    Model, ShellProperty, SolidProperty, ZerilliArmstrongMaterial, extract_surface,
 )
 from .cards import _parse_id_list_lines
+from .contact import _resolve_surfaces
 from .materials import _reject_zeril_filter
 from .unit_scale import _apply_unit_scale
 
@@ -194,17 +195,30 @@ def _resolve_starter(st: _RadState) -> Model:
             nodes = np.unique(conn)
             part_to_nodes[pid] = np.union1d(part_to_nodes[pid], nodes) if pid in part_to_nodes else nodes
 
+    surfaces = _resolve_surfaces(st, nid_to_idx)
+    surface_nodes: dict[int, np.ndarray] = {}
+    grnod_surfaces: dict[int, np.ndarray] = {}
     grnod_nodes: Dict[int, List[int]] = {}
     grnod_parts: Dict[int, List[int]] = {}
     for gid, (sub, lines, ctx) in st.groups.items():
-        known = nid_to_idx if sub == "NODE" else part_to_nodes
+        known = {"NODE": nid_to_idx, "PART": part_to_nodes, "SURF": surfaces}[sub]
         ids = _parse_id_list_lines(lines, ctx=ctx, known=known)
         if not ids or min(ids) <= 0:
             raise ValueError(f"Expected positive group members in {ctx}")
-        groups = grnod_nodes if sub == "NODE" else grnod_parts
-        groups[gid] = ids
+        if sub == "SURF":
+            for sid in ids:
+                if sid not in surfaces:
+                    raise ValueError(f"{ctx}: undefined surface ID={sid}")
+                if sid not in surface_nodes:
+                    surface_nodes[sid] = extract_surface(model, surfaces[sid]).node_indices
+            grnod_surfaces[gid] = np.unique(np.concatenate([surface_nodes[sid] for sid in ids]))
+        else:
+            groups = grnod_nodes if sub == "NODE" else grnod_parts
+            groups[gid] = ids
 
     def resolve_grnod(gid: int) -> np.ndarray:
+        if gid in grnod_surfaces:
+            return grnod_surfaces[gid]
         if gid in grnod_nodes:
             out: List[int] = []
             for n in grnod_nodes[gid]:
@@ -220,6 +234,9 @@ def _resolve_starter(st: _RadState) -> Model:
                 chunks.append(part_to_nodes[p])
             return np.unique(np.concatenate(chunks)).astype(np.int32)
         raise KeyError(f"{st.source_name}: Undefined node group ID={gid}")
+
+    for iid, interface in st.interfaces.items():
+        model.add_contact(interface.resolve(iid, surfaces, resolve_grnod))
 
     for tr_code, rot_code, _skew_id, gid in st.bcs_raw:
         nidx = resolve_grnod(gid)

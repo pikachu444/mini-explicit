@@ -17,7 +17,9 @@ import numpy as np
 
 from miniexp.model._plastic_table import _law36_zero_crossing, plastic_knots
 from miniexp.model.failures import CompositeFailure, JohnsonCookFailure, PlasticStrainFailure
-from miniexp.model.material_base import Curve, FailureModel, Material, _checked_eps_max, _StrainLimitMaterial
+from miniexp.model.material_base import (
+    Curve, FailureModel, Material, _checked_eps_max, _IsotropicElasticity, _StrainLimitMaterial,
+)
 from miniexp.model.shell_materials import (
     CompositeShellMaterial, HillMaterial, HillTabMaterial, PLANE_STRESS_LAWS,
 )
@@ -111,7 +113,7 @@ def _validate_failure_state_cols(law_type: str, n_state: int, fail_type: str) ->
 
 
 @dataclass
-class ElasticMaterial(Material):
+class ElasticMaterial(_IsotropicElasticity):
     """Isotropic linear elastic material (OpenCourant LAW1)."""
 
     supports_truss: ClassVar[bool] = True
@@ -277,6 +279,16 @@ class ViscoelasticMaterial(Material):
     def __post_init__(self) -> None:
         self.law_type = "law34_viscoelastic"
 
+    def contact_bulk_modulus(self) -> float:
+        """Instantaneous tangent used for contact and wave propagation."""
+        return self.K_inf + sum(k for k, _ in self.prony_bulk)
+
+    def contact_young_modulus(self) -> float:
+        """OpenCourant starter/source/materials/mat/mat034/hm_read_mat34.F."""
+        k = self.contact_bulk_modulus()
+        g = self.G_inf + sum(g for g, _ in self.prony_shear)
+        return 9.0 * k * g / (3.0 * k + g)
+
     def validate(self) -> None:
         super().validate()
         mid = self.mat_id
@@ -320,6 +332,13 @@ class TabulatedFoamMaterial(Material):
     def __post_init__(self) -> None:
         self.law_type = "law70_foam"
 
+    def contact_bulk_modulus(self) -> float:
+        """OpenCourant starter/source/materials/mat/mat070/law70_upd.F."""
+        return self.E0 / (3.0 * (1.0 - 2.0 * self.nu))
+
+    def contact_young_modulus(self) -> float:
+        return self.E0
+
     def validate(self) -> None:
         super().validate()
         mid = self.mat_id
@@ -355,6 +374,15 @@ class HyperelasticMaterial(Material):
 
     def __post_init__(self) -> None:
         self.law_type = "law42_hyperelastic"
+
+    def contact_young_modulus(self) -> float:
+        """OpenCourant starter/source/materials/mat/mat042/law42_upd.F."""
+        return sum(mu * alpha for mu, alpha in self.ogden_terms) * (1.0 + self.nu)
+
+    def contact_bulk_modulus(self) -> float:
+        if self.bulk_modulus is not None:
+            return self.bulk_modulus
+        return self.contact_young_modulus() / (3.0 * (1.0 - 2.0 * self.nu))
 
     def validate(self) -> None:
         super().validate()

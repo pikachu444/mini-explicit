@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M8)
+## 지원 범위 및 한계 (M0–M9)
 
 - **엔지니어링 헌장 및 문서**: [AGENTS.md](AGENTS.md), [docs/known_issues.md](docs/known_issues.md), [이론 매뉴얼 (`docs/theory.md`)](docs/theory.md), [아키텍처 가이드 (`docs/architecture.md`)](docs/architecture.md), [오프라인 통합 HTML 매뉴얼 (`docs/manual.html`)](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -95,7 +95,26 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M6.5**: `tri3` (`/SH3N`, `Ish3n=1/2`) + `shell4` QEPH (`Ishell=24`, 물리 안정화 `IE`/점성 `HG` 분리, `Dn=0.015`, `Iplas=0` 경고 / `Iplas=2` 거부, `N=1` 막 전용) (`c0e337f`; 독립 2차 감사 지적 P0 7+2건·P1 2건 전량 해소, `567/567` 검증 통과; 네이티브 OpenCourant `/SH3N` `IE 0.9296% / tip_z 0.0600%`, QEPH `ν=0.3` `IE 0.3305% / tip_z 0.0040%`)
 - [x] **M7**: Hill 이방성 소성(`LAW32`/`LAW43`), 직교이방성 복합재(`LAW25`), 쉘 재료축과 적층 단면(`TYPE9/10/11`), 네이티브 OpenCourant 9건 교차검증
 - [x] **M8** — 트러스, 보, 축방향·6자유도 스프링, `.rad` 단면 입력 및 VTK 선 요소 출력
-- [ ] **M9–M13** — 절점-면 접촉부터 순차 진행
+- [x] **M9** — 단방향 절점-면 페널티 접촉과 쿨롱 마찰, `/INTER/TYPE7`
+- [ ] **M10–M13** — 자기 접촉, 대칭 접촉, 결합 구속 및 후속 확장
+
+### M9 절점-면 접촉
+
+Python에서는 0부터 시작하는 절점 인덱스와 파트 ID를 구분합니다. 아래 예는 파트 2의 외피에 절점 8–11을 접촉시키며 간격과 강성을 초기 형상과 물성에서 계산합니다.
+
+```python
+from miniexp import ContactSurfaceSpec, PenaltyContact
+
+model.add_contact(PenaltyContact(
+    surface=ContactSurfaceSpec(part_ids=[2]), slave_nodes=[8, 9, 10, 11],
+    friction_coeff=0.2, friction_form="incremental", delete_segments_on_fail=True,
+))
+```
+
+- `/INTER/TYPE7`은 `/GRNOD/NODE`, `/GRNOD/PART`, `/GRNOD/SURF`와 `/SURF/PART`, `/SURF/PART/EXT`, `/SURF/PART/ALL`, `/SURF/SEG`, `/SURF/GRSHEL`을 연결합니다. 솔리드의 외피는 네이티브 호환을 위해 `/EXT`로 지정하세요. 여기서는 일반 `/SURF/PART`도 외피를 추출합니다. `/ALL`은 나열한 파트의 내부 면도 포함합니다.
+- `Istf=0`의 `Stfac`는 무차원 배율이고 `Istf=1`에서는 절대 강성입니다. `Igap=Ifric=Ifiltr=0`, `Idel=0/2`, `Inacti=0/1000`, `Iform=0/1/2`를 지원합니다. 두 초기 관통 옵션은 모두 초기 겹침을 그대로 둡니다. `Tstart`와 `Tstop` 양 끝에서도 접촉을 계산합니다.
+- 기본 법칙은 `hyperbolic_gap`입니다. Python에서 `penalty_law="linear"`도 쓸 수 있습니다. 점성 마찰은 작은 하중에서도 서서히 미끄러질 수 있습니다. 증분 마찰은 절점당 한 인터페이스에서 동시 접촉 4개까지 이력을 유지하고 초과 시 상태 5로 중단합니다.
+- CSV의 `contact_normal_work`와 `contact_friction_work`는 양쪽 물체에 한 일을 부호와 함께 기록합니다. 자기 접촉, 대칭 접촉과 `/INTER/TYPE2`·`TYPE24`·`TYPE25`는 지원하지 않습니다. [이론 매뉴얼 §14](docs/theory.md)에서 접촉력, 시간 증분과 검증 범위를 설명합니다.
 
 ### M8 트러스·보·스프링 입력
 

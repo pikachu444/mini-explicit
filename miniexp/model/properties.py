@@ -21,7 +21,7 @@ from typing import Any, Callable, ClassVar, Optional, Tuple
 import numpy as np
 
 from miniexp.model import _shell_quadrature
-from miniexp.model.material_base import Curve
+from miniexp.model.material_base import Curve, Material
 from miniexp.model.materials import estimate_material_table_bytes, line_parameter_bytes, resolve_state_cols
 
 __all__ = [
@@ -105,6 +105,19 @@ class Property:
     def block_group_key(self, elem_type: str) -> Any:
         return self.formulation_for(elem_type)
 
+    def contact_surface_topology(self, elem_type: str) -> tuple[tuple[int, ...], ...]:
+        """Local face vertices in boundary order. Line sections have no faces."""
+        return ()
+
+    def contact_half_thickness(self) -> float:
+        return 0.0
+
+    def contact_segment_stiffness(
+        self, material: Material, area: np.ndarray, volume: np.ndarray,
+    ) -> np.ndarray:
+        """Unscaled segment stiffness in force per length."""
+        raise ValueError(f"Property {self.prop_id} has no contact surface")
+
     def estimate_block_bytes(self, block: Any, fsize: int) -> int:
         raise NotImplementedError
 
@@ -127,6 +140,19 @@ class SolidProperty(Property):
     vol_min_ratio: float = 0.05
     isolid: int = 24
     itetra4: int = 0
+
+    def contact_surface_topology(self, elem_type: str) -> tuple[tuple[int, ...], ...]:
+        self.validate_for_element(elem_type)
+        if elem_type == "tet4":
+            return ((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3))
+        return ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+                (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7))
+
+    def contact_segment_stiffness(
+        self, material: Material, area: np.ndarray, volume: np.ndarray,
+    ) -> np.ndarray:
+        """OpenCourant starter/source/interfaces/inter3d1/i7sti3.F, line 442."""
+        return material.contact_bulk_modulus() * area**2 / volume
 
     def validate(self) -> None:
         for name in ("hg_visc", "hg_stiff", "q1_quad", "q2_lin", "vol_min_ratio"):
@@ -205,6 +231,19 @@ class ShellProperty(Property):
     plies: Tuple[ShellPly, ...] = ()
     oriented: bool = False
     dm: float = 0.0
+
+    def contact_surface_topology(self, elem_type: str) -> tuple[tuple[int, ...], ...]:
+        self.validate_for_element(elem_type)
+        return (tuple(range(ELEM_NODE_COUNTS[elem_type])),)
+
+    def contact_half_thickness(self) -> float:
+        return 0.5 * self.thickness
+
+    def contact_segment_stiffness(
+        self, material: Material, area: np.ndarray, volume: np.ndarray,
+    ) -> np.ndarray:
+        """OpenCourant starter/source/interfaces/inter3d1/i7sti3.F, lines 578–615."""
+        return np.full_like(area, self.thickness * material.contact_young_modulus())
 
     def __post_init__(self) -> None:
         self.prop_type = "shell"

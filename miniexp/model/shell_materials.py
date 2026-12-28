@@ -19,7 +19,9 @@ from typing import ClassVar, Optional
 import numpy as np
 
 from miniexp.model.failures import CompositeFailure, PlasticStrainFailure
-from miniexp.model.material_base import FailureModel, Material, _checked_eps_max, _StrainLimitMaterial
+from miniexp.model.material_base import (
+    FailureModel, Material, _checked_eps_max, _IsotropicElasticity, _StrainLimitMaterial,
+)
 
 PLANE_STRESS_LAWS = frozenset({"law25_composite", "law32_hill", "law43_hill_tab"})
 
@@ -40,7 +42,7 @@ def _validate_hill(m: HillMaterial | HillTabMaterial) -> None:
 
 
 @dataclass
-class HillMaterial(Material):
+class HillMaterial(_IsotropicElasticity):
     """LAW32. Y = min(A (eps0 + ep)^n, sigma_max), zero cap disables clipping.
 
     E, A and sigma_max are stresses. The three r values are plastic width
@@ -172,6 +174,10 @@ class CompositeShellMaterial(Material):
     eps_m2: float = 0.0
     dmax: float = 0.999
     failure: CompositeFailure | None = None
+
+    def contact_young_modulus(self) -> float:
+        """Effective PM(20) in starter/source/materials/mat/mat025/read_mat25_tsaiwu.F90."""
+        return max(self.E11, self.E22) / (1.0 - self.nu12**2 * self.E22 / self.E11)
 
     def __post_init__(self) -> None:
         self.law_type = "law25_composite"

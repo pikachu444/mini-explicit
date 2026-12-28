@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from miniexp.model.contact import PenaltyContact
 from miniexp.model.entities import (
     BoundaryCondition, ConcentratedLoad, ELEM_NODE_COUNTS, ElementBlock, ElementMesh,
     InitialVelocity, OutputRequest, Part, PointMass, Property, RigidWall,
@@ -51,6 +52,7 @@ class Model:
         self.initial_velocities: List[InitialVelocity] = []
         self.loads: List[ConcentratedLoad] = []
         self.rigid_walls: List[RigidWall] = []
+        self.contacts: List[PenaltyContact] = []
         self.output: Optional[OutputRequest] = None
 
     @property
@@ -182,6 +184,37 @@ class Model:
                  fx: float = 0.0, fy: float = 0.0, fz: float = 0.0) -> None:
         indices = _node_indices(node_indices, "ConcentratedLoad")
         self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz)))
+
+    def add_contact(self, contact: PenaltyContact) -> None:
+        if not isinstance(contact, PenaltyContact):
+            raise ValueError("Model.add_contact requires a PenaltyContact")
+        self.contacts.append(contact)
+
+    def contact_interface_ids(self) -> tuple[int, ...]:
+        """Resolve diagnostic IDs in model order without modifying shared inputs."""
+        explicit: set[int] = set()
+        for contact in self.contacts:
+            if contact.interface_id is not None:
+                iid = _check_int32_id(contact.interface_id, "interface_id")
+                if iid in explicit:
+                    raise ValueError(f"Duplicate contact interface_id={iid}")
+                explicit.add(iid)
+
+        # Preserve unnamed interfaces' ordinals wherever possible. Reserve
+        # all explicit IDs first, including those later in the input.
+        fallback = len(self.contacts) + 1
+        ids = []
+        for ordinal, contact in enumerate(self.contacts, 1):
+            if contact.interface_id is not None:
+                ids.append(int(contact.interface_id))
+            elif ordinal not in explicit:
+                ids.append(ordinal)
+            else:
+                while fallback in explicit:
+                    fallback += 1
+                ids.append(_check_int32_id(fallback, "interface_id"))
+                fallback += 1
+        return tuple(ids)
 
     def add_rwall(
         self, origin: Tuple[float, float, float], normal: Tuple[float, float, float],
@@ -387,6 +420,10 @@ class Model:
             if n_state is not None:
                 _validate_failure_state_cols(mat.law_type, n_state, fm.fail_type)
             fm.validate()
+
+        self.contact_interface_ids()
+        for contact in self.contacts:
+            contact.validate(self)
 
         seen_wids: set[int] = set()
         for rw in self.rigid_walls:

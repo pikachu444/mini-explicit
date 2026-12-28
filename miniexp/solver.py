@@ -14,8 +14,9 @@
 
 Per-cycle sequence (OpenCourant RESOL):
   1. Zero nodal forces and reset dt_min_buf
-  2. External concentrated loads & penalty contact forces
+  2. External concentrated loads
   3. Element block internal forces, Courant dt_min, internal/hourglass energy increments
+  3a/b. Sync segment activity, assemble contact forces and limit the time step
   4. Read back scalar dt (and status flag) ONLY
   4b. Output triggers (energy history CSV, VTK .vtu/.pvd) — synchronized at exact time t
       so x, stress, plastic strain, IE, HG, W_ext, and W_rwall match with zero 1-step lag
@@ -39,6 +40,11 @@ Status codes:
   - STATUS_DT_COLLAPSE = 2 (diagnostic code recorded on solver.last_status_code before raising RuntimeError)
   - STATUS_MAX_CYCLES = 3 (early stop due to max_cycles before reaching t_end)
   - STATUS_MATERIAL_NONCONVERGENCE = 4 (failed constitutive return mapping)
+  - STATUS_CONTACT_OVERFLOW = 5 (incremental friction history exhausted, raises RuntimeError)
+  - STATUS_ORPHAN_CONTACT = 6 (retained master lost all mass, raises RuntimeError)
+  - STATUS_CONTACT_NUMERICS = 7 (unrepresentable force, stability limit or state)
+  - STATUS_CONTACT_PROJECTION = 8 (degenerate or unconverged projection)
+  - STATUS_CONTACT_BVH = 9 (unrepresentable shifted bounds or query)
 """
 
 from dataclasses import dataclass, field
@@ -64,6 +70,11 @@ STATUS_INVERSION = 1
 STATUS_DT_COLLAPSE = 2
 STATUS_MAX_CYCLES = 3
 STATUS_MATERIAL_NONCONVERGENCE = 4
+STATUS_CONTACT_OVERFLOW = 5
+STATUS_ORPHAN_CONTACT = 6
+STATUS_CONTACT_NUMERICS = 7
+STATUS_CONTACT_PROJECTION = 8
+STATUS_CONTACT_BVH = 9
 
 # energy_buf (always float64) slot indices:
 ENERGY_INTERNAL = 0
@@ -71,6 +82,8 @@ ENERGY_HOURGLASS = 1
 ENERGY_EXTERNAL = 2
 ENERGY_RWALL_NORMAL = 3
 ENERGY_RWALL_FRICTION = 4
+ENERGY_CONTACT_NORMAL = 5
+ENERGY_CONTACT_FRICTION = 6
 
 
 class OutputSink(Protocol):
@@ -107,6 +120,15 @@ class SolverConfig:
     check_memory: bool = True
 
 
+@dataclass(frozen=True)
+class ContactDeactivation:
+    """Singular-gap removals on one interface, in original model numbering."""
+
+    interface_id: int
+    count: int
+    node_id: int
+
+
 @dataclass
 class RunResult:
     """Simulation summary and independent final host snapshots.
@@ -134,6 +156,7 @@ class RunResult:
     cell_fields: Dict[str, np.ndarray] = field(default_factory=dict)
     rwall_impulses: Dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     omega: Optional[np.ndarray] = None
+    contact_deactivations: list[ContactDeactivation] = field(default_factory=list)
 
 
 class Solver:
@@ -243,7 +266,7 @@ class Solver:
 
         # Scalar buffers on device (diagnostics always float64)
         self.dt_min_buf = wp.zeros(1, dtype=wp_f, device=self.device)
-        self.energy_buf = wp.zeros(5, dtype=wp.float64, device=self.device)
+        self.energy_buf = wp.zeros(7, dtype=wp.float64, device=self.device)
         self.ke_buf = wp.zeros(1, dtype=wp.float64, device=self.device)
         self.mom_buf = wp.zeros(1, dtype=wp.vec3d, device=self.device)
         # Status, minimum inverted ID, deletion flag, minimum unconverged ID.
@@ -294,7 +317,8 @@ class Solver:
         mass_check = self.mass.numpy()
         if not np.all(np.isfinite(mass_check)) or not np.all(mass_check >= 0.0):
             raise ValueError("Assembled nodal masses contain non-finite or negative values")
-        if self.block_states and np.any((self.node_elem_count.numpy() > 0) & (mass_check <= 0.0)):
+        initial_count = self.node_elem_count.numpy() if self.block_states or model.contacts else None
+        if self.block_states and np.any((initial_count > 0) & (mass_check <= 0.0)):
             raise ValueError("Live nodes must have strictly positive assembled mass")
         if self.has_rotational_dofs and self.rot_mass is not None:
             rot_check = self.rot_mass.numpy()
@@ -322,6 +346,32 @@ class Solver:
             )
 
         self.last_status_code: int = STATUS_OK
+        self.contact_states: list[Any] = []
+        self._contact_ids = model.contact_interface_ids()
+        self._contact_events = sorted({
+            t for spec in model.contacts for t in (spec.t_start, spec.t_stop) if 0.0 < t < out.t_end
+        })
+        if model.contacts:
+            from miniexp.contact.penalty import PenaltyContactHandler
+
+            self.nodal_k_contact = wp.zeros(self.num_nodes, dtype=wp.float64, device=self.device)
+            self._contact_kc = wp.zeros(self.num_nodes, dtype=wp.vec2d, device=self.device)
+            self._contact_horizon = wp.zeros(1, dtype=wp_f, device=self.device)
+            self._wall_bounds = wp.zeros(
+                self.num_nodes if model.rigid_walls else 0, dtype=wp.vec2d, device=self.device,
+            )
+            self.contact_normal_force = wp.zeros_like(self.f)
+            self.contact_friction_force = wp.zeros_like(self.f)
+            self._contact_v_start = wp.empty_like(self.v)
+            self._prior_n = wp.zeros_like(self.f) if self._contact_events else self.contact_normal_force
+            self._prior_t = wp.zeros_like(self.f) if self._contact_events else self.contact_friction_force
+            free_massless = (mass_check <= 0) & ((bc_np & 7) != 7)
+            for spec in model.contacts:
+                self.contact_states.append(PenaltyContactHandler(
+                    model, spec, self.element_blocks, self.block_states, self.x, self.v, self.prec,
+                    initial_count, free_massless, self.status_buf,
+                ))
+
         # Initialize rigid walls (M1) if present
         self.rwall_states: List[Any] = []
         self._rwall_v_ref: Optional[wp.array] = None
@@ -385,6 +435,8 @@ class Solver:
             "initial_energy": initial_energy,
             "rwall_normal_work": float(eb[ENERGY_RWALL_NORMAL]),
             "rwall_friction_work": float(eb[ENERGY_RWALL_FRICTION]),
+            "contact_normal_work": float(eb[ENERGY_CONTACT_NORMAL]),
+            "contact_friction_work": float(eb[ENERGY_CONTACT_FRICTION]),
         }
 
     def _collect_cell_fields(self) -> Dict[str, np.ndarray]:
@@ -438,7 +490,61 @@ class Solver:
                 omega=self.omega, moment=self.moment,
             )
 
-    def _check_status_or_raise(self, cycle: int, t: float) -> int:
+    def _launch_contacts(
+        self, cycle: int, t: float, dt_old: float, horizon: float, *,
+        event: float | None = None, dt12: float = 0.0, deleted: bool = False,
+    ) -> None:
+        self.nodal_k_contact.zero_()
+        self._contact_kc.zero_()
+        self._contact_horizon.zero_()
+        self.contact_normal_force.zero_()
+        self.contact_friction_force.zero_()
+        if event is not None:
+            self._prior_n.zero_()
+            self._prior_t.zero_()
+
+        # First assemble current pairs. The sweep then only limits dt, including
+        # pairs outside the gap. It cannot apply a second force or friction update.
+        for sweep in (False, True):
+            if sweep:
+                if horizon == 0.0:
+                    break
+                # Reuse acceleration and work buffers until the actual kick.
+                wp.launch(
+                    self._kernels["predict_contact_velocity"], dim=self.num_nodes, device=self.device,
+                    inputs=[self.v, self.f, self.mass, self.bc_mask, self.dt_min_buf, wp.float64(dt_old),
+                            self.prec.wp_float(horizon), self._contact_horizon, self.a, self._contact_v_start,
+                            int(event is not None), self._prior_n, self._prior_t, self.contact_normal_force,
+                            self.contact_friction_force, self.status_buf],
+                )
+                if self.rwall_states:
+                    self._wall_bounds.zero_()
+                    for rw in self.rwall_states:
+                        rw.bound_projection(
+                            self.x, self.mass, self.bc_mask, self.a, self._contact_v_start,
+                            self._contact_horizon, self._wall_bounds, self.status_buf,
+                        )
+            for state in self.contact_states:
+                state.apply(
+                    cycle, t, dt_old, dt12, self._contact_horizon, deleted and not sweep,
+                    self.x, self.v, self.mass, self.status_buf, self.f,
+                    self.contact_normal_force, self.contact_friction_force,
+                    self.nodal_k_contact, self.dt_min_buf, self.node_elem_count, self._contact_kc,
+                    self.a if sweep else self.v, self._contact_v_start if sweep else self.v,
+                    self.bc_mask, event, self._prior_n, self._prior_t, sweep, self._wall_bounds,
+                )
+            wp.launch(
+                self._kernels["limit_contact_dt"], dim=self.num_nodes, device=self.device,
+                inputs=[self.mass, self.nodal_k_contact, self._contact_kc, self.f,
+                        self.contact_normal_force, self.contact_friction_force, self._prior_n, self._prior_t,
+                        self.energy_buf, self.dt_min_buf,
+                        self.prec.wp_float(self.output.cfl), self.bc_mask, self.status_buf],
+            )
+
+    def _check_status_or_raise(
+        self, cycle: int, t: float, dt_old: float = 0.0, horizon: float = 0.0, *,
+        event: float | None = None, dt12: float = 0.0,
+    ) -> int:
         st_arr = self.status_buf.numpy()
         element_status = int(st_arr[0])
         if int(st_arr[2]) != 0:
@@ -464,11 +570,26 @@ class Solver:
                     inputs=[self.rot_mass, self.node_elem_count],
                     device=self.device,
                 )
+            if self.contact_states:
+                # The first narrow pass returned on the device deletion flag.
+                # Recompute damping, nodal limits and history exactly once, using
+                # the new masses. The element Courant minimum remains intact.
+                self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12, deleted=True)
             # CUDA readback above predates the live-node mass check.
             st_arr = self.status_buf.numpy()
         st = int(st_arr[0])
         if st != STATUS_OK:
             self.last_status_code = st
+            if st == STATUS_CONTACT_NUMERICS:
+                raise RuntimeError(f"Nonfinite or unrepresentable contact force, stiffness, dt or state at cycle={cycle}")
+            if st == STATUS_CONTACT_PROJECTION:
+                raise RuntimeError(f"Degenerate or nonconverged contact projection at cycle={cycle}")
+            if st == STATUS_CONTACT_BVH:
+                raise RuntimeError(f"Contact BVH bounds or query outside float32 range at cycle={cycle}")
+            if st == STATUS_ORPHAN_CONTACT:
+                raise RuntimeError(f"Retained master contact acts on a free zero-mass node at cycle={cycle}")
+            if st == STATUS_CONTACT_OVERFLOW:
+                raise RuntimeError(f"More than four simultaneous incremental friction contacts on a slave at cycle={cycle}")
             if self.config.abort_on_inversion:
                 context = f"cycle={cycle}, t={t:.6e}, status={st}"
                 if element_status == STATUS_OK:
@@ -534,6 +655,11 @@ class Solver:
 
         t = 0.0
         dt_old = 0.0
+        dt12 = 0.0
+        time_error = 0.0
+        events = iter(self._contact_events)
+        boundary = next(events, None)
+        event = None
         cycle = 0
         status_code = 0
         terminated_by_max_cycles = False
@@ -545,12 +671,14 @@ class Solver:
         acc_kern = self._kernels["compute_acceleration_and_bc"]
         lf_kern = self._kernels["leapfrog_step"]
 
-        while t < t_end - t_tol:
+        while t < t_end:
             if max_cycles is not None and cycle >= max_cycles:
                 terminated_by_max_cycles = True
                 break
 
             step_dt_cap = dt_first_cap if cycle == 0 else dt_max
+            target = boundary if boundary is not None else t_end
+            step_dt_cap = min(step_dt_cap, target - t)
 
             # 1. Zero nodal forces (and moments for 6-DOF) and reset scalar dt_min_buf
             wp.launch(
@@ -567,7 +695,7 @@ class Solver:
                     device=self.device,
                 )
 
-            # 2. External loads (and penalty contact forces in M9+)
+            # 2. External loads
             if self._n_loads > 0:
                 wp.launch(
                     ld_kern,
@@ -579,16 +707,23 @@ class Solver:
             # 3. Element block internal forces & Courant stable dt
             self._launch_internal_forces(dt_old, cfl)
 
-            # 4. Read back ONLY scalar dt (and status flag if elements exist)
-            if self.block_states:
+            # 3a/b. Refit from the current configuration after element failure.
+            if self.contact_states:
+                horizon = min(step_dt_cap, t_end - t)
+                self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12)
+
+            # 4. Check deletion before reading the single final scalar dt.
+            if self.block_states or self.contact_states:
+                st = self._check_status_or_raise(
+                    cycle, t, dt_old, min(step_dt_cap, t_end - t), event=event, dt12=dt12,
+                )
+                if st != 0:
+                    status_code = st
+                    break
                 dt = float(self.dt_min_buf.numpy()[0])
                 # Recover only the actual rounded cap, preserving smaller Courant steps.
                 if self.prec.name == "float32" and dt == float(np.float32(step_dt_cap)):
                     dt = step_dt_cap
-                st = self._check_status_or_raise(cycle, t)
-                if st != 0:
-                    status_code = st
-                    break
             else:
                 dt = step_dt_cap
 
@@ -620,16 +755,50 @@ class Solver:
                 raise RuntimeError(
                     f"Non-positive or collapsed time step dt={dt!r} at cycle={cycle}, t={t:.6e}"
                 )
-            if t + dt >= t_end - t_tol:
-                dt = t_end - t
-            elif self.prec.name == "float32" and t_end - (t + dt) < 1e-4 * dt:
+            # With positive increments, Kahan's leading error scales with
+            # elapsed time. Budget two binary64 ULPs each for the sum, input
+            # rounding, unit conversion and the independently rounded target.
+            corrected = dt - time_error
+            next_t = t + corrected
+            next_error = (next_t - t) - corrected
+            at_cap = dt == step_dt_cap
+            landed = None
+            snap = at_cap and next_t > t and 0.0 < target - next_t <= 8 * math.ulp(target)
+            if dt >= target - t or next_t >= target or snap:
+                # Snap the clock only. The accepted drift never exceeds the
+                # horizon already checked by the device.
+                next_t = target
+                next_error = 0.0
+                landed = boundary
+            elif boundary is None and self.prec.name == "float32" and t_end - next_t < 1e-4 * dt:
                 # Avoid an ill-conditioned last increment without raising the CFL step.
                 dt = 0.5 * (t_end - t)
-            if not (t + dt > t):
-                status_code = STATUS_DT_COLLAPSE
+                corrected = dt - time_error
+                next_t = t + corrected
+                next_error = (next_t - t) - corrected
+            if not next_t > t:
                 self.last_status_code = STATUS_DT_COLLAPSE
                 raise RuntimeError(
                     f"Time step dt={dt!r} cannot advance time t={t:.6e} within float64 precision"
+                )
+            dt_half = 0.5 * (dt_old + dt)
+            with np.errstate(over="ignore", under="ignore"):
+                device_dt = self.prec.np_float(dt)
+                device_half = self.prec.np_float(dt_half)
+            if (not 0.0 < device_dt < math.inf or not 0.0 < device_half < math.inf
+                    or dt < out.dt_min_abort):
+                self.last_status_code = STATUS_DT_COLLAPSE
+                raise RuntimeError(
+                    f"Collapsed or unrepresentable time step dt={dt!r}, dt_half={dt_half!r} "
+                    f"in {self.prec.name} at cycle={cycle}, t={t:.6e}"
+                )
+
+            if event is not None:
+                wp.launch(
+                    self._kernels["assemble_window_kick"], dim=self.num_nodes, device=self.device,
+                    inputs=[self.f, self.contact_normal_force, self.contact_friction_force,
+                            self._prior_n, self._prior_t, f_t(dt_old / (dt + dt_old)), f_t(dt / (dt + dt_old)),
+                            self.status_buf],
                 )
 
             # 5. Nodal acceleration a = f / m and fixed-DOF BCs
@@ -648,7 +817,8 @@ class Solver:
                 )
 
             # 6. Kinematic constraints (rigid walls; tied in M11)
-            dt_half = 0.5 * (dt_old + dt)
+            if self.contact_states:
+                wp.copy(self._contact_v_start, self.v)
             if self._rwall_v_ref is not None:
                 wp.copy(self._rwall_v_ref, self.v)
             for rw in self.rwall_states:
@@ -688,14 +858,28 @@ class Solver:
                     device=self.device,
                 )
 
-            t += dt
+            # 7c. Signed contact impulse work, including master reactions.
+            if self.contact_states:
+                wp.launch(
+                    self._kernels["accumulate_contact_work"], dim=self.num_nodes, device=self.device,
+                    inputs=[self.contact_normal_force, self.contact_friction_force, self.mass,
+                            self._contact_v_start, self.v, f_t(dt_half), self.energy_buf, self.x, self.status_buf],
+                )
+
+            t, time_error = next_t, next_error
+            event = landed
+            if landed is not None:
+                boundary = next(events, None)
+            # resol.F:2721,3855,6503 carries the completed staggered kick
+            # interval into the next force evaluation, including final sync.
+            dt12 = dt_half
             dt_old = dt
             cycle += 1
 
         # Final synchronization pass (M1-01 fix): evaluate element stress, state,
         # internal/hourglass energy, and inversion status for the final increment dt_old
         # at final (x, v), WITHOUT advancing coordinates or velocities again.
-        if cycle > 0 and self.block_states and status_code == STATUS_OK:
+        if cycle > 0 and (self.block_states or self.contact_states) and status_code == STATUS_OK:
             wp.launch(
                 z_kern,
                 dim=self.num_nodes,
@@ -710,11 +894,13 @@ class Solver:
                     device=self.device,
                 )
             self._launch_internal_forces(dt_old, cfl)
-            st = self._check_status_or_raise(cycle, t)
+            if self.contact_states:
+                self._launch_contacts(cycle, t, dt_old, 0.0, dt12=dt12)
+            st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)
             if st != 0:
                 status_code = st
 
-        reached_t_end = t >= t_end - t_tol
+        reached_t_end = t >= t_end
         if status_code == STATUS_OK and terminated_by_max_cycles and not reached_t_end:
             status_code = STATUS_MAX_CYCLES
             termination_reason = "max_cycles"
@@ -745,7 +931,18 @@ class Solver:
             rw.rw.wall_id: rw.get_reaction_impulses() for rw in self.rwall_states
         }
 
+        deactivations = []
+        for iid, state in zip(self._contact_ids, self.contact_states):
+            count, node = state.deactivations.numpy()
+            if count:
+                node_id = int(self.model.node_ids[node])
+                deactivations.append(ContactDeactivation(iid, int(count), node_id))
+                warnings.warn(
+                    f"Contact interface {iid} deactivated {count} slave node(s) at the singular "
+                    f"gap cutoff, including node {node_id}", RuntimeWarning, stacklevel=2,
+                )
         return RunResult(
+            contact_deactivations=deactivations,
             cycles=cycle,
             final_time=t,
             device=self.device,

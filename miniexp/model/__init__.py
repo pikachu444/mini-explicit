@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from miniexp.model.contact import ContactSurfaceSpec, ExtractedSurface, PenaltyContact, extract_surface
 from miniexp.model.core import Model
 from miniexp.model.entities import (
     BoundaryCondition,
@@ -70,6 +71,7 @@ __all__ = [
     "BeamProperty",
     "BoundaryCondition",
     "ConcentratedLoad",
+    "ContactSurfaceSpec",
     "CompositeFailure",
     "CompositeShellMaterial",
     "CowperSymondsMaterial",
@@ -80,6 +82,7 @@ __all__ = [
     "ElementMesh",
     "EnergyHistory",
     "EnergyRecord",
+    "ExtractedSurface",
     "FAILURE_STATE_COLS",
     "FailureModel",
     "HillMaterial",
@@ -97,6 +100,7 @@ __all__ = [
     "OutputRequest",
     "PRONY_STATE_PER_TERM",
     "Part",
+    "PenaltyContact",
     "PlasticStrainFailure",
     "PointMass",
     "Property",
@@ -117,5 +121,6 @@ __all__ = [
     "_validate_failure_state_cols",
     "_validate_node_indices",
     "estimate_material_table_bytes",
+    "extract_surface",
     "resolve_state_cols",
 ]

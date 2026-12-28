@@ -18,6 +18,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
+from miniexp.contact._status import report_contact_error
 from miniexp.precision import Precision
 
 
@@ -63,6 +64,140 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
             return
         dw = wp.dot(wp.vec3d(load_forces[tid]), wp.vec3d(v[nid])) * wp.float64(dt)
         wp.atomic_add(energy_buf, 2, dw)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def predict_contact_velocity(
+        v: wp.array(dtype=vec3_t), force: wp.array(dtype=vec3_t),
+        mass: wp.array(dtype=wp.float64), bc_mask: wp.array(dtype=wp.int32),
+        dt_min: wp.array(dtype=f_t), dt_old: wp.float64, cap: f_t,
+        horizon: wp.array(dtype=f_t), start: wp.array(dtype=vec3_t), predicted: wp.array(dtype=vec3_t),
+        event: int, prior_n: wp.array(dtype=vec3_t), prior_t: wp.array(dtype=vec3_t),
+        normal: wp.array(dtype=vec3_t), tangent: wp.array(dtype=vec3_t), status: wp.array(dtype=wp.int32),
+    ):
+        # For any accepted h in [0,H], the drift velocity interpolates these
+        # two endpoints. Freeze H before any swept pair can reduce dt_min.
+        i = wp.tid()
+        h = wp.min(cap, dt_min[0])
+        if i == 0:
+            horizon[0] = h
+        before = wp.vec3d(force[i])
+        after = before
+        if event != 0:
+            before += wp.vec3d(prior_n[i]) + wp.vec3d(prior_t[i])
+            after += wp.vec3d(normal[i]) + wp.vec3d(tangent[i])
+        lo = wp.vec3d(v[i])
+        hi = lo
+        if mass[i] > wp.float64(0.0):
+            for j in range(3):
+                if (bc_mask[i] & (1 << j)) == 0:
+                    lo[j] += wp.float64(0.5) * dt_old * before[j] / mass[i]
+                    hi[j] = lo[j] + wp.float64(0.5) * wp.float64(h) * after[j] / mass[i]
+        start[i] = vec3_t(lo)
+        predicted[i] = vec3_t(hi)
+        if not wp.isfinite(start[i]) or not wp.isfinite(predicted[i]):
+            # Keep the failed predictor out of the BVH and preserve its cause.
+            start[i] = vec3_t()
+            predicted[i] = vec3_t()
+            report_contact_error(status, 7)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def limit_contact_dt(
+        mass: wp.array(dtype=wp.float64),
+        nodal_k: wp.array(dtype=wp.float64),
+        nodal_kc: wp.array(dtype=wp.vec2d),
+        force: wp.array(dtype=vec3_t),
+        normal: wp.array(dtype=vec3_t), friction: wp.array(dtype=vec3_t),
+        prior_n: wp.array(dtype=vec3_t), prior_t: wp.array(dtype=vec3_t),
+        energy: wp.array(dtype=wp.float64),
+        dt_min: wp.array(dtype=f_t),
+        cfl: f_t,
+        bc_mask: wp.array(dtype=wp.int32),
+        status: wp.array(dtype=wp.int32),
+    ):
+        # OpenCourant engine/source/time_step/dtnoda.F, nodal stiffness limit.
+        i = wp.tid()
+        # This also runs at final synchronization, after the last work reduction.
+        if i == 0 and (not wp.isfinite(energy[5]) or not wp.isfinite(energy[6])):
+            report_contact_error(status, 7)
+        if (not wp.isfinite(nodal_k[i]) or not wp.isfinite(nodal_kc[i]) or not wp.isfinite(force[i])
+                or not wp.isfinite(normal[i]) or not wp.isfinite(friction[i])
+                or not wp.isfinite(prior_n[i]) or not wp.isfinite(prior_t[i])):
+            report_contact_error(status, 7)
+            return
+        if mass[i] <= wp.float64(0.0):
+            if (bc_mask[i] & 7) != 7:
+                # A retained free orphan cannot carry the master reaction.
+                if nodal_k[i] > wp.float64(0.0):
+                    report_contact_error(status, 6)
+                force[i] = vec3_t()
+        elif nodal_kc[i][0] > wp.float64(0.0):
+            stiffness = wp.max(nodal_k[i], nodal_kc[i][0])
+            root_m = wp.sqrt(mass[i])
+            root_two = wp.sqrt(wp.float64(2.0))
+            dt = root_two * root_m / wp.sqrt(stiffness)
+            # Supplement dtnoda with the central-difference stability root
+            # k*dt^2 + 2*c*dt = 2*m. The old-step viscosity correction alone
+            # cannot prevent energy injection for two light sliding bodies.
+            k = wp.float64(nodal_kc[i][0])
+            c = wp.float64(nodal_kc[i][1])
+            # Normalize by the larger of c and sqrt(2mk) without ever
+            # forming m*k or c*c. Only square ratios in [0,1].
+            damped = dt
+            if c > wp.float64(0.0):
+                c_scaled = c / root_m
+                root_2k = root_two * wp.sqrt(k)
+                if c_scaled > root_2k:
+                    ratio = root_2k / c_scaled
+                    damped = (mass[i] / c) * (wp.float64(2.0) / (
+                        wp.float64(1.0) + wp.sqrt(wp.float64(1.0) + ratio * ratio)))
+                else:
+                    ratio = c_scaled / root_2k
+                    damped = (root_two * root_m / wp.sqrt(k)) / (
+                        ratio + wp.sqrt(wp.float64(1.0) + ratio * ratio))
+            candidate = wp.float64(cfl) * wp.min(dt, damped)
+            if not wp.isfinite(candidate) or f_t(candidate) <= f_t(0.0):
+                report_contact_error(status, 7)
+            elif wp.isfinite(f_t(candidate)):
+                wp.atomic_min(dt_min, 0, f_t(candidate))
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def assemble_window_kick(
+        force: wp.array(dtype=vec3_t), normal: wp.array(dtype=vec3_t), friction: wp.array(dtype=vec3_t),
+        prior_n: wp.array(dtype=vec3_t), prior_t: wp.array(dtype=vec3_t), previous: f_t, following: f_t,
+        status: wp.array(dtype=wp.int32),
+    ):
+        i = wp.tid()
+        normal[i] = previous * prior_n[i] + following * normal[i]
+        friction[i] = previous * prior_t[i] + following * friction[i]
+        force[i] = force[i] + normal[i] + friction[i]
+        if not wp.isfinite(force[i]) or not wp.isfinite(normal[i]) or not wp.isfinite(friction[i]):
+            report_contact_error(status, 7)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def accumulate_contact_work(
+        normal: wp.array(dtype=vec3_t),
+        friction: wp.array(dtype=vec3_t),
+        mass: wp.array(dtype=wp.float64),
+        before: wp.array(dtype=vec3_t),
+        after: wp.array(dtype=vec3_t),
+        dt_half: f_t,
+        energy: wp.array(dtype=wp.float64),
+        x: wp.array(dtype=vec3_t), status: wp.array(dtype=wp.int32),
+    ):
+        i = wp.tid()
+        if not wp.isfinite(x[i]) or not wp.isfinite(after[i]):
+            report_contact_error(status, 7)
+            return
+        if mass[i] > wp.float64(0.0):
+            # Signed work of each impulse over the staggered velocity update.
+            half = wp.float64(0.5)
+            mid = half * wp.vec3d(before[i]) + half * wp.vec3d(after[i])
+            # A large force times velocity may overflow even when the impulse
+            # and its work are finite. Scale before forming the dot product.
+            jn = wp.float64(dt_half) * wp.vec3d(normal[i])
+            jt = wp.float64(dt_half) * wp.vec3d(friction[i])
+            wp.atomic_add(energy, 5, wp.dot(jn, mid))
+            wp.atomic_add(energy, 6, wp.dot(jt, mid))
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def project_bc_velocity(
@@ -268,6 +403,10 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         "zero_forces_and_dt": zero_forces_and_dt,
         "add_constant_loads": add_constant_loads,
         "accumulate_load_work": accumulate_load_work,
+        "limit_contact_dt": limit_contact_dt,
+        "predict_contact_velocity": predict_contact_velocity,
+        "assemble_window_kick": assemble_window_kick,
+        "accumulate_contact_work": accumulate_contact_work,
         "project_bc_velocity": project_bc_velocity,
         "compute_acceleration_and_bc": compute_acceleration_and_bc,
         "leapfrog_step": leapfrog_step,

@@ -29,6 +29,14 @@ class Material:
     supports_beam: ClassVar[bool] = False
     supports_rate_dependent_failure: ClassVar[bool] = True
 
+    def contact_bulk_modulus(self) -> float:
+        """Solid contact modulus in pressure units (OpenCourant PM(32))."""
+        raise ValueError(f"Material {self.mat_id} requires explicit solid contact stiffness")
+
+    def contact_young_modulus(self) -> float:
+        """Shell contact modulus in pressure units (OpenCourant PM(20))."""
+        raise ValueError(f"Material {self.mat_id} requires explicit shell contact stiffness")
+
     def validate(self) -> None:
         if not math.isfinite(self.rho) or self.rho <= 0.0:
             raise ValueError(f"Material {self.mat_id} rho must be finite and > 0, got {self.rho}")
@@ -74,7 +82,26 @@ class Material:
         return 0
 
 
-class _StrainLimitMaterial(Material):
+class _IsotropicElasticity(Material):
+    """Elastic contact moduli for isotropic and isotropically elastic plastic laws.
+
+    OpenCourant starter/source/materials/mat/mat001/hm_read_mat01.F and
+    starter/source/materials/mat/mat036/hm_read_mat36.F.
+    """
+
+    E: float
+    nu: float
+
+    def contact_bulk_modulus(self) -> float:
+        if not -1.0 < self.nu < 0.5:
+            raise ValueError(f"Invalid Poisson ratio for solid contact on material {self.mat_id}")
+        return self.E / (3.0 * (1.0 - 2.0 * self.nu))
+
+    def contact_young_modulus(self) -> float:
+        return self.E
+
+
+class _StrainLimitMaterial(_IsotropicElasticity):
     """A block may carry the resolved strain limit as its single criterion."""
 
     eps_max: float

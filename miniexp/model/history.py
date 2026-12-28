@@ -34,9 +34,9 @@ class EnergyRecord:
     """Single time-history energy balance sample.
 
     `total_energy` and `energy_ratio` preserve pure mechanical conservation
-    (`KE + IE + HG - W_ext`) without absorbing rigid wall dissipation.
-    `energy_balance_ratio` accounts separately for normal and frictional rigid
-    wall work (`total_energy - (W_rwall_n + W_rwall_f)`).
+    (`KE + IE + HG - W_ext`) without absorbing wall or penalty contact work.
+    `energy_balance_ratio` accounts separately for signed normal and frictional
+    work of both rigid walls and penalty interfaces.
 
     At Step 4b and final synchronization, the central-difference integrator
     samples KE(t - dt/2) using the last step size. W_ext uses dx = dt * v_new,
@@ -55,6 +55,8 @@ class EnergyRecord:
     rwall_normal_work: float = 0.0
     rwall_friction_work: float = 0.0
     energy_balance_ratio: float = 1.0
+    contact_normal_work: float = 0.0
+    contact_friction_work: float = 0.0
 
 
 @dataclass
@@ -75,6 +77,8 @@ class EnergyHistory:
         initial_energy: Optional[float] = None,
         rwall_normal_work: float = 0.0,
         rwall_friction_work: float = 0.0,
+        contact_normal_work: float = 0.0,
+        contact_friction_work: float = 0.0,
     ) -> EnergyRecord:
         """Record staggered central-difference KE(t - dt/2) with work through time t.
 
@@ -82,7 +86,7 @@ class EnergyHistory:
         an O(dt) discrepancy to either single-step ratio under load.
         """
         total = kinetic_energy + internal_energy + hourglass_energy - external_work
-        total_with_rwall = total - (rwall_normal_work + rwall_friction_work)
+        balanced = total - (rwall_normal_work + rwall_friction_work + contact_normal_work + contact_friction_work)
         ref = (
             initial_energy
             if initial_energy is not None
@@ -90,10 +94,10 @@ class EnergyHistory:
         )
         if abs(ref) > 0.0:
             ratio = total / ref
-            bal_ratio = total_with_rwall / ref
+            bal_ratio = balanced / ref
         else:
             ratio = 1.0 if abs(total) == 0.0 else float("nan")
-            bal_ratio = 1.0 if abs(total_with_rwall) == 0.0 else float("nan")
+            bal_ratio = 1.0 if abs(balanced) == 0.0 else float("nan")
         rec = EnergyRecord(
             cycle=int(cycle),
             time=float(time),
@@ -107,6 +111,8 @@ class EnergyHistory:
             rwall_normal_work=float(rwall_normal_work),
             rwall_friction_work=float(rwall_friction_work),
             energy_balance_ratio=float(bal_ratio),
+            contact_normal_work=float(contact_normal_work),
+            contact_friction_work=float(contact_friction_work),
         )
         self.records.append(rec)
         return rec
@@ -130,6 +136,8 @@ class EnergyHistory:
                     "total_energy",
                     "energy_ratio",
                     "energy_balance_ratio",
+                    "contact_normal_work",
+                    "contact_friction_work",
                 ]
             )
             for r in self.records:
@@ -147,6 +155,8 @@ class EnergyHistory:
                         f"{r.total_energy:.17e}",
                         f"{r.energy_ratio:.17e}",
                         f"{r.energy_balance_ratio:.17e}",
+                        f"{r.contact_normal_work:.17e}",
+                        f"{r.contact_friction_work:.17e}",
                     ]
                 )
         return out
