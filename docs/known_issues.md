@@ -1,5 +1,187 @@
 # Known Issues & Deferred Items
 
+## M10.5a · TYPE25 boundary normals and stiffness history
+
+Two aligned 100 mm steel cubes give a peak axial reaction of 285.43 kN in
+mini CPU float64 for both formulations. OpenCourant 20261011 gives about
+285.78 kN for TYPE24 and 223.96 kN for TYPE25. The TYPE25 error of 27.4%
+exceeds the 10% peak limit. Its native elastic contact energy reaches
+10.02472 J compared with 8 J of initial relative kinetic energy. These are
+separate observations. The four interior-projection comparisons in
+[verification](verification.md) cannot establish sharp-corner parity.
+
+To reproduce, use the guided `two-block` geometry in
+`tests/test_m9_native.py` through the guide card, with upper z coordinates
+0.0001 and 0.1001 m. Select only the facing quads in node order (9,12,11,10)
+and (5,6,7,8). Use the corresponding mode-0 cards from
+`tests/test_m105a_native.py`, Stfac 0.1, VisS 0.05 and zero friction.
+Give the upper block −2 m/s in z and leave the lower one at rest. Run
+250 µs with /DT 0.025, /TFILE 0.2 µs and animations every 2 µs. Sum
+upper-node normal forces in mini and recover the native force from the
+axial change of block momentum.
+
+**RECORD.** The TYPE25 boundary rule in
+`engine/source/interfaces/int25/i25dst3_3.F:193–248` blends and limits
+neighbor normals while retaining signed plane penetration. Mini uses the
+closest local feature when a foot falls outside the face. It also uses
+instantaneous stiffness without the previous penetration and stiffness
+correction in `int24/i24for3.F:584–597` and `int25/i25for3.F:283–296`.
+
+A finer output interval isolates the effect. Set /TFILE to 0.05 µs and
+/ANIM/DT to 0.2 µs. Let d be the geometric overlap less its first positive
+sample (0.609814 µm), where the reported elastic energy U is still zero.
+The eight directed springs have nominal combined stiffness K = 7 GN/m.
+Between 10% and 95% of peak overlap on loading, the slope of 2U/d versus d
+divided by K is 0.707106776. At peak overlap, a fourth-degree fit to the
+relative center-of-mass motion over ±5 µs gives 222.824 kN along z.
+The ratio to 2U/d is 0.707326. The product gives an axial response
+of 0.500154 Kd. Halving /DT reduces the offset to 0.213712 µm and gives
+0.501142 Kd. Shifting the upper block by (20, 30) mm moves both remaining
+projections inside facets, giving 1.001652 Kd with K = 1.75 GN/m.
+The aligned TYPE24 control gives 1.000074 Kp without an offset.
+
+Both measured factors agree with a 45° boundary correction, first in the
+projected penetration increment used to update stiffness and then in the
+axial projection of the force. Their product is consistent with
+$\cos^2(45^\circ)=0.5$. This inference uses global responses.
+Individual pair normals were unavailable. The case remains outside the
+verified native envelope and fails the peak criterion. The two passes and
+their shared stiffness factor are unchanged.
+
+### M10.5a · Unilateral force, friction and free edges
+
+Mini clips the normal resultant to $\max(0,kp-c_nv_n)$ **before** applying
+the Coulomb limit. In `test_separating_dashpot_is_unilateral`, a penetration
+of $2^{-14}$ m with 1 m/s separation and 1 m/s slip gives zero normal
+and friction force. The previous signed dashpot produced −0.2821103 N
+and −0.0705276 N per node. Native OpenCourant 20261011 adds damping
+without that clip in its default `IVIS2=1` branch. See
+`engine/source/interfaces/int24/i24for3.F:637–644,715–742,966–968,2021–2025`
+and `int25/i25for3.F:335–344,410–433,717–719,1776–1781`.
+
+The two Starter readers set `MODFR=2` and default `IFQ=10`
+(`starter/source/interfaces/int24/hm_read_inter_type24.F:654–660`,
+`int25/hm_read_inter_type25.F:703–709`). Native friction increments the
+stored tangential force `SECND_FR` before projection and limiting
+(`i24for3.F:1999–2034`, `i25for3.F:1755–1785`). Mini uses the current
+sliding velocity. The shifted sliding test verifies dissipation at µ = 0.15.
+Static friction, reversal, low-slip transitions and native timestep
+equivalence remain unverified.
+
+At a free shell edge mini uses a rounded gap measured to the physical
+boundary. For the point in `test_free_shell_edge_is_radial_and_continuous`
+the two displacements around 0.03125 m give positive outward forces and
+zero frictionless net moment. This differs from native sharp-edge
+clipping of a bare point outside the footprint. See `int24/i24dst3.F:2289–2304,4333–4356`
+and `int25/i25dst3_3.F:377–414,700–794`. Edge-to-edge contact is unsupported.
+
+### M10.5a · Shell reaction and deletion conventions
+
+For TYPE24, mini measures penetration on the offset surface and intersects
+the normal through the secondary node with the physical midsurface. The
+intersection weights distribute the reaction and interpolate velocity
+and mass. This keeps the frictionless pair moment zero using translational
+work alone. If the normal misses the panel, mini retains the offset
+penetration and directs the reaction through the nearest boundary of the
+projected panel. Outside the shifted footprint it measures radial distance
+to the corresponding physical feature. A degenerate force axis still
+raises status 8. In `test_shell_offset_vs_interpolated_gap`,
+the slope is 1/32 and the physical reaction point has x = z/32 at both
+z = 1/32 and 95/1024 m. OpenCourant `engine/source/interfaces/int24/i24for3.F:3452–3466,4469–4490`
+shows weighted translational forces. Native equivalence of the corrected
+weights and work for moving unequal-thickness junctions remains unverified.
+
+With `Idel=2`, mini recomputes secondary stiffness from surviving shells.
+Deleting the thicker shell in the mixed triangle/quad test changes the
+mean from 16 to 8 N/m. OpenCourant `engine/source/interfaces/interf/check_surface_state.F:172–195`
+updates segment activity and `check_nodal_state.F:79–100` deactivates
+disconnected nodes. These paths do not establish a surviving-node
+`STFNS` refresh. Native deletion parity remains unverified. Mini rejects
+deletion at a shell node also attached to a solid in every stiffness mode.
+
+### M10.5a · P0-2 · Frictionless closed paths
+
+**RECORD.** A normal penalty can do positive work over a closed path when
+the gap, neighboring normals or stiffness change. In the Round 3 CPU replay,
+a 0.05 × 0.05 m secondary shell, 0.001 m thick, moved against adjoining
+0.125 and 0.250 m panels. With friction and damping off, integrate the
+trapezoidal force times displacement at **all** participating nodes.
+Both endpoints had zero contact potential and the net moment stayed below
+2.2e−17 N·m. Refining each leg did not remove the work.
+
+| Prescribed cycle | 128 intervals per leg | 512 intervals per leg |
+|---|---:|---:|
+| TYPE24, approach, flatten a 30° junction, withdraw, restore | +1.4665434e−4 J | +1.4665990e−4 J (≈ +1.4666e-4 J) |
+| TYPE25, approach, slide over the thickness step, withdraw, return | +6.347852e−5 J | +6.347681e−5 J (≈ +6.3477e-5 J) |
+
+At a TYPE25 stiffness boundary, moving 2e−8 m laterally with zero lateral
+force changed the sum of $kp^2/2$ from 0.000366031203 to 0.000608031270 J.
+The normal-only elastic force follows the convention in OpenCourant
+`engine/source/interfaces/int24/i24for3.F:431–446,966–968,3452–3466` and
+`int25/i25for3.F:333–343,717–719,3197–3211`. It omits the tangential
+term $-kp\nabla_s g$ and the variation of neighboring offset normals.
+These measurements are from mini. Native history corrections can differ,
+and native work on these paths has not been measured.
+
+`EnergyHistory` accounts for signed normal work $W_n=\sum F_n\cdot\Delta x$
+using the mean velocity over each kick on both sides. Subtracting that
+work in the discrete balance does not make the force conservative.
+Use `test_uniform_frictionless_closed_path` as the flat, uniform-thickness,
+constant-stiffness control (absolute net work ≤ 1e−12 J). Avoid interpreting
+the instantaneous potential as recoverable energy across changing junctions.
+
+### M10.5a · Input limits
+
+The reader accepts modes 0–5 and `Irem_i2=0/1`. It rejects two native
+spellings explicitly. `Istf=1000` maps to mode 0 in
+`starter/source/interfaces/interf1/definter.F:233–237,266–270,331–338`.
+`Irem_i2=3` requests no tied-pair removal. The native default is 1,
+and the two readers encode 3 differently (`hm_read_inter_type24.F:306–320,451`,
+`hm_read_inter_type25.F:334–335,382–385`). No supported deck contains
+`/INTER/TYPE2`. Neither explicit spelling is silently reinterpreted.
+The shipped `QA/INTERF/INT_25/hexa8` and `tetra4` decks require unsupported
+Isolid=14 or Itetra4=3, /RBODY, /IMPDISP, Idel=1 and Inacti=5.
+
+### M10.5a · P2-1 · Native energy channels and reconstructed reaction
+
+**RECORD.** In the one-layer hex8 decks of `tests/test_m105a_native.py`,
+peak absolute hourglass energy divided by peak internal energy was about
+35% for both guided compression meshes and 63% for sliding in OpenCourant.
+The corresponding mini float64 ratios were 25.7% (matching), 42.75%
+(nonmatching) and 63.6% (sliding). These coarse decks qualify the reported
+response comparisons only. The refined Tier 2 hourglass gate still applies.
+
+For guided compression, the final sum of available native KE, IE, HG and
+contact channels fell short of initial energy by 13–14% for TYPE24 and
+less than 0.065% for TYPE25. OpenCourant 20261011 applies damping with
+`ECONTDT` accumulation commented out in
+`engine/source/interfaces/int24/i24for3.F:731–754`. The corresponding
+`int25/i25for3.F:684–701` loop accumulates damping energy. This difference
+limits energy comparisons. Its exact share of the shortfall is unverified.
+
+The centered nine-frame quadratic fit in `collect_reference` leaves four
+samples at **each** end of the animation clock at zero before interpolation.
+These eight values are padding. They do not measure the endpoint force.
+
+### M10.5a · Coarse impact meshes
+
+The one-layer hex8 impact meshes exceed the 5% ratio of peak absolute
+hourglass energy to peak internal energy. With the unilateral clamp, CPU
+float64 gave 8.82% and 6.08% for guided matching and nonmatching impact,
+and 48.02% and 21.32% for the corresponding sliding cases. Reproduce with
+`examples.m105a_contact.two_blocks("hex8", coarse=True)`, toggling
+`nonmatching` and `oblique`. The original `folded_strip(element="hex8")`
+gave 52.29%. These discretizations fail the hourglass gate.
+
+The verification meshes use three layers for hex8 impact. The folded
+strip uses mirrored tet4 cells, which have no hourglass modes. The change
+does not qualify the coarse hex8 fold. No material, penalty or hourglass
+coefficient was changed. In a nonmatching run the coarse and fine bodies
+can have different local displacements. The symmetry test reflects the
+entire mesh and loading and compares displacement vectors at common
+stations. The difference between the two bodies within one run is reported
+separately and is not a mesh-convergence result.
+
 > Tracked residual findings from M3 Independent Audit Round 6 (`gpt-6.3-astra xhigh`, thread `01a29e47-1dea-70a3-a030-13cc172eeee5`) and deferred architectural debt. Nothing here is silently waived: every reproducible failure mode is recorded verbatim with its root cause and planned resolution.
 
 ## M10 closed square tube · linear hardening remains BLOCK

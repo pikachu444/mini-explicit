@@ -11,6 +11,7 @@ from dataclasses import replace
 from graphlib import TopologicalSorter
 import importlib.util
 import inspect
+from itertools import product
 import os
 from pathlib import Path
 import subprocess
@@ -152,13 +153,43 @@ def _bindings(target: ast.expr, value: ast.expr) -> Iterator[tuple[ast.Name, ast
             yield from _bindings(left, right)
 
 
-def _string_value(node: ast.expr | None, strings: dict[ast.Name, str]) -> str | None:
+def _string_values(
+    node: ast.expr | None, strings: dict[ast.Name, str],
+    refs: _References | None = None, seen: frozenset[_Symbol] = frozenset(),
+) -> Iterator[str]:
+    """Fold literal expressions, optionally checking every possible loop binding."""
+    def parts(expr: ast.expr) -> Iterator[str]:
+        return _string_values(expr, strings, refs, seen)
+
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = _string_value(node.left, strings), _string_value(node.right, strings)
-        return left + right if left is not None and right is not None else None
-    return strings.get(node) if isinstance(node, ast.Name) else None
+        yield node.value
+    elif isinstance(node, ast.Name):
+        if node in strings:
+            yield strings[node]
+        elif refs is not None and (key := refs.symbols[node]) not in seen:
+            for value in refs.writes.get(key, ()):
+                yield from _string_values(value, strings, refs, seen | {key})
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        for left, right in product(parts(node.left), parts(node.right)):
+            yield left + right
+    elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)
+          and isinstance(node.right, ast.Constant) and type(node.right.value) is int):
+        for template in parts(node.left):
+            if template.count("%") == 1 and "%d" in template:
+                yield template % node.right.value
+    elif isinstance(node, ast.JoinedStr):
+        for combination in product(*(parts(part) for part in node.values)):
+            yield "".join(combination)
+    elif isinstance(node, ast.FormattedValue) and node.conversion == -1 and node.format_spec is None:
+        if isinstance(node.value, ast.Constant) and type(node.value.value) is int:
+            yield str(node.value.value)
+        else:
+            yield from parts(node.value)
+
+
+def _string_value(node: ast.expr | None, strings: dict[ast.Name, str]) -> str | None:
+    # Dynamic imports and Warp options require one unambiguous value.
+    return next(_string_values(node, strings), None)
 
 
 _Symbol = str | tuple[ast.AST, str]
@@ -172,6 +203,9 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
     writes: dict[_Symbol, list[ast.expr | None]] = defaultdict(list)
     reads: dict[ast.Name, tuple[ast.AST, ...]] = {}
     values: dict[ast.Name, ast.expr] = {}
+
+    loops: list[tuple[ast.expr, ast.expr]] = []
+    positions: dict[ast.Name, int] = {}
 
     def visit(node: ast.AST, parents: tuple[ast.AST, ...]) -> None:
         scope = parents[-1]
@@ -199,10 +233,7 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
             # As with methods, the comprehension body cannot capture class attributes.
             inner = (*(p for p in parents if not isinstance(p, ast.ClassDef)), node)
             for generator in node.generators:
-                if isinstance(generator.target, ast.Name) and isinstance(generator.iter, (ast.List, ast.Tuple, ast.Set)):
-                    # Each literal element can flow to this comprehension-local target.
-                    for item in generator.iter.elts:
-                        writes[node, generator.target.id].append(item)
+                loops.append((generator.target, generator.iter))
             for child in ast.iter_child_nodes(node):
                 if child is node.generators[0]:
                     for part in ast.iter_child_nodes(child):
@@ -210,13 +241,16 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
                 else:
                     visit(child, inner)
             return
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            loops.append((node.target, node.iter))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 values.update(_bindings(target, node.value))
         elif isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Load):
                 reads[node] = parents
             else:
+                positions[node] = len(writes[scope, node.id])
                 bind(node.id, node, values.get(node))
         elif isinstance(node, ast.arg):
             bind(node.arg, node)
@@ -232,6 +266,37 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
         symbols[node] = next(
             ((p, node.id) for p in reversed(parents) if (p, node.id) in writes), node.id
         )
+    def loop_items(source: ast.expr, seen: frozenset[_Symbol] = frozenset()) -> Iterator[ast.expr]:
+        if isinstance(source, ast.Name):
+            key = symbols[source]
+            choices = writes.get(key, ())
+            if key not in seen and len(choices) == 1 and choices[0] is not None:
+                items = tuple(loop_items(choices[0], seen | {key}))
+                if items:
+                    yield from items
+                    return
+            yield source  # Preserve ID provenance even for an opaque iterable.
+        elif isinstance(source, (ast.List, ast.Tuple, ast.Set)):
+            yield from source.elts
+        elif isinstance(source, ast.Call) and source.args and isinstance(source.func, ast.Name):
+            wrapper = symbols[source.func]
+            if wrapper == "iter" and len(source.args) == 1:
+                yield from loop_items(source.args[0], seen)
+            elif wrapper == "enumerate":
+                for item in loop_items(source.args[0], seen):
+                    yield ast.Tuple(elts=[ast.Constant(None), item], ctx=ast.Load())
+
+    # Resolve iterable aliases only after lexical scope and all rebindings are known.
+    # Replace each target's store in place: a synthetic second write would obscure
+    # a unique loop constant, e.g. a prefix used to construct a class name.
+    for target, iterable in loops:
+        for item in loop_items(iterable):
+            for name, value in _bindings(target, item):
+                bound = writes[symbols[name]]
+                if name in positions:
+                    bound[positions.pop(name)] = value
+                else:
+                    bound.append(value)
     return symbols, writes
 
 
@@ -353,6 +418,7 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     property_ids = identifiers({"prop_type"})
     literals = refs.aliases(set(), strings=True)
     constructors = refs.aliases({"dict"}, direct=True)
+    comparisons = refs.aliases({"eq", "ne"}, direct=True)
 
     def references_id(node: ast.AST, names: set[_Symbol] = ids) -> bool:
         return refs.references(node, names)
@@ -400,8 +466,13 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
             if (isinstance(node.func, ast.Attribute) and node.func.attr in {"startswith", "endswith"}
                     and references_id(node)):
                 raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
-        elif isinstance(node, ast.Compare):
+        if isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
+        elif isinstance(node, ast.Call) and refs.key(node.func) in comparisons and len(node.args) == 2:
+            operands = node.args
+        else:
+            operands = []
+        if operands:
             for left, right in zip(operands, operands[1:]):
                 for key, other in ((left, right), (right, left)):
                     if references_id(key):
@@ -430,6 +501,17 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     'kind = block.__dict__.get("failure_type", None)\nif kind == "none": pass',
     'if getattr(mat, "law_" + "type") == "law01_" + "elastic": pass',
     'any(k == "future" for k in (mat.law_type,))',
+    'for kind in (block.failure_type,):\n    if kind == "none": pass',
+    'kinds = [block.failure_type]\nfor kind in kinds:\n    if "none" != kind: pass',
+    'for key, kind in [(0, block.fail_type)]:\n    if kind == "none": pass',
+    'for _, kind in enumerate([block.fail_type]):\n    if kind == "none": pass',
+    'pairs = [(0, block.fail_type)]\nfor _, kind in iter(pairs):\n    if kind == "none": pass',
+    'from operator import eq as same\npairs = [(0, block.fail_type)]\n'
+    'for _, kind in pairs:\n    if same(kind, "none"): pass',
+    'pairs = [(0, block.fail_type)]\nitems = pairs\nany(kind == "none" for _, kind in items)',
+    'from operator import eq as same\nif same(block.failure_type, "none"): pass',
+    'import operator as op\nsame = op.eq\ncheck = same\nif check("none", block.fail_type): pass',
+    'import operator as op\nfor kind in [block.failure_type]:\n    if op.ne(kind, "none"): pass',
     'read = block.__dict__.get\nif read("failure_type") == "none": pass',
     'read = vars(block).__getitem__\nfetch = read\nkind = fetch("law_type")\nif kind == "elastic": pass',
     'FIELD = "failure_type"\nclass C:\n    FIELD = "label"\n'
@@ -489,6 +571,8 @@ def test_id_dispatch_mutations(source: str) -> None:
 @pytest.mark.host
 @pytest.mark.parametrize("source", [
     'def first(block): kind = block.failure_type\ndef other(kind): return kind == "label"',
+    'def first():\n    for kind in (block.fail_type,): pass\ndef other(kind): return kind == "none"',
+    'from operator import eq as same\ndef other(same): return same(block.fail_type, "none")',
     'def first(): tag = "none"\ndef other(tag): return block.failure_type == tag',
     'def first(): table = {"none": fn}\ndef other(table): return table.get(block.failure_type)',
     'def first(): read = block.__dict__.get\ndef other(read): return read("failure_type") == "none"',
@@ -602,34 +686,41 @@ def test_dynamic_external_import_still_visible_to_layer_checks() -> None:
     assert _imports_in_tree(tree, "miniexp.model", runtime_only=True) == ["importlib"]
 
 
-# OpenCourant hm_cfg_files/config/CFG/radioss2026/INTER/inter_type7.cfg
-# and starter/source/interfaces/int07/hm_read_inter_type07.F use both
-# public card names and older reader aliases for the same switches.
-_TYPE7_FLAGS = {
+# OpenCourant hm_cfg_files/config/CFG/radioss2026/INTER/inter_type{7,25}.cfg,
+# radioss2023/INTER/inter_type24.cfg and starter/source/interfaces/int07/hm_read_inter_type07.F
+# use both public card names and older reader aliases for the same switches.
+_CONTACT_FLAGS = {
+    "type7", "type24", "type25",
     "istf", "type7_istf", "ithe", "i_th", "igap", "iedge", "multimp", "ibag",
     "idel", "idel7", "icurv", "iadm", "itied", "ists", "irem_gap", "irem_i2",
     "ikrem", "icog", "ibc", "deactivate_x_bc", "deactivate_y_bc", "deactivate_z_bc",
     "inacti", "inactiv", "ivis2", "ifric", "ifiltr", "iform", "ithe_form", "iform1",
     "nradm", "isensor", "sens_id", "fric_id", "fct_idf", "fct_idk", "fct_id_k",
     "crx_fun", "type7_n1", "type7_n2", "iedge_type19",
+    "igap0", "ishape", "ipstif", "ithick", "ipen", "ipen0", "ipen_max", "ilev",
+    "type24_idel", "type24_iedge", "type24_edge_angle", "stfac_mdt", "dtstif", "tpressfit",
+    "modfr", "ifq",
 }
 
 
-def _check_contact_ir(tree: ast.Module) -> None:
+def _check_contact_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -> None:
     """Radioss flags must be resolved into semantic options at the reader boundary."""
+    refs = _References(tree)
     for node in ast.walk(tree):
-        name = _referenced_name(node)
+        name = _referenced_name(node, refs.strings)
         if isinstance(node, (ast.arg, ast.keyword)):
             name = node.arg
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            name = node.value
-        if name and name.lower() in _TYPE7_FLAGS:
-            raise AssertionError(f"model/contact.py:{node.lineno} Radioss flag {name}")
+        names = (_string_values(node, refs.strings, refs)
+                 if isinstance(node, ast.expr) and name is None else (name,))
+        for candidate in names:
+            if candidate and candidate.lower() in _CONTACT_FLAGS:
+                raise AssertionError(f"{path}:{node.lineno} Radioss flag {candidate}")
 
 
 @pytest.mark.host
 def test_contact_ir_format_neutral() -> None:
-    _check_contact_ir(_without_docstrings(REPO_ROOT / "miniexp/model/contact.py"))
+    for path in _shared_layer_paths():
+        _check_contact_ir(_without_docstrings(path), path)
 
 
 @pytest.mark.host
@@ -638,11 +729,21 @@ def test_contact_ir_format_neutral() -> None:
     "self.Igap = 1",
     "def build(idel7): pass",
     'getattr(spec, "Inacti")',
+    'PREFIX = "Ig"\ngetattr(spec, PREFIX + "ap0")',
+    'prefix = "i"\nspec.__dict__[f"{prefix}shape"]',
+    'for prefix in ["Ip"]:\n    getattr(spec, prefix + "stif")',
+    'if spec.formulation == "type7": pass',
+    'offset = formulation == "TYPE24"',
+    'kind = "type" + "25"',
+    'kind = f"type{24}"',
+    'kind = "type%d" % 24',
     "PenaltyContact(inacti=1000)",
     *(f"class PenaltyContact:\n    {flag}: int = 0" for flag in (
         "Istf", "Igap", "Idel", "Idel7", "Inacti", "Iform", "Ifric", "Ifiltr",
         "Ithe", "Iadm", "Icurv", "Irem_gap", "Irem_i2", "Ibag", "Iedge", "Ivis2",
         "Multimp", "Itied", "Ists", "IBC", "Ithe_form", "Nradm", "Fric_ID",
+        "Igap0", "Ishape", "IPSTIF", "Ithick", "Ipen0", "Ipen_max", "ILEV", "TYPE24_Idel",
+        "TYPE24_Iedge", "STFAC_MDT", "DTSTIF", "Tpressfit", "MODFR", "IFQ",
     )),
 ])
 def test_contact_ir_flag_mutations(source: str) -> None:
@@ -659,6 +760,17 @@ def _shared_layer_paths() -> list[Path]:
         root / "solver.py", root / "_solver_kernels.py", root / "_contact_orchestrator.py",
         root / "resources.py",
     ]
+
+
+def _check_concrete_references(tree: ast.Module, path: Path, forbidden: set[str]) -> None:
+    refs = _References(tree)
+    for node in ast.walk(tree):
+        where = f"{path}:{getattr(node, 'lineno', 0)}"
+        name = _referenced_name(node, refs.strings)
+        assert name not in forbidden, f"{where} references {name}"
+        if isinstance(node, ast.expr):
+            for literal in _string_values(node, refs.strings, refs):
+                assert literal not in forbidden, f"{where} hardcodes {literal!r}"
 
 
 @pytest.mark.host
@@ -683,25 +795,32 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
         tree = _without_docstrings(path)
         if path in shared:
             _check_id_dispatch(tree, path)
-        for node in ast.walk(tree):
-            name = _referenced_name(node)
-            where = f"{path}:{getattr(node, 'lineno', 0)}"
-            assert name not in law_modules | factories, f"{where} references {name}"
-            if path not in shared:
-                continue
-            assert name not in forbidden, f"{where} references {name}"
-            if isinstance(node, ast.expr) and (literal := _string_value(node, {})) in forbidden:
-                pytest.fail(f"{where} hardcodes {literal!r}")
+        _check_concrete_references(tree, path, law_modules | (forbidden if path in shared else factories))
 
     path = root / "model/materials.py"
     _check_class_dispatch(_without_docstrings(path), names, path)
 
 
 @pytest.mark.host
-def test_concatenated_concrete_class_name() -> None:
-    tree = ast.parse('type(m).__name__ == "Elastic" + "Material"')
-    assert any(isinstance(n, ast.expr) and _string_value(n, {}) == "ElasticMaterial"
-               for n in ast.walk(tree))
+@pytest.mark.parametrize("source", [
+    'type(m).__name__ == "Elastic" + "Material"',
+    'BASE = "Elastic"\ngetattr(model, BASE + "Material")',
+    'BASE = "Other"\ndef f():\n    BASE = "Elastic"\n    return vars(model)[BASE + "Material"]',
+    'BASE = "Elastic"\ndef f():\n    prefix = BASE\n    return getattr(model, prefix + "Material")',
+    'for prefix in ["Elastic"]:\n    getattr(model, prefix + "Material")',
+    'for prefix in ["Elastic", "Hill"]:\n    getattr(model, prefix + "Material")',
+    'for prefix in ["Hill", "Elastic"]:\n    getattr(model, f"{prefix}Material")',
+    'prefixes = [(0, "Elastic")]\nfor _, prefix in prefixes:\n    getattr(model, prefix + "Material")',
+])
+def test_concatenated_concrete_class_name(source: str) -> None:
+    with pytest.raises(AssertionError, match="ElasticMaterial"):
+        _check_concrete_references(ast.parse(source), Path("solver.py"), {"ElasticMaterial"})
+
+
+@pytest.mark.host
+def test_concrete_references_preserve_lexical_scope() -> None:
+    tree = ast.parse('BASE = "Elastic"\ndef f(BASE): return getattr(model, BASE + "Material")')
+    _check_concrete_references(tree, Path("solver.py"), {"ElasticMaterial"})
 
 
 @pytest.mark.host
@@ -713,11 +832,8 @@ def test_shared_layers_no_concrete_property_coupling() -> None:
     for path in _shared_layer_paths():
         tree = _without_docstrings(path)
         _check_class_dispatch(tree, names, path)
+        _check_concrete_references(tree, path, names)
         for node in ast.walk(tree):
-            name = _referenced_name(node)
-            assert name not in names, f"{path}:{getattr(node, 'lineno', 0)} references {name}"
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                assert node.value not in names, f"{path}:{node.lineno} references {node.value}"
             if isinstance(node, ast.ImportFrom):
                 assert all(a.name != "*" for a in node.names), f"{path} uses a wildcard import"
     for name in properties.__all__:
@@ -1108,6 +1224,24 @@ def test_warp_decorator_aliases(statement: str, decorator: str, expected: str) -
     assert names[dec.func if isinstance(dec, ast.Call) else dec] == expected
 
 
+# Keep host edits from invalidating the PTX cache, even for correctly configured kernels.
+_HOST_ONLY_MODULES = {
+    "miniexp/elements/hex8.py",
+    "miniexp/elements/tet4.py",
+    "miniexp/elements/shell4.py",
+    "miniexp/elements/tri3.py",
+    "miniexp/elements/truss.py",
+    "miniexp/elements/beam.py",
+    "miniexp/elements/spring.py",
+    "miniexp/elements/_common.py",
+    "miniexp/contact/penalty.py",
+    "miniexp/contact/surface.py",
+    "miniexp/contact/symmetric.py",
+    "miniexp/solver.py",
+    "miniexp/_contact_orchestrator.py",
+}
+
+
 def _check_warp_module(tree: ast.Module, rel: str) -> bool:
     """Validate Warp options and report whether this file defines Warp code."""
     refs = _References(tree)
@@ -1120,42 +1254,78 @@ def _check_warp_module(tree: ast.Module, rel: str) -> bool:
     def is_partial(call: ast.Call) -> bool:
         return bool(call.args) and refs.key(call.func) in partials
 
-    def resolve(
+    def selected(
         expr: ast.expr, seen: frozenset[ast.expr] = frozenset(),
-    ) -> Iterator[tuple[str, dict[str, ast.expr]]]:
-        """Trace a registration back through factory calls, partials and their aliases."""
+    ) -> Iterator[ast.expr]:
+        """Select literal container entries inside out, before applying factory options."""
         if expr in seen:
             return
         seen = seen | {expr}
         if isinstance(expr, ast.Name):
-            values = refs.writes.get(refs.symbols[expr], ())
-            for value in values:
+            for value in refs.writes.get(refs.symbols[expr], ()):
                 if value is not None:
-                    yield from resolve(value, seen)
+                    yield from selected(value, seen)
             # A conditional or later assignment cannot rule out a direct Warp import.
             if refs.symbols[expr] not in refs.imports:
                 return
-        if isinstance(expr, ast.Call) and expr not in warp:
-            partial = is_partial(expr)
-            callee = expr.args[0] if partial else expr.func
-            for name, options in resolve(callee, seen):
+        if expr in warp:
+            yield expr
+            return
+        if isinstance(expr, ast.Subscript):
+            tables, key = (expr.value,), expr.slice
+        elif isinstance(expr, ast.Call) and expr.args and (tables := tuple(refs.tables(expr.func))):
+            key = expr.args[0]
+        else:
+            yield expr
+            return
+        index = key.value if isinstance(key, ast.Constant) else _string_value(key, strings)
+        # An unknown index can select any registered factory in the container.
+        for table in tables:
+            for container in selected(table, seen):
+                if isinstance(container, (ast.Tuple, ast.List)):
+                    items = container.elts
+                    if isinstance(index, int) and -len(items) <= index < len(items):
+                        items = [items[index]]
+                    for item in items:
+                        yield from selected(item, seen)
+                elif isinstance(container, ast.Dict):
+                    matched = False
+                    for k, item in zip(container.keys, container.values, strict=True):
+                        literal = k.value if isinstance(k, ast.Constant) else _string_value(k, strings)
+                        if index is None or literal is None or index == literal:
+                            yield from selected(item, seen)
+                            matched |= index is not None and index == literal
+                    if not matched and isinstance(expr, ast.Call) and len(expr.args) == 2:
+                        yield from selected(expr.args[1], seen)
+
+    def resolve(
+        expr: ast.expr, seen: frozenset[ast.expr] = frozenset(),
+    ) -> Iterator[tuple[str, dict[str, ast.expr]]]:
+        """Trace a registration back through factory calls, partials and their aliases."""
+        for source in selected(expr, seen):
+            if source in warp:
+                name = warp[source]
+                if name in {"kernel", "func", "struct"}:
+                    yield name, {}
+                continue
+            if not isinstance(source, ast.Call):
+                continue
+            partial = is_partial(source)
+            callee = source.args[0] if partial else source.func
+            for name, options in resolve(callee, seen | {source}):
                 # partial can bind the function argument itself for a later zero-arg call.
-                if len(expr.args) > int(partial):
-                    options["c" if name == "struct" else "f"] = expr.args[int(partial)]
+                if len(source.args) > int(partial):
+                    options["c" if name == "struct" else "f"] = source.args[int(partial)]
                 # Later calls override options bound by earlier partials.
-                for kw in expr.keywords:
+                for kw in source.keywords:
                     if kw.arg is not None:
                         options[kw.arg] = kw.value
                     else:
-                        assert isinstance(kw.value, ast.Dict), f"{rel}:{expr.lineno} needs explicit options"
+                        assert isinstance(kw.value, ast.Dict), f"{rel}:{source.lineno} needs explicit options"
                         for key, value in zip(kw.value.keys, kw.value.values, strict=True):
                             assert isinstance(key, ast.Constant) and isinstance(key.value, str), rel
                             options[key.value] = value
                 yield name, options
-            return
-        name = warp.get(expr)
-        if name in {"kernel", "func", "struct"}:
-            yield name, {}
 
     def registrations() -> Iterator[tuple[bool, ast.expr, str, dict[str, ast.expr]]]:
         module_calls = {
@@ -1207,6 +1377,7 @@ def _check_warp_module(tree: ast.Module, rel: str) -> bool:
         if unique:
             assert "module_options" in kw, f"{loc} needs explicit unique module options"
             _assert_forward_options(kw["module_options"], loc)
+    assert rel not in _HOST_ONLY_MODULES, f"Host-only module {rel} must not contain @wp.* decorators"
     return True
 
 
@@ -1223,21 +1394,27 @@ def test_warp_getattr_mutations(decorator: str) -> None:
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("rel", ["miniexp/contact/penalty.py", "miniexp/contact/symmetric.py"])
 @pytest.mark.parametrize("assignment, decorator", [
     ("k = wp.kernel(enable_backward=False)", "k"),
     ("from functools import partial\nk = partial(wp.kernel, enable_backward=False)", "k"),
     ("from functools import partial\nK = partial(wp.kernel, enable_backward=False)", "K()"),
     ("import functools\nK = functools.partial(wp.kernel)\nalias = K", "alias(enable_backward=False)"),
     ("k = wp.kernel(enable_backward=False)\nconfigured = k", "configured"),
+    ("factories = [wp.kernel]", "factories[0](enable_backward=False)"),
+    ("decorators = (wp.kernel(enable_backward=False),)\nk = decorators[0]", "k"),
+    ('factories = {"k": wp.kernel}\ntable = factories', 'table["k"](enable_backward=False)'),
+    ('factories = {"k": wp.kernel}', 'factories.get("k")(enable_backward=False)'),
+    ("", "[[wp.kernel]][0][0](enable_backward=False)"),
 ])
-def test_warp_configured_decorator_in_host_module(assignment: str, decorator: str) -> None:
+def test_warp_configured_decorator_in_host_module(rel: str, assignment: str, decorator: str) -> None:
     source = f"import warp as wp\n{assignment}\n@{decorator}\ndef probe(): pass"
-    rel = "miniexp/contact/penalty.py"
     with pytest.raises(AssertionError, match="set_module_options"):
         _check_warp_module(ast.parse(source), rel)
     options = 'wp.set_module_options({"fuse_fp": False, "enable_backward": False})'
     # Even fully configured kernels must be visible to the host-only file check.
-    assert _check_warp_module(ast.parse(f"{source}\n{options}"), rel)
+    with pytest.raises(AssertionError, match="Host-only module"):
+        _check_warp_module(ast.parse(f"{source}\n{options}"), rel)
 
 
 @pytest.mark.host
@@ -1371,25 +1548,6 @@ def test_warp_module_conventions() -> None:
             warp_modules.append(py)
     sources = [p for p in warp_modules if p.is_relative_to(REPO_ROOT / "miniexp")]
     assert len(sources) >= 14, f"Expected >= 14 Warp source modules, found {len(sources)}"
-
-    # Host-only modules must stay free of @wp.* decorators so host edits never invalidate CUDA PTX cache.
-    host_only = (
-        "miniexp/elements/hex8.py",
-        "miniexp/elements/tet4.py",
-        "miniexp/elements/shell4.py",
-        "miniexp/elements/tri3.py",
-        "miniexp/elements/truss.py",
-        "miniexp/elements/beam.py",
-        "miniexp/elements/spring.py",
-        "miniexp/elements/_common.py",
-        "miniexp/contact/penalty.py",
-        "miniexp/contact/surface.py",
-        "miniexp/solver.py",
-        "miniexp/_contact_orchestrator.py",
-    )
-    warp_rels = {p.relative_to(REPO_ROOT).as_posix() for p in warp_modules}
-    for rel in host_only:
-        assert rel not in warp_rels, f"Host-only module {rel} must not contain @wp.* decorators"
 
 
 @pytest.mark.host

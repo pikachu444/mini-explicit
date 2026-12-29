@@ -12,6 +12,8 @@ OpenCourant references:
   starter/source/properties/spring/hm_read_prop04.F
   starter/source/properties/spring/hm_read_prop13.F
   starter/source/elements/spring/rinit3.F
+  hm_cfg_files/config/CFG/radioss2023/INTER/inter_type24.cfg
+  hm_cfg_files/config/CFG/radioss2026/INTER/inter_type25.cfg
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ from miniexp.model import (
     TabulatedFoamMaterial, TabulatedPlasticMaterial, TrussProperty,
     ViscoelasticMaterial, ZerilliArmstrongMaterial,
 )
+
+from .symmetric_contact import _PendingSymmetricContact
 
 if TYPE_CHECKING:
     from .starter import _RadState
@@ -49,13 +53,23 @@ def _apply_unit_scale(st: _RadState) -> None:
     st.nodes = [(nid, x * f_l, y * f_l, z * f_l) for nid, x, y, z in st.nodes]
     for interface in st.interfaces.values():
         ctx = interface.ctx
-        interface.gap_min = _scaled_contact(interface.gap_min, f_l, "gap_min", ctx)
         interface.t_start = _scaled_contact(interface.t_start, u.time, "t_start", ctx)
         if interface.t_stop != math.inf:  # Omitted stop is the sole unlimited-window sentinel.
             interface.t_stop = _scaled_contact(interface.t_stop, u.time, "t_stop", ctx)
-        # Only absolute stiffness has units of force per length (M/T²).
-        if interface.stiffness is not None:
-            interface.stiffness = _scaled_contact(interface.stiffness, u.stiffness, "stiffness", ctx)
+        if isinstance(interface, _PendingSymmetricContact):
+            # Gap_scale and automatic Stfac are dimensionless. Limits on
+            # the pair stiffness have units of force per length (M/T²).
+            for field, factor in (
+                ("gap_max_secondary", f_l), ("gap_max_main", f_l),
+                ("stiffness_min", u.stiffness), ("stiffness_max", u.stiffness),
+            ):
+                value = getattr(interface, field)
+                if value != math.inf:
+                    setattr(interface, field, _scaled_contact(value, factor, field, ctx))
+        else:
+            interface.gap_min = _scaled_contact(interface.gap_min, f_l, "gap_min", ctx)
+            if interface.stiffness is not None:
+                interface.stiffness = _scaled_contact(interface.stiffness, u.stiffness, "stiffness", ctx)
     # Rotational velocity (/INIVEL/ROT) has dimension 1/T (same as strain_rate), never L/T.
     st.inivel_raw = [
         (kind, v1 * (f_v if kind == "TRA" else f_rate),

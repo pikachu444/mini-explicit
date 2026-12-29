@@ -161,10 +161,17 @@ class _ContactOrchestrator:
             self._prior_t = wp.zeros_like(self.contact_normal_force) if self._contact_events else self.contact_friction_force
             free_massless = (mass_check <= 0) & ((bc_np & 7) != 7)
             for spec in model.contacts:
-                self.contact_states.append(PenaltyContactHandler(
+                args = (
                     model, spec, self.element_blocks, self.block_states, self.x, self.v, self.prec,
                     initial_count, free_massless, self.status_buf,
-                ))
+                )
+                if spec.symmetric:
+                    from miniexp.contact.symmetric import SymmetricContactHandler
+
+                    state = SymmetricContactHandler(*args, bc_mask=self.bc_mask)
+                else:
+                    state = PenaltyContactHandler(*args)
+                self.contact_states.append(state)
 
         # Initialize rigid walls (M1) if present
         self.rwall_states: list[Any] = []
@@ -276,6 +283,8 @@ class _ContactOrchestrator:
     def _collect_contact_deactivations(self) -> list[ContactDeactivation]:
         deactivations = []
         for iid, state in zip(self._contact_ids, self.contact_states):
+            if state.deactivations is None:
+                continue
             count, node = state.deactivations.numpy()
             if count:
                 node_id = int(self.model.node_ids[node])

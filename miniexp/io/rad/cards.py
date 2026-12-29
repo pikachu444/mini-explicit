@@ -14,7 +14,7 @@ from __future__ import annotations
 from itertools import accumulate
 import math
 import re
-from typing import Container, List, Mapping, Optional, Sequence, Tuple, cast
+from typing import Container, List, Literal, Mapping, Optional, Sequence, Tuple, cast
 
 from miniexp.model import _check_int32_id
 
@@ -114,11 +114,12 @@ def _fixed_fields(
                     free = True
                 continue
             right = specs[k + 1][0]
-            # Multiple tokens in the very first slot establish free format.
+            # Multiple tokens in the first populated slot establish free format.
             # A decimal crossing into a following spacer (TYPE7 VisS) cannot
-            # be two packed numeric fields. A positional IBC still requires
-            # the entire spacer to be empty.
-            if k == 0 and crowded == 0 and right == "blank":
+            # be two packed fields. The same holds for an indented decimal
+            # starting in a spacer when all preceding columns are blank.
+            if crowded == k and ((k == 0 and right == "blank")
+                                 or (left == "blank" and not s[:starts[k]].strip())):
                 continue
             if match.end() < ends[k + 1]:
                 # Inspect only the part of this token in the next slot.
@@ -184,6 +185,7 @@ def _fixed_fields(
 def _parse_mixed_row(
     line: str, specs: Sequence[Tuple[str, int]], *, ctx: str = "", required: int = 0,
     defaults: Optional[Mapping[int, float | int]] = None,
+    layout: Literal["auto", "fixed", "free"] = "auto",
 ) -> List[float | int]:
     """Compare complete interpretations with identical defaults and required fields."""
     if any(kind not in ("i", "f", "blank") or width <= 0 for kind, width in specs):
@@ -213,6 +215,20 @@ def _parse_mixed_row(
             else _parse_int(token, int(fallback.get(i, 0)), ctx=ctx)
             for i, (kind, token) in enumerate(zip(kinds, tokens))
         ]
+
+    # Some cards have different field counts in the two layouts. Their
+    # caller compares complete results after normalizing those fields.
+    if layout == "free":
+        return parse(None)
+    if layout == "fixed":
+        fields = []
+        start = 0
+        for _, width in specs:
+            fields.append(raw[start:start + width])
+            start += width
+        if raw[start:].strip():
+            raise ValueError(f"Unexpected trailing fields in {ctx}: {line!r}")
+        return parse(fields)
 
     fields, ambiguous = _fixed_fields(raw, specs, ctx=ctx)
     if ambiguous is None:
@@ -248,6 +264,37 @@ def _parse_row_floats(
 
 def _parse_row_ints(line: str, count: int, width: int = 10, *, ctx: str = "") -> List[int]:
     return cast(List[int], _parse_mixed_row(line, [("i", width)] * count, ctx=ctx))
+
+
+def _parse_ibc_row(
+    line: str, tail: Sequence[Tuple[str, int]], *, ctx: str = "",
+) -> List[float | int]:
+    """Read a free IBC integer or three positional switches in columns 8–10.
+
+    OpenCourant hm_cfg_files/config/CFG/radioss2023/INTER/inter_type24.cfg:617
+    and radioss2026/INTER/inter_type25.cfg:646 use %7s%1d%1d%1d. A blank
+    between switches must never move the Z switch into the next field.
+    """
+    # Even a completely blank first field can be free-format indentation.
+    # Parse the original row twice so a switch cannot slide into damping.
+    try:
+        free = _parse_mixed_row(line, [("i", 10), *tail], ctx=ctx, layout="free")
+    except ValueError:
+        free = None
+    try:
+        x, y, z, *rest = _parse_mixed_row(
+            line, [("blank", 7), ("i", 1), ("i", 1), ("i", 1), *tail], ctx=ctx, layout="fixed",
+        )
+        if any(flag not in (0, 1) for flag in (x, y, z)):
+            raise ValueError(f"Invalid IBC switches in {ctx}: {line!r}")
+        fixed = [4 * x + 2 * y + z, *rest]
+    except ValueError:
+        if free is None:
+            raise
+        return free
+    if free is not None and fixed != free:
+        raise ValueError(f"Ambiguous fixed/free IBC row in {ctx}: {line!r} gives {fixed} or {free}")
+    return fixed
 
 
 def _parse_node_line(line: str, *, ctx: str = "") -> Tuple[int, float, float, float]:

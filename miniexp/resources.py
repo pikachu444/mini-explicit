@@ -114,7 +114,7 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
 
 def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> tuple[int, int]:
     """Resident contact storage, using CUDA's larger tree for either device."""
-    from miniexp.model.contact import extract_surface
+    from miniexp.model.contact import resolve_contact_directions
 
     # Nodal stiffness, two force vectors, pre-kick velocity, shared by interfaces.
     # Stability sums and contact reactions stay double even for single-precision positions.
@@ -125,17 +125,47 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     if any(0 < t < end for spec in model.contacts for t in (spec.t_start, spec.t_stop)):
         total += model.num_nodes * 6 * 8  # split impulses at window boundaries
     scratch = 0
-    for spec in model.contacts:
-        data = extract_surface(model, spec.surface, blocks=blocks, contact=spec)
+    # A single potential scalar is shared by the two directions. All trees
+    # coexist, but only one is rebuilt or checked for packing loss at a time.
+    total += 8 * sum(spec.symmetric for spec in model.contacts)
+    coordinates = model.nodes
+    directions = (direction for spec in model.contacts
+                  for direction in resolve_contact_directions(model, spec, blocks, coordinates))
+    for direction in directions:
+        spec, data = direction.spec, direction.main
         n = len(data.conn)
-        # Connectivity, activity, area, half thickness, gap, stiffness, two float3 boxes.
+        # Connectivity, activity, area, half thickness, gap or signed search
+        # depth, stiffness, two float3 boxes.
         total += n * (16 + 4 + 4 * fsize + 24)
-        if spec.self_contact:
+        if spec.symmetric:
+            # Each parent contributes all its nodes, even the opposite
+            # solid vertices. Shell incidence doubles as director adjacency.
+            entries = sum(block.conn.shape[1] * int(np.count_nonzero(data.parent_block == b))
+                          for b, block in enumerate(blocks))
+            total += 8 * (model.num_nodes + 1) + 4 * entries
+            if not np.any(data.half_thickness):
+                total += 4 * n  # edge-connected solid skin labels
+            total += fsize * (model.num_nodes + 2 * len(spec.slave_nodes))
+            directors = 24 * model.num_nodes if spec.requires_vertex_normals and np.any(data.half_thickness) else 0
+            total += directors
+            if fsize == 4:
+                # Reference coordinates, both unrounded gap arrays and facet depths.
+                scratch = max(scratch, 32 * model.num_nodes + 8 * (len(spec.slave_nodes) + n) + directors)
+            if not spec.self_contact and spec.secondary_surface is None:
+                group = direction.secondary
+                if group is not None:
+                    # Vertex incidence, connectivity and activity for opposition.
+                    total += 8 * (model.num_nodes + 1) + 4 * int(np.count_nonzero(group.conn >= 0))
+                    total += 20 * len(group.conn)
+                    if spec.delete_segments_on_fail:
+                        total += (8 + 2 * fsize) * len(group.conn)  # owner pairs and live shell fields
+        elif spec.self_contact:
             # Immutable int64 offsets and int32 facet IDs. Triangle padding is absent.
             total += 8 * (model.num_nodes + 1) + 4 * int(np.count_nonzero(data.conn >= 0))
         if spec.delete_segments_on_fail:
             total += 8 * int((data.parent_block >= 0).sum())
-            total += len(spec.slave_nodes) * 4  # initial incident element counts
+            if not spec.symmetric or (not spec.self_contact and spec.secondary_surface is None):
+                total += len(spec.slave_nodes) * 4  # initial incident element counts
         # Warp 1.20.1 native/bvh.cu and bvh.h, leaf_size=1. Each tree node
         # has two packed halves, parent and refit count (CPU omits the count).
         # Add primitive indices, root and the 64-bit BVH descriptor.
@@ -143,7 +173,9 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
         # Native LBVH rebuild buffers are live together, one interface at a
         # time. Device-specific radix sort workspace still needs headroom.
         scratch = max(scratch, 28 * n + 12 * (2 * n - 1) + 36)
-        total += len(spec.slave_nodes) * 4 + 8  # singular cutoff count and representative index
+        total += len(spec.slave_nodes) * 4
+        if not spec.symmetric:
+            total += 8  # singular cutoff count and representative index
         if spec.friction_form == "incremental":
             total += len(spec.slave_nodes) * 4 * (8 + 3 * fsize)
     return total, scratch

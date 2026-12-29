@@ -65,7 +65,7 @@ class _PendingType7:
         overlap = np.isin(slave_nodes, resolve_surface_nodes(self.surface_id)).any()
         return PenaltyContact(
             surface=surfaces[self.surface_id], slave_nodes=slave_nodes, interface_id=interface_id,
-            self_contact=bool(overlap),
+            self_contact=bool(overlap), formulation="reference_gap",
             stiffness_scale=self.stiffness_scale, stiffness=self.stiffness,
             friction_coeff=self.friction_coeff, gap_min=self.gap_min,
             t_start=self.t_start, t_stop=self.t_stop, vis_n=self.vis_n, vis_t=self.vis_t,

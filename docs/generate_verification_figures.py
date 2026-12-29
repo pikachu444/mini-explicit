@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import csv
 from html import escape
+from math import ceil, floor, log10
 import os
 from pathlib import Path
 import sys
@@ -449,8 +450,152 @@ def tube_response(results: Path | None = None) -> None:
     fig.save("m10_tube")
 
 
+def _ticks(*arrays: np.ndarray) -> list[float]:
+    """Give all curves in a panel a shared, zero-inclusive engineering scale."""
+    values = np.concatenate([np.ravel(a) for a in arrays])
+    if not np.all(np.isfinite(values)):
+        raise ValueError("Non-finite verification sample")
+    low, high = min(0., values.min()), max(0., values.max())
+    if low == high:
+        raise ValueError("Expected a nonzero verification signal")
+    target = (high - low) / 4
+    decade = 10. ** floor(log10(target))
+    step = min((k * decade for k in (1, 2, 2.5, 4, 5, 10)), key=lambda s: abs(s - target))
+    ticks = [float(f"{i * step:.8g}") for i in range(floor(low / step), ceil(high / step) + 1)]
+    return [int(v) if v.is_integer() else v for v in ticks]
+
+
+def contact_patch() -> None:
+    """Plot the held load at each lower patch node, including the free edges."""
+    from examples.m105a_patch import CELLS, PRESSURE, WIDTH
+    from test_m105a_patch import measure_patch
+
+    cases = (("hex8", "type24"), ("tet4", "type25"))
+    runs = [measure_patch(kind, 2, law, False, "cpu", "float64") for kind, law in cases]
+    # The outlines below identify the same nine test stations as measure_patch.
+    if CELLS != 8 or any(r.pressure.shape != (9, 9) for r in runs):
+        raise ValueError("Update the CGS-1 central pressure stations for the changed mesh")
+    positions = np.linspace(-.5 * WIDTH, .5 * WIDTH, CELLS + 1) * 1e3
+    fig = Figure("M10.5a   CGS-1 파생 시험  ·  2:1 비정합 격자", 454,
+                 "등분포 압력과 각 절점 접촉압의 차이. 테두리 안의 중앙 9개 절점에서 평균과 변동계수를 구한다.")
+    fig.text(814, 32, "가압 유지 구간 평균  ·  CPU 배정도", 13, MUTED, "end")
+    error = 100 * (np.stack([r.pressure for r in runs]) / PRESSURE - 1.)
+    limit = _ticks(abs(error))[-1]
+
+    def shade(value: float) -> str:
+        # The neutral color is the applied pressure, independent of the solution.
+        end = np.array((29, 78, 216) if value < 0 else (194, 65, 12))
+        rgb = np.rint(255 + (end - 255) * abs(value) / limit).astype(int)
+        return "#%02x%02x%02x" % tuple(rgb)
+
+    for x, (kind, law), r, field in zip((74, 520), cases, runs, error, strict=True):
+        fig.text(x + 126, 68, f"{kind}  ·  {law.upper()}", 15, INK, "middle", True)
+        fig.text(x - 10, 75, "y (mm)", 12, MUTED, "end")
+        for (j, i), value in np.ndenumerate(field):
+            u, v = x + 28 * i, 86 + 28 * (8 - j)
+            fig.lines.append(
+                f'<rect x="{u}" y="{v}" width="28" height="28" fill="{shade(value)}" '
+                f'stroke="{GRID}" stroke-width=".6"><title>'
+                f'({positions[i]:g}, {positions[j]:g}) mm · {r.pressure[j, i]*1e-6:.6f} MPa</title></rect>'
+            )
+        fig.path([(x+84, 170), (x+168, 170), (x+168, 254), (x+84, 254), (x+84, 170)], INK, 2)
+        for i in range(0, 9, 2):
+            fig.text(x - 10, 328 - i*28, f"{positions[i]:g}", 12, MUTED, "end")
+            fig.text(x + 14 + i*28, 354, f"{positions[i]:g}", 12, MUTED, "middle")
+        fig.text(x + 126, 373, "x (mm)", 12, MUTED, "middle")
+        mean = r.pressure[3:6, 3:6].mean() * 1e-6
+        fig.text(x + 126, 404, f"중앙부 평균 {mean:.5f} MPa  ·  CV {r.cv:.3%}", 14, INK, "middle", True)
+        fig.text(x + 126, 429, f"전체 반력 {r.reaction:.2f} N  ·  오차 {r.reaction_error:.3%}",
+                 13, MUTED, "middle")
+    fig.text(412, 111, "압력 편차 (%)", 13, INK, "middle", True)
+    for i in range(40):
+        fig.lines.append(f'<rect x="382" y="{128+4*i}" width="18" height="4" '
+                         f'fill="{shade(limit*(1-(i+.5)/20))}"/>')
+    for i in range(5):
+        fig.text(409, 132 + 40*i, f"{limit*(1-i/2):g}", 12, MUTED)
+    fig.text(412, 312, f"기준 {PRESSURE*1e-6:g} MPa", 13, MUTED, "middle")
+    fig.save("m105a_cgs1")
+
+
+def hertz_response() -> None:
+    """Compare the measured contact band with the analytic line-load solution."""
+    from examples.m105a_hertz import run_hertz
+
+    r = run_hertz("type25", device="cpu", precision="float64")
+    print(f"Hertz refinement: width error {r.width_error:.5%}, peak error {r.peak_error:.5%}, "
+          f"reaction error {r.reaction_error:.5%}, L2 {r.profile_error:.5%}, "
+          f"HG/IE {r.hg_history_max:.5%} (hold {r.hg_fraction:.5%}), KE/IE {r.kinetic_ratio:.5%}, "
+          f"p/h {r.penetration_ratio:.7g}, balance {r.balance_error:.5%}, onset {r.onset.tolist()}")
+    fig = Figure("M10.5a   CGS-3 파생 시험  ·  Hertz 선접촉", 374,
+                 "왼쪽은 원통의 접촉압과 해석해, 오른쪽은 중심에서 외곽으로 접촉이 시작되는 시각이다.")
+    x = r.x / r.analytic_width
+    chart(fig, 62, 99, 162, "접촉압 (MPa)", f"상대 L₂ 오차 {r.profile_error:.2%}",
+          _ticks(x), _ticks(r.pressure * 1e-6, r.reference * 1e-6),
+          [(x, r.pressure * 1e-6, BLUE, ""), (x, r.reference * 1e-6, ORANGE, "7 5")],
+          "중심에서의 위치  x / a", 1.)
+    stations = np.arange(4) / 4
+    chart(fig, 473, 99, 162, "접촉 개시 시각 (ms)", "최대 해석 압력의 0.1%",
+          stations.tolist(), _ticks(r.onset * 1e3),
+          [(stations, r.onset[0]*1e3, BLUE, ""), (stations, r.onset[1]*1e3, ORANGE, "7 5")],
+          "중심에서의 거리  |x| / a", 1.)
+    for start, labels in [(62, ("TYPE25", "Hertz 해석해")), (473, ("왼쪽", "오른쪽"))]:
+        for offset, label, color, dash in [(0, labels[0], BLUE, ""), (145, labels[1], ORANGE, "7 5")]:
+            u = start + offset
+            fig.path([(u, 55), (u + 27, 55)], color, 2.6, dash)
+            fig.text(u + 34, 60, label, 13, color, bold=True)
+    fig.path([(24, 316), (816, 316)])
+    fig.text(420, 339, f"접촉 반폭  {1e3*r.half_width:.3f} mm  ·  해석해 a = {1e3*r.analytic_width:.3f} mm"
+             f"      최대 접촉압  {1e-6*r.pressure.max():.4f} MPa  ·  해석해 {1e-6*r.analytic_peak:.4f} MPa",
+             13, INK, "middle", True)
+    fig.text(420, 361, f"CPU 배정도   ·   반력 오차 {r.reaction_error:.3%}   ·   하중 유지 중 최대 HG / IE {r.hg_fraction:.3%}",
+             13, MUTED, "middle")
+    fig.save("m105a_cgs3")
+
+
+def block_impact() -> None:
+    """Use the force and independent geometric penetration on the same clock."""
+    from test_m105a_impact import simulate_impact
+
+    fig = Figure("M10.5a   두 탄성 블록의 정면 충돌", 560,
+                 "정합·비정합 격자에서 측정한 법선 반력과 관입량의 시간 이력.")
+    fig.legend("정합", "2:1 비정합")
+    for y, kind, law in [(92, "hex8", "type24"), (328, "tet4", "type25")]:
+        traces = [simulate_impact(kind, law, nonmatching=m, device="cpu", precision="float64")
+                  for m in (False, True)]
+        ticks = _ticks(*(q.time * 1e6 for q in traces))
+        for x, key, scale, title in [(64, "reaction", 1e-3, "법선 반력 (kN)"),
+                                     (472, "penetration", 1e6, "최대 관입량 상한 (µm)")]:
+            curves = [(q.time, scale * getattr(q, key), color, dash)
+                      for q, color, dash in zip(traces, (BLUE, ORANGE), ("", "7 5"), strict=True)]
+            chart(fig, x, y, 157, title, f"{kind}  ·  {law.upper()}", ticks,
+                  _ticks(*(c[1] for c in curves)), curves)
+    fig.save("m105a_blocks")
+
+
+def native_blocks() -> None:
+    """Generate one native history per deck and reuse the Tier 3 clock alignment."""
+    from test_m105a_native import CASES, collect_reference, compare_reference
+
+    fig = Figure("M10.5a   동일 입력의 법선 반력 비교", 580,
+                 "두 접촉 유형과 두 요소 조합에서 공통 출력 시각의 법선 반력을 비교한다.")
+    fig.legend("mini-explicit", "OpenCourant")
+    for case, (x, y) in zip(CASES, [(64, 92), (472, 92), (64, 328), (472, 328)], strict=True):
+        with TemporaryDirectory(prefix="verify-m105a-") as temp:
+            ref = collect_reference(Path(temp) / "xpull", case)
+            q = compare_reference(ref, "cpu", "float64")
+        time = q["time"]
+        mini, native = q["mini_force"] * 1e-3, q["native_force"] * 1e-3
+        chart(fig, x, y, 157, f"{case}  ·  반력 (kN)", f"최댓값 오차 {q['peak_error']:.2%}",
+              _ticks(time * 1e6), _ticks(mini, native),
+              [(time, mini, BLUE, ""), (time, native, ORANGE, "7 5")])
+    fig.text(420, 558, "OpenCourant 반력은 두 블록의 질량중심 위치에서 추정했습니다. mini-explicit은 접촉 절점의 힘을 합산했습니다.",
+             13, MUTED, "middle")
+    fig.save("m105a_native")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--m105a", action="store_true", help="Only regenerate the symmetric contact figures")
     parser.add_argument("--m10", action="store_true", help="Only regenerate the self-contact figures")
     parser.add_argument("--strip", action="store_true", help="Only regenerate the M10 strip figure")
     parser.add_argument("--tube-results", type=Path, help="Only redraw the tube from one pytest base temp directory")
@@ -463,6 +608,12 @@ if __name__ == "__main__":
         tube_response(args.tube_results)
         sys.exit(0)
     if not (args.m10 or args.strip):
+        contact_patch()
+        hertz_response()
+        block_impact()
+        native_blocks()
+        if args.m105a:
+            sys.exit(0)
         oblique()
         sliding()
         punch_exit()

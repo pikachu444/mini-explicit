@@ -30,6 +30,7 @@ from .cards import (
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
 from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
+from .symmetric_contact import _PendingSymmetricContact, _parse_symmetric_contact
 from .properties import _parse_prop_shell, _parse_prop_solid
 from .properties_1d import (
     _PendingSpringCurve, _parse_prop_beam, _parse_prop_spr_beam, _parse_prop_spring, _parse_prop_truss,
@@ -63,7 +64,7 @@ class _RadState:
     groups: Dict[int, Tuple[str, List[str], str]] = field(default_factory=dict)
     shell_groups: dict[int, tuple[list[str], str]] = field(default_factory=dict)
     surfaces: dict[int, tuple[str, list[str], str]] = field(default_factory=dict)
-    interfaces: dict[int, _PendingType7] = field(default_factory=dict)
+    interfaces: dict[int, _PendingType7 | _PendingSymmetricContact] = field(default_factory=dict)
     added_masses: dict[int, tuple[float, int]] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
     inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
@@ -394,6 +395,8 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "GRSHEL/SHEL": _parse_grshel,
     "SURF": _parse_surface,
     "INTER/TYPE7": _parse_type7,
+    "INTER/TYPE24": _parse_symmetric_contact,
+    "INTER/TYPE25": _parse_symmetric_contact,
     "ADMAS/0": _parse_admas_node,
     "BCS": _parse_bcs,
     "INIVEL": _parse_inivel,

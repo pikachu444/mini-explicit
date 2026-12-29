@@ -39,9 +39,14 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - **`R6-H01`** (High, synthetic): `io/rad/cards.py` ambiguous fixed vs free auto-guessing.
 - **`R6-H02` / `R6-H03` / `R6-M01`** (High/Medium, synthetic): `law36_bracket.py` & `law36_plas_tab.py` near-knot/rounding edge cases.
 
-## Upcoming Milestones (M10.5a–M13)
+## M10.5a implementation
 
-- **M10.5a**: `/INTER/TYPE24` & `/INTER/TYPE25` symmetric surface-to-surface linear penalty contact + `hex8`/`tet4` outer skin & parent-element exclusion.
+- `miniexp/model/contact.py` resolves one or two passes, checks cyclic winding and builds node-to-parent-face exclusion rows. Opposite vertices of the owning solid are excluded. Other elements in the same part remain eligible.
+- `miniexp/contact/symmetric.py` owns the traversals and their shared elastic potential. The signed projection in `_symmetric_projection.py` distinguishes TYPE24 shell offsets from TYPE25 interpolated gaps. Solid search depth adds no physical clearance.
+- See `docs/verification.md` for measured results and open gates. Internal-face erosion, mixed element families within one contact skin, and active edge options are outside this implementation (separate homogeneous sides, such as a solid main and shell secondary, are supported).
+
+## Upcoming Milestones (M10.5b-M13)
+
 - **M10.5b**: `/INTER/TYPE24` & `/INTER/TYPE25` edge contact (`Iedge`, free-edge updates after deletion) and `/INTER/TYPE11` as specified.
 - **M11**: Tied contact (`/INTER/TYPE2`, kinematic constraints, mass/inertia/BCS interactions).
 - **M12**: LS-DYNA `.k` reader (format-neutral IR & unit conversion reuse, zero Radioss leakage).

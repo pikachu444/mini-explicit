@@ -33,6 +33,79 @@ def incident(
 
 
 @wp.kernel(enable_backward=False)
+def shell_vertex_normals(
+    x: wp.array(dtype=Any), conn: wp.array2d(dtype=wp.int32),
+    active: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int64),
+    indices: wp.array(dtype=wp.int32), normals: wp.array(dtype=wp.vec3d),
+    status: wp.array(dtype=wp.int32),
+):
+    """Area-weighted live directors for OpenCourant engine/source/interfaces/int24/i24dst3.F:673-740."""
+    n = wp.tid()
+    first = wp.vec3d()
+    total = wp.vec3d()
+    i = offsets[n]
+    while i < offsets[n + 1]:
+        s = indices[i]
+        i += wp.int64(1)
+        if active[s] == 0:
+            continue
+        c = conn[s, 2]
+        d = conn[s, 3]
+        if d < 0:
+            d = c
+        face = wp.cross(wp.vec3d(x[c]) - wp.vec3d(x[conn[s, 0]]),
+                        wp.vec3d(x[d]) - wp.vec3d(x[conn[s, 1]]))
+        if not wp.isfinite(face) or wp.length_sq(face) == wp.float64(0.0):
+            report_contact_error(status, 8)
+            return
+        # The same physical shell patch can have opposite input winding.
+        # Orient each contribution to the first surviving incident face.
+        if wp.length_sq(first) == wp.float64(0.0):
+            first = face
+        if wp.dot(first, face) < wp.float64(0.0):
+            face = -face
+        total += face
+    normals[n] = wp.normalize(total)
+
+
+@wp.kernel(enable_backward=False)
+def refresh_shell_nodes(
+    nodes: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int64),
+    indices: wp.array(dtype=wp.int32), active: wp.array(dtype=wp.int32),
+    half: wp.array(dtype=Any), stiffness: wp.array(dtype=Any),
+    gap: wp.array(dtype=Any), secondary_k: wp.array(dtype=Any),
+    scale: wp.float64, cap: wp.float64, secondary: bool, paired: bool,
+):
+    """Refresh maximum half-gap and mean shell stiffness (starter/source/elements/initia/spmd_msin.F)."""
+    i = wp.tid()
+    n = i
+    if secondary:
+        n = nodes[i]
+        if n < 0:
+            return
+        if offsets[n] == offsets[n + 1]:
+            return  # Already detached or an independent point mass.
+    j = offsets[n]
+    h = wp.float64(0.0)
+    k_sum = wp.float64(0.0)
+    count = int(0)
+    while j < offsets[n + 1]:
+        s = indices[j]
+        if active[s] != 0:
+            h = wp.max(h, wp.float64(half[s]))
+            k_sum += wp.float64(stiffness[s])
+            count += 1
+        j += wp.int64(1)
+    gap[i] = type(gap[i])(wp.min(cap, scale * h))
+    if secondary:
+        if paired:
+            secondary_k[i] = type(secondary_k[i])(k_sum / wp.float64(wp.max(1, count)))
+        if count == 0:
+            # Other, unselected elements may still carry positive mass.
+            nodes[i] = -1
+
+
+@wp.kernel(enable_backward=False)
 def sync_active(
     owners: wp.array2d(dtype=wp.int32),
     active: wp.array(dtype=wp.int32),
@@ -93,6 +166,7 @@ def get_bounds_kernel(prec: Precision):
         seg_active: wp.array(dtype=wp.int32),
         gap: wp.array(dtype=scalar),
         half_thickness: wp.array(dtype=scalar),
+        secondary_margin: scalar,
         horizon: wp.array(dtype=scalar),
         lower: wp.array(dtype=wp.vec3f),
         upper: wp.array(dtype=wp.vec3f),
@@ -111,7 +185,7 @@ def get_bounds_kernel(prec: Precision):
         hi = lo
         # Convex shape weights bound the entire swept patch by its vertices.
         # Pad before narrowing, including subtraction/addition and cast error.
-        margin = scalar(2.0) * gap[s] + half_thickness[s]
+        margin = scalar(2.0) * gap[s] + half_thickness[s] + secondary_margin
         for a in range(4):
             n = conn[s, a]
             if n >= 0:

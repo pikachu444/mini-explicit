@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M10)
+## 지원 범위 및 한계 (M0–M10.5a)
 
 - [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -99,7 +99,8 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M8** — 트러스, 보, 축방향·6자유도 스프링, `.rad` 단면 입력 및 VTK 선 요소 출력
 - [x] **M9** — 단방향 절점-면 페널티 접촉과 쿨롱 마찰, `/INTER/TYPE7`
 - [ ] **M10** — 쉘 자기 접촉, 곡선 스트립 준정적 좌굴·제하, 사각 튜브 축압괴. 기준 튜브는 전체 반력 곡선 15% 이내이며 별도 선형 경화 조건은 검증 보류입니다.
-- [ ] **M10.5a·M10.5b·M11** — 대칭 면 접촉과 솔리드 자기 접촉, 모서리 접촉, 결합 구속
+- **M10.5a** — TYPE24·25 선형 면 접촉과 솔리드 외피·부모 제외. [검증 범위와 한계](docs/verification.md)를 확인하세요.
+- [ ] **M10.5b·M11** — 모서리 접촉과 결합 구속
 
 ### M9 절점-면 접촉
 
@@ -144,7 +145,29 @@ Radioss에서는 종속 절점과 주면 꼭짓점이 겹치면 자동으로 자
 
 Python 모델에서 `model.add_curve(1, times, factors)`로 시간별 배율을 정의하고 `model.add_load(nodes, fz=-6., curve_id=1)`로 각 절점에 적용할 수 있습니다. 배율은 표 안에서 선형 보간하며 양 끝을 벗어나면 해당 끝값을 유지합니다. 매 증분 시작 시점의 배율로 절점 외력을 배정도에서 합산한 뒤 적분과 외부 일에 같은 값을 씁니다. 하중이 있으면 장치 합산 배열과 호스트 초기화 배열에 각각 24N바이트가 필요합니다. CPU 실행과 자동 CPU 전환은 사용한 곡선별로 표본당 16바이트도 포함합니다. 비유한 합력이나 일은 상태 코드 10으로 중단합니다. 하중 변화가 빠르면 `dt_max`를 충분히 작게 지정하세요.
 
-거리 기반 이웃 배제, 가변 간격, 솔리드 자기 접촉, 대칭 탐색, 모서리 접촉과 `/INTER/TYPE2`·`TYPE24`·`TYPE25`는 지원하지 않습니다. 이동벽과 `Slide=1`을 쓰는 원본 TRITUBV4도 거부합니다. [검증 결과](docs/verification.md)에서 압괴·제하의 적용 한계와 네이티브 비교 덱의 차이를 확인하세요.
+TYPE7에서는 거리 기반 이웃 배제, 가변 간격, 솔리드 자기 접촉을 지원하지 않습니다. 이동벽과 `Slide=1`을 쓰는 원본 TRITUBV4도 거부합니다.
+
+### M10.5a 대칭 면 접촉
+
+두 파트가 서로 다른 절점을 사용하면 다음과 같이 양방향 접촉을 지정합니다. `formulation="type24"`는 쉘 꼭짓점을 두께만큼 옮겨 투영하고, `"type25"`는 투영점에서 간격을 보간합니다. 솔리드의 물리 간격은 0입니다.
+
+```python
+from miniexp import ContactSurfaceSpec, PenaltyContact
+
+model.add_contact(PenaltyContact(
+    surface=ContactSurfaceSpec(part_ids=[2]),
+    secondary_surface=ContactSurfaceSpec(part_ids=[1]),
+    symmetric=True, formulation="type25", penalty_law="linear",
+    friction_coeff=0.15,
+))
+```
+
+- 단일 면의 자기 접촉은 `secondary_surface`를 빼고 `self_contact=True`로 지정합니다. 절점 그룹을 한 방향으로만 접촉시키려면 `secondary_surface` 대신 `slave_nodes`를 줍니다.
+- `/INTER/TYPE24`와 `/INTER/TYPE25`에서 `/SURF/PART/EXT`는 선택한 솔리드의 외피를 추출합니다. `/SURF/SEG`는 입력한 둘레 순서를 유지하므로 솔리드 면의 법선이 바깥쪽을 향해야 합니다. 쉘은 양면 중 한쪽만 사용합니다.
+- `Istf=0,2,3,4,5`의 자동 배율은 양수입니다. 대칭 접촉의 `Istf=1`은 음수 `Stfac`의 크기를 배율로 씁니다. 양수 또는 생략한 배율은 거부합니다. TYPE7의 절대 강성 입력과 구별하세요.
+- 솔리드 주면과 쉘 종속 절점을 함께 쓸 수 있습니다. 한 표면 안에서 솔리드와 쉘을 섞거나, 서로 일부만 겹치는 두 표면을 지정할 수 없습니다. 접촉 절점에 연결된 1차원 요소나 선택에서 빠진 쉘이 있으면 입력을 거부합니다. 내부 면 노출, 모서리끼리의 접촉, `/INTER/TYPE2`는 지원하지 않습니다. `Idel=2`는 부모가 하나인 쉘에만 적용합니다.
+
+[충돌과 접힘 예제](examples/m105a_contact.py) · [등분포 압축](examples/m105a_patch.py) · [Hertz 선접촉](examples/m105a_hertz.py) · [측정값과 네이티브 비교](docs/verification.md)
 
 ### M8 트러스·보·스프링 입력
 
