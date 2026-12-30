@@ -46,6 +46,7 @@ Status codes:
   - STATUS_CONTACT_PROJECTION = 8 (degenerate or unconverged projection)
   - STATUS_CONTACT_BVH = 9 (unrepresentable shifted bounds or query)
   - STATUS_LOAD_NUMERICS = 10 (nonfinite assembled force, loaded state or external work)
+  - STATUS_CONTACT_EDGE = 11 (collapsed edge or undefined contact normal)
 """
 
 from dataclasses import dataclass, field
@@ -59,7 +60,7 @@ import warp as wp
 from miniexp._contact_orchestrator import (
     ContactDeactivation, ContactSchedule, _ContactOrchestrator, raise_contact_error,
     STATUS_CONTACT_BVH, STATUS_CONTACT_NUMERICS, STATUS_CONTACT_OVERFLOW,
-    STATUS_CONTACT_PROJECTION, STATUS_ORPHAN_CONTACT,
+    STATUS_CONTACT_PROJECTION, STATUS_ORPHAN_CONTACT, STATUS_CONTACT_EDGE,
 )
 from miniexp._solver_kernels import STATUS_LOAD_NUMERICS, _get_solver_kernels
 from miniexp.elements import get_element_handler

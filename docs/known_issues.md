@@ -1,5 +1,82 @@
 # Known Issues & Deferred Items
 
+## M10.5b · TYPE11 operating limits
+
+**Singular gap.** OpenCourant `b86362f3`,
+`engine/source/interfaces/int11/i11for3.F:235–291`, removes a secondary
+edge for a remaining-gap ratio `< PREC` and floors the force denominator
+at `EM10`. Mini uses a compensated test of $10d\le(1+9\,\mathrm{thr})g$
+with $\mathrm{thr}=5\times10^{-4}$ in float32 and $10^{-10}$ in
+float64. Equality deactivates the edge. Mini uses no absolute length
+floor. Expect differences at equality or at very small length scales.
+`tests/test_m105b_cutoff.py` checks the represented values against exact
+rational arithmetic. Changing units can still round the two input lengths
+independently.
+
+**Self-contact.** OpenCourant sets `IAUTO` for the same line or a blank
+main line (`starter/source/interfaces/int11/hm_read_inter_type11.F:317–329`).
+It orders these pairs by first-endpoint ID
+(`engine/source/interfaces/intsort/i11trivox.F:556–597`) and marks only
+the secondary stiffness for removal
+(`int11/i11for3.F:237–257,306–349,1464–1476,1498–1523`).
+Mini examines all candidates before assembly. When both edges are eligible
+on both sides, including the overlap of two distinct lines, a cutoff removes
+both edges. This makes removal independent of node numbering and can end
+other interactions involving either edge. A directed pair loses only its
+secondary edge. Reproduce with
+`tests/test_m105b_deletion.py::test_self_cutoff_is_symmetric_under_node_permutation`.
+
+**Topology and friction.** Mini selects each line's initial shell perimeter.
+`Idel=2` removes an edge on the first parent failure, including a neighboring
+element outside the selected set that shares the physical edge. A newly
+exposed interior edge does not join the original line. Incremental friction
+stores four partner IDs per secondary edge. A doubly eligible pair uses a
+slot on each edge, with equal and opposite shear. A fifth partner stops
+the run with status 5. A collapsed segment or an undefined contact normal,
+including an exact crossing, stops it with status 11.
+
+**Recorded Round 2 boundary items (`cae-engineering` v2 two-round closeout).**
+
+- **Exact rational equality on the hyperbolic pole ($p/g = 0.9 - \mathrm{thr}$)**:
+  The declared Tier 2 operating envelope is $p/g \le 0.30$. When non-terminating
+  binary fractions (e.g., $z=(3,0,7)(N+9)q$, $g=74Nq$ or exact endpoint pairs
+  with $d$ rounding up by $+102$ to $+205$ binary64 ULPs before the compensated
+  comparison) sit *identically* on the $10Nd=(N+9)g$ pole, rounding to binary64
+  can leave the pair active with extreme hyperbolic stiffness ($\mathrm{FAC}=10^{10}$).
+- **Fatal error-code tiebreaks and AST static-helper edge cases**:
+  Simultaneous TYPE11 overflow (`status=5`) plus retained free orphan (`status=6`)
+  across mixed TYPE7/24/25 interfaces, or doubled-tangent overflow (`status=7` at
+  $k=6\times 10^{306}$) on a saturated history row, always abort safely with a
+  nonzero fatal status; only which fatal code wins depends on evaluation order.
+  The static AST guardrail (`tests/test_phase_c_infra.py`) remains a bounded
+  best-effort check for nested indexed writes (`loaders[0][0] = __import__`),
+  aliased container indexing, two-field `.format`, and `dict.setdefault`.
+  Galilean relative-velocity subtraction (`v_ref = v[ids[3]]`) fixes the
+  in-envelope pure tangential sliding frame check at $p/g=0.25$.
+
+## M10.5c · Deferred TYPE25 edge coupling
+
+TYPE24 and TYPE25 accept only the inactive `Iedge` values 0 and 1000.
+`/INTER/TYPE25` with `Iedge=1` raises `ValueError` at input. The independent
+reviews by Codex, the CAE verifier and Gemini Web Neon rejected both
+proposed ways of combining surface and edge reactions.
+
+- Switching springs at an exact endpoint weight of 0 or 1 can change
+  stored energy and force discontinuously. Reclassifying and reprojecting
+  the nearly parallel regression pair changed the distance from
+  0.09375 m to about 0.36577 m, losing a real contact at a 0.125 m gap.
+  The coordinates are in [verification](verification.md).
+- A scalar weight based on distance divided by gap cannot identify which
+  contacts share a physical point. Blending forces also omits the derivative
+  of the weight in a blended potential. See [theory §17.4](theory.md).
+
+The withdrawn TYPE25 prototype also missed the 5% onset and separation
+limits and the 15% peak limit on the guided crossed-strip comparison
+with OpenCourant 20261011 (83.280%, 66.518% and 17.000% errors).
+Those measurements apply only to that prototype. The M10.5b comparisons
+exercise standalone TYPE11. Separate interfaces assemble independently
+and do not resolve duplicate reactions between a surface and a line.
+
 ## M10.5a · TYPE25 boundary normals and stiffness history
 
 Two aligned 100 mm steel cubes give a peak axial reaction of 285.43 kN in
@@ -35,7 +112,7 @@ Between 10% and 95% of peak overlap on loading, the slope of 2U/d versus d
 divided by K is 0.707106776. At peak overlap, a fourth-degree fit to the
 relative center-of-mass motion over ±5 µs gives 222.824 kN along z.
 The ratio to 2U/d is 0.707326. The product gives an axial response
-of 0.500154 Kd. Halving /DT reduces the offset to 0.213712 µm and gives
+of 0.500155 Kd. Halving /DT reduces the offset to 0.213712 µm and gives
 0.501142 Kd. Shifting the upper block by (20, 30) mm moves both remaining
 projections inside facets, giving 1.001652 Kd with K = 1.75 GN/m.
 The aligned TYPE24 control gives 1.000074 Kp without an offset.

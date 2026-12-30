@@ -13,6 +13,7 @@ OpenCourant references:
   starter/source/properties/spring/hm_read_prop13.F
   starter/source/elements/spring/rinit3.F
   hm_cfg_files/config/CFG/radioss2023/INTER/inter_type24.cfg
+  hm_cfg_files/config/CFG/radioss2024/INTER/inter_type11.cfg:204-227
   hm_cfg_files/config/CFG/radioss2026/INTER/inter_type25.cfg
 """
 
@@ -30,6 +31,7 @@ from miniexp.model import (
     ViscoelasticMaterial, ZerilliArmstrongMaterial,
 )
 
+from .edge_contact import _PendingType11
 from .symmetric_contact import _PendingSymmetricContact
 
 if TYPE_CHECKING:
@@ -56,16 +58,20 @@ def _apply_unit_scale(st: _RadState) -> None:
         interface.t_start = _scaled_contact(interface.t_start, u.time, "t_start", ctx)
         if interface.t_stop != math.inf:  # Omitted stop is the sole unlimited-window sentinel.
             interface.t_stop = _scaled_contact(interface.t_stop, u.time, "t_stop", ctx)
-        if isinstance(interface, _PendingSymmetricContact):
-            # Gap_scale and automatic Stfac are dimensionless. Limits on
-            # the pair stiffness have units of force per length (M/T²).
-            for field, factor in (
-                ("gap_max_secondary", f_l), ("gap_max_main", f_l),
-                ("stiffness_min", u.stiffness), ("stiffness_max", u.stiffness),
-            ):
+        if isinstance(interface, (_PendingSymmetricContact, _PendingType11)):
+            # Limits on the pair stiffness have units of force per length.
+            for field in ("stiffness_min", "stiffness_max"):
                 value = getattr(interface, field)
                 if value != math.inf:
-                    setattr(interface, field, _scaled_contact(value, factor, field, ctx))
+                    setattr(interface, field, _scaled_contact(value, u.stiffness, field, ctx))
+        if isinstance(interface, _PendingType11):
+            interface.dt_min = _scaled_contact(interface.dt_min, u.time, "dt_min", ctx)
+        if isinstance(interface, _PendingSymmetricContact):
+            # Gap_scale and automatic Stfac are dimensionless.
+            for field in ("gap_max_secondary", "gap_max_main"):
+                value = getattr(interface, field)
+                if value != math.inf:
+                    setattr(interface, field, _scaled_contact(value, f_l, field, ctx))
         else:
             interface.gap_min = _scaled_contact(interface.gap_min, f_l, "gap_min", ctx)
             if interface.stiffness is not None:

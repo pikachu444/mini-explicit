@@ -32,6 +32,7 @@ from miniexp.model.entities import (
 
 if TYPE_CHECKING:
     from miniexp.model.core import Model
+    from miniexp.model.edge_contact import EdgeContact
 
 
 def _segments(rows: Sequence[Sequence[int]]) -> np.ndarray:
@@ -112,6 +113,35 @@ def i25s1s2(ims1: bool, ims2: bool, iss1: bool, iss2: bool) -> bool:
     return (ims1 and iss2) or (ims2 and iss1)
 
 
+def _validate_contact_options(spec: PenaltyContact | EdgeContact) -> None:
+    """Check common dimensional parameters before deriving any geometry."""
+    if spec.interface_id is not None and _check_int32_id(spec.interface_id, "interface_id") <= 0:
+        raise ValueError("Contact interface_id must be positive")
+    if not isinstance(spec.surface, ContactSurfaceSpec):
+        raise ValueError(f"{type(spec).__name__} requires a ContactSurfaceSpec")
+    if spec.secondary_surface is not None and not isinstance(spec.secondary_surface, ContactSurfaceSpec):
+        raise ValueError("secondary_surface requires a ContactSurfaceSpec")
+    if spec.friction_form not in ("viscous", "incremental"):
+        raise ValueError(f"Unsupported friction_form={spec.friction_form!r}")
+    for name in ("symmetric", "self_contact", "delete_segments_on_fail", "edge_contact"):
+        if not isinstance(getattr(spec, name), bool):
+            raise ValueError(f"Contact {name} must be a boolean")
+    for name in ("gap_min", "stiffness_scale", "stiffness", "friction_coeff",
+                 "vis_n", "vis_t", "t_start", "stiffness_min", "t_stop", "stiffness_max"):
+        value = getattr(spec, name)
+        if name == "stiffness" and value is None:
+            continue
+        if (isinstance(value, bool) or not isinstance(value, Real) or not 0 <= value
+                or (name not in ("t_stop", "stiffness_max") and not math.isfinite(value))):
+            raise ValueError(f"Invalid contact {name}={value!r}")
+    if spec.stiffness_scale == 0 or spec.stiffness == 0:
+        raise ValueError("Contact stiffness and stiffness_scale must be positive")
+    if spec.stiffness is not None and spec.stiffness_scale != 1.0:
+        raise ValueError("Contact stiffness and stiffness_scale cannot both be specified")
+    if spec.t_stop <= spec.t_start:
+        raise ValueError("Contact t_stop must exceed t_start")
+
+
 @dataclass
 class PenaltyContact:
     """One physical penalty interface in working units.
@@ -157,6 +187,7 @@ class PenaltyContact:
     gap_max_secondary: float = math.inf
     gap_max_main: float = math.inf
     gap_scale: float = 1.0
+    edge_contact: bool = False
 
     @property
     def requires_vertex_normals(self) -> bool:
@@ -173,41 +204,23 @@ class PenaltyContact:
         self._validate_options()
 
     def _validate_options(self) -> None:
-        if self.interface_id is not None and _check_int32_id(self.interface_id, "interface_id") <= 0:
-            raise ValueError("Contact interface_id must be positive")
-        if not isinstance(self.surface, ContactSurfaceSpec):
-            raise ValueError("PenaltyContact requires a ContactSurfaceSpec")
+        _validate_contact_options(self)
         if self.penalty_law not in ("linear", "hyperbolic_gap"):
             raise ValueError(f"Unsupported penalty_law={self.penalty_law!r}")
-        if self.friction_form not in ("viscous", "incremental"):
-            raise ValueError(f"Unsupported friction_form={self.friction_form!r}")
         if self.initial_penetration != "allow":
             raise ValueError(f"Unsupported initial_penetration={self.initial_penetration!r}")
-        for name in ("symmetric", "self_contact", "delete_segments_on_fail"):
-            if not isinstance(getattr(self, name), bool):
-                raise ValueError(f"Contact {name} must be a boolean")
         allowed = ("offset_surface_linear", "interpolated_gap_linear") if self.symmetric else ("reference_gap",)
         if not isinstance(self.formulation, str) or self.formulation not in allowed:
             raise ValueError(f"Unsupported contact formulation={self.formulation!r} for symmetric={self.symmetric}")
-        if self.secondary_surface is not None and not isinstance(self.secondary_surface, ContactSurfaceSpec):
-            raise ValueError("secondary_surface requires a ContactSurfaceSpec")
+        if self.edge_contact:
+            raise ValueError("PenaltyContact does not support active edge_contact. Use standalone EdgeContact.")
         if _check_int32_id(self.stiffness_mode, "stiffness_mode") not in range(6):
             raise ValueError("Unsupported contact stiffness_mode")
-        unbounded = ("t_stop", "stiffness_max", "gap_max_secondary", "gap_max_main")
-        for name in ("gap_min", "stiffness_scale", "stiffness", "friction_coeff",
-                     "vis_n", "vis_t", "t_start", "stiffness_min", "gap_scale", *unbounded):
+        for name in ("gap_scale", "gap_max_secondary", "gap_max_main"):
             value = getattr(self, name)
-            if name == "stiffness" and value is None:
-                continue
             if (isinstance(value, bool) or not isinstance(value, Real)
-                    or not 0 <= value or (name not in unbounded and not math.isfinite(value))):
+                    or not 0 <= value or (name == "gap_scale" and not math.isfinite(value))):
                 raise ValueError(f"Invalid contact {name}={value!r}")
-        if self.stiffness_scale == 0 or self.stiffness == 0:
-            raise ValueError("Contact stiffness and stiffness_scale must be positive")
-        if self.stiffness is not None and self.stiffness_scale != 1.0:
-            raise ValueError("Contact stiffness and stiffness_scale cannot both be specified")
-        if self.t_stop <= self.t_start:
-            raise ValueError("Contact t_stop must exceed t_start")
         if self.symmetric:
             if self.penalty_law != "linear" or self.gap_min or self.friction_form != "viscous":
                 raise ValueError("Symmetric contact requires linear penalty, geometric gap and constant friction")
@@ -345,7 +358,7 @@ def _boundary_faces(faces: np.ndarray) -> np.ndarray:
 
 
 def _explicit_faces(
-    faces: np.ndarray, segments: np.ndarray, contact: PenaltyContact | None, *, all_parents: bool,
+    faces: np.ndarray, segments: np.ndarray, contact: PenaltyContact | EdgeContact | None, *, all_parents: bool,
 ) -> np.ndarray:
     """Join by unordered vertices, retaining all parents for overlap validation."""
     result = np.full((len(segments), 7), -1, dtype=np.int32)
@@ -356,7 +369,7 @@ def _explicit_faces(
     _, inverse = np.unique(keys, return_inverse=True, axis=0)
     owner_keys, requested = np.split(inverse.ravel(), [len(faces)])
     count = np.bincount(owner_keys, minlength=len(keys))
-    if contact is not None and (contact.self_contact or contact.symmetric):
+    if contact is not None and (contact.self_contact or contact.symmetric or contact.edge_contact):
         if np.any(count[requested] > 1):
             raise ValueError("Ambiguous parent for explicit self-contact segment or symmetric segment")
         # Equal vertex sets alone admit a crossed quad. Rotation or reversal
@@ -409,7 +422,7 @@ def _single_owners(faces: np.ndarray, stiffness: np.ndarray, contact: PenaltyCon
 
 
 def _select_faces(
-    blocks: Sequence[ElementBlock], spec: ContactSurfaceSpec, contact: PenaltyContact | None,
+    blocks: Sequence[ElementBlock], spec: ContactSurfaceSpec, contact: PenaltyContact | EdgeContact | None,
     *, all_parents: bool = False, incident: np.ndarray | None = None, nodes: np.ndarray | None = None,
 ) -> np.ndarray:
     # Four vertices, block index, local element index and shell flag.
@@ -418,6 +431,9 @@ def _select_faces(
         prop = next(iter(block.properties.values()))
         topology = prop.contact_surface_topology(block.elem_type)
         if not topology:
+            if (contact is not None and contact.edge_contact and spec.part_ids is not None
+                    and np.isin(block.part_ids, spec.part_ids).any()):
+                raise ValueError("Edge contact requires shell parts")
             continue
         shell = len(topology) == 1
         if incident is not None:
@@ -459,7 +475,9 @@ def _select_faces(
         faces = _boundary_faces(faces)
     if not len(faces) and incident is None:
         raise ValueError("Contact surface has no segments")
-    if contact is not None and contact.symmetric and len(faces):
+    if contact is not None and contact.edge_contact and np.any(faces[:, 6] != 1):
+        raise ValueError("Edge contact requires shell parents on both sides")
+    if contact is not None and (contact.symmetric or contact.edge_contact) and len(faces):
         if spec.include_interior:
             raise ValueError("Symmetric contact requires exterior faces, not /ALL")
         if np.any(faces[:, 6] < 0):
@@ -509,7 +527,7 @@ def _face_geometry(
 
 def extract_surface(
     model: Model, spec: ContactSurfaceSpec, *, blocks: Sequence[ElementBlock] | None = None,
-    contact: PenaltyContact | None = None, coordinates: np.ndarray | None = None,
+    contact: PenaltyContact | EdgeContact | None = None, coordinates: np.ndarray | None = None,
 ) -> ExtractedSurface:
     """Extract reference geometry and optionally resolve a contact's gap and stiffness.
 
@@ -528,7 +546,7 @@ def extract_surface(
 
 def _geometry(
     model: Model, blocks: Sequence[ElementBlock], spec: ContactSurfaceSpec,
-    contact: PenaltyContact | None, faces: np.ndarray, nodes: np.ndarray,
+    contact: PenaltyContact | EdgeContact | None, faces: np.ndarray, nodes: np.ndarray,
 ) -> ExtractedSurface:
     conn = faces[:, :4].copy()
     parent_block, parent_local = faces[:, 4].copy(), faces[:, 5].copy()
@@ -585,16 +603,16 @@ def _geometry(
             if automatic:
                 material = block.materials[part.material_id]
                 raw = prop.contact_segment_stiffness(material, area[subset], volume[indices])
-                # TYPE7 halves automatic stiffness here. For TYPE24/25 the
+                # TYPE7 halves automatic stiffness here. For TYPE11/24/25 the
                 # engine halves only after combining both *raw* stiffnesses.
-                factor = 1.0 if contact.symmetric else 0.5
+                factor = 1.0 if contact.symmetric or contact.edge_contact else 0.5
                 stiffness[subset] = factor * contact.stiffness_scale * raw
     if contact is not None:
         if not automatic:
             stiffness.fill(contact.stiffness)
         if not np.all(np.isfinite(stiffness) & (stiffness > 0)):
             raise ValueError("Contact segment stiffness must be positive and finite")
-        if contact.symmetric:
+        if contact.symmetric or contact.edge_contact:
             gap[:] = thickness
             return ExtractedSurface(conn, parent_block, parent_local, area, thickness, stiffness, gap, depth)
         if spec.segments is None and (spec.include_interior or np.any(thickness)):

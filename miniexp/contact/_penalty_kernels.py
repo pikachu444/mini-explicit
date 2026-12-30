@@ -14,7 +14,7 @@ import numpy as np
 import warp as wp
 
 from miniexp.contact._projection import get_projection, packing_tilt, projection_error
-from miniexp.contact._status import report_contact_error
+from miniexp.contact._status import contact_status, report_contact_error
 from miniexp.contact._surface_kernels import FLOAT32_CUTOFF, clear_friction_slot, incident
 from miniexp.precision import Precision
 
@@ -486,6 +486,8 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
             if sweep_only:
                 # Approaching pairs outside the gap only contribute to the
                 # stability budget for the first active half-kick.
+                if contact_status(status_buf) >= 5:
+                    continue
                 wp.atomic_add(nodal_kc, n, kc)
                 for a in range(4):
                     if ids[a] >= 0:
@@ -534,6 +536,8 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
             if (fn != D(0.0) and V(force) == V()) or (not (ft == wp.vec3d()) and V(ft) == V()):
                 report_contact_error(status_buf, 7)
                 return
+            if contact_status(status_buf) >= 5:
+                continue
             accumulate(n, D(1.0), force, ft, k, kc, f_normal, f_tangent, nodal_k, nodal_kc,
                        phases, prior_n, prior_t)
             for a in range(4):

@@ -21,7 +21,8 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /MAT/LAW36 or /MAT/PLAS_TAB (single curve), /MAT/LAW44 or /MAT/COWPER, /FAIL/JOHNSON,
 /GRNOD/NODE, /GRNOD/PART, /GRNOD/SURF, /ADMAS/0, /INIVEL, /INIVEL/TRA, /BCS, /RWALL/PLANE,
 /SURF/PART (also /EXT and TYPE7-only /ALL), /SURF/SEG, /SURF/GRSHEL, /GRSHEL/SHEL,
-/INTER/TYPE7 and the linear surface subset of /INTER/TYPE24 and /INTER/TYPE25.
+/INTER/TYPE7, /LINE/EDGE with standalone /INTER/TYPE11, and linear surface
+contact /INTER/TYPE24 and /INTER/TYPE25 with inactive Iedge (0 or 1000).
 Engine: /RUN/name[/number], /ANIM/DT, /TFILE, /DT, /PRINT[/integer], /END.
 """
 

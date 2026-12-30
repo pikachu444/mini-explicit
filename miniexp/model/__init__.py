@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from miniexp.model.contact import ContactSurfaceSpec, ExtractedSurface, PenaltyContact, extract_surface
+from miniexp.model.edge_contact import EdgeContact, ExtractedEdges, resolve_edges
 from miniexp.model.core import Model
 from miniexp.model.entities import (
     BoundaryCondition,
@@ -77,12 +78,14 @@ __all__ = [
     "CowperSymondsMaterial",
     "Curve",
     "ELEM_NODE_COUNTS",
+    "EdgeContact",
     "ElasticMaterial",
     "ElementBlock",
     "ElementMesh",
     "EnergyHistory",
     "EnergyRecord",
     "ExtractedSurface",
+    "ExtractedEdges",
     "FAILURE_STATE_COLS",
     "FailureModel",
     "HillMaterial",
@@ -122,5 +125,6 @@ __all__ = [
     "_validate_node_indices",
     "estimate_material_table_bytes",
     "extract_surface",
+    "resolve_edges",
     "resolve_state_cols",
 ]

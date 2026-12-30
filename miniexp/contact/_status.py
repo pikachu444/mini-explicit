@@ -6,6 +6,19 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
+STATUS_CONTACT_EDGE = 11
+
+
+@wp.func
+def free_orphan(mass: wp.float64, mask: int):
+    return mass <= wp.float64(0.0) and (mask & 7) != 7
+
+
+@wp.func
+def contact_status(status: wp.array(dtype=wp.int32)):
+    # Other rows may be raising the contact priority during this traversal.
+    return wp.atomic_add(status, 0, 0)
+
 
 @wp.func
 def report_contact_error(status: wp.array(dtype=wp.int32), code: int):

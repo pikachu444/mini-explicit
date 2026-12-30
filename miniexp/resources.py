@@ -23,13 +23,16 @@ import ctypes
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 import warnings
 
 import numpy as np
 
 from miniexp.model.core import Model
 from miniexp.model.entities import ElementBlock
+
+if TYPE_CHECKING:
+    from miniexp.model.edge_contact import EdgeContact
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
 _DATACENTER_GPU_TOKENS = ("a100", "h100", "h200", "v100", "p100", "b100", "b200", "gh200", "tesla")
@@ -112,6 +115,40 @@ def _default_block_bytes(block: ElementBlock, precision_name: str) -> int:
     return block.estimate_block_bytes(fsize)
 
 
+def _bvh_bytes(n: int) -> tuple[int, int]:
+    """Warp 1.20.1 native/bvh.cu and bvh.h, leaf_size=1, excluding input boxes."""
+    # Each node has two packed halves, parent and refit count (CPU omits
+    # the count). Add primitive indices, root and the 64-bit descriptor.
+    nodes = 2 * n - 1
+    resident = nodes * 40 + n * 4 + 4 + 112
+    # LBVH indices, keys, deltas, three range/count arrays and three vec3s.
+    # Device-specific radix sort workspace still needs headroom.
+    return resident, 28 * n + 12 * nodes + 36
+
+
+def _edge_bytes(
+    model: Model, spec: EdgeContact, blocks: Sequence[ElementBlock],
+    coordinates: np.ndarray, fsize: int,
+) -> tuple[int, int]:
+    """One physical edge table and search tree, shared across both sides."""
+    from miniexp.model.edge_contact import EDGE_HISTORY_SLOTS, resolve_edges, uses_edge_history
+
+    data = resolve_edges(model, spec, blocks, coordinates)
+    n, links, nodes = len(data.conn), len(data.parent_indices), model.num_nodes
+    total, scratch = _bvh_bytes(n)
+    # Endpoints, side, activity, cutoff, half gap, stiffness and float3 boxes.
+    total += n * (8 + 3 * 4 + 2 * fsize + 24)
+    total += 2 * 8 + 2 * 4  # potential, minimum distance, removal count and index
+    if spec.delete_segments_on_fail:
+        total += 8 * (n + 1) + 4 * links  # edge -> parents
+        total += 4 * sum(len(block.conn) for block in blocks)
+    if uses_edge_history(spec):
+        total += n * EDGE_HISTORY_SLOTS * (4 + 3 * fsize)  # opposite edge and traction per slot
+    if fsize == 4:
+        scratch = max(scratch, 24 * nodes + 8 * n)  # original coordinates and gaps
+    return total, scratch
+
+
 def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> tuple[int, int]:
     """Resident contact storage, using CUDA's larger tree for either device."""
     from miniexp.model.contact import resolve_contact_directions
@@ -129,7 +166,12 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     # coexist, but only one is rebuilt or checked for packing loss at a time.
     total += 8 * sum(spec.symmetric for spec in model.contacts)
     coordinates = model.nodes
-    directions = (direction for spec in model.contacts
+    for spec in model.contacts:
+        if spec.edge_contact:
+            resident, temporary = _edge_bytes(model, spec, blocks, coordinates, fsize)
+            total += resident
+            scratch = max(scratch, temporary)
+    directions = (direction for spec in model.contacts if not spec.edge_contact
                   for direction in resolve_contact_directions(model, spec, blocks, coordinates))
     for direction in directions:
         spec, data = direction.spec, direction.main
@@ -166,13 +208,9 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
             total += 8 * int((data.parent_block >= 0).sum())
             if not spec.symmetric or (not spec.self_contact and spec.secondary_surface is None):
                 total += len(spec.slave_nodes) * 4  # initial incident element counts
-        # Warp 1.20.1 native/bvh.cu and bvh.h, leaf_size=1. Each tree node
-        # has two packed halves, parent and refit count (CPU omits the count).
-        # Add primitive indices, root and the 64-bit BVH descriptor.
-        total += (2 * n - 1) * 40 + n * 4 + 4 + 112
-        # Native LBVH rebuild buffers are live together, one interface at a
-        # time. Device-specific radix sort workspace still needs headroom.
-        scratch = max(scratch, 28 * n + 12 * (2 * n - 1) + 36)
+        resident, temporary = _bvh_bytes(n)
+        total += resident
+        scratch = max(scratch, temporary)
         total += len(spec.slave_nodes) * 4
         if not spec.symmetric:
             total += 8  # singular cutoff count and representative index

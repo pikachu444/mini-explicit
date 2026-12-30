@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M10.5a)
+## 지원 범위 및 한계 (M0–M10.5b)
 
 - [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -100,7 +100,9 @@ $env:MINIEXP_PRECISION="float32"
 - [x] **M9** — 단방향 절점-면 페널티 접촉과 쿨롱 마찰, `/INTER/TYPE7`
 - [ ] **M10** — 쉘 자기 접촉, 곡선 스트립 준정적 좌굴·제하, 사각 튜브 축압괴. 기준 튜브는 전체 반력 곡선 15% 이내이며 별도 선형 경화 조건은 검증 보류입니다.
 - **M10.5a** — TYPE24·25 선형 면 접촉과 솔리드 외피·부모 제외. [검증 범위와 한계](docs/verification.md)를 확인하세요.
-- [ ] **M10.5b·M11** — 모서리 접촉과 결합 구속
+- **M10.5b** — `/LINE/EDGE`와 `/INTER/TYPE11`을 이용한 쉘 모서리 접촉 및 `Idel=2` 삭제
+- [ ] **M10.5c** — TYPE25 면 접촉과 모서리 접촉의 결합
+- [ ] **M11** — 결합 구속
 
 ### M9 절점-면 접촉
 
@@ -165,9 +167,35 @@ model.add_contact(PenaltyContact(
 - 단일 면의 자기 접촉은 `secondary_surface`를 빼고 `self_contact=True`로 지정합니다. 절점 그룹을 한 방향으로만 접촉시키려면 `secondary_surface` 대신 `slave_nodes`를 줍니다.
 - `/INTER/TYPE24`와 `/INTER/TYPE25`에서 `/SURF/PART/EXT`는 선택한 솔리드의 외피를 추출합니다. `/SURF/SEG`는 입력한 둘레 순서를 유지하므로 솔리드 면의 법선이 바깥쪽을 향해야 합니다. 쉘은 양면 중 한쪽만 사용합니다.
 - `Istf=0,2,3,4,5`의 자동 배율은 양수입니다. 대칭 접촉의 `Istf=1`은 음수 `Stfac`의 크기를 배율로 씁니다. 양수 또는 생략한 배율은 거부합니다. TYPE7의 절대 강성 입력과 구별하세요.
-- 솔리드 주면과 쉘 종속 절점을 함께 쓸 수 있습니다. 한 표면 안에서 솔리드와 쉘을 섞거나, 서로 일부만 겹치는 두 표면을 지정할 수 없습니다. 접촉 절점에 연결된 1차원 요소나 선택에서 빠진 쉘이 있으면 입력을 거부합니다. 내부 면 노출, 모서리끼리의 접촉, `/INTER/TYPE2`는 지원하지 않습니다. `Idel=2`는 부모가 하나인 쉘에만 적용합니다.
+- 솔리드 주면과 쉘 종속 절점을 함께 쓸 수 있습니다. 한 표면 안에서 솔리드와 쉘을 섞거나, 서로 일부만 겹치는 두 표면을 지정할 수 없습니다. 접촉 절점에 연결된 1차원 요소나 선택에서 빠진 쉘이 있으면 입력을 거부합니다. 솔리드 내부 면 노출과 `/INTER/TYPE2`는 지원하지 않습니다. `Idel=2`는 부모가 하나인 쉘 면에만 적용합니다.
 
 [충돌과 접힘 예제](examples/m105a_contact.py) · [등분포 압축](examples/m105a_patch.py) · [Hertz 선접촉](examples/m105a_hertz.py) · [측정값과 네이티브 비교](docs/verification.md)
+
+### M10.5b 쉘 모서리 접촉
+
+두 플랜지의 끝단이 서로 교차하면 끝점이 상대 면에 닿기 전에 두 모서리의 중간이 먼저 만날 수 있습니다. 이때 모서리끼리만 접촉시키려면 `/INTER/TYPE11`을 사용합니다. 다음 예는 작업 단위가 kg·m·s인 모델에서 두 쉘 파트 사이의 접촉 간격을 1 mm로 지정합니다.
+
+```python
+from miniexp import ContactSurfaceSpec, EdgeContact
+
+model.add_contact(EdgeContact(
+    surface=ContactSurfaceSpec(part_ids=[2]),
+    secondary_surface=ContactSurfaceSpec(part_ids=[1]),
+    gap_min=0.001, friction_coeff=0.2, friction_form="incremental",
+    delete_segments_on_fail=True,
+))
+```
+
+- Radioss에서는 `/LINE/EDGE`의 제목 다음에 쉘 표면 번호를 나열하고 `/INTER/TYPE11`에 종속선과 주선 번호를 순서대로 지정합니다. 한 선에는 쉘 파트(`/SURF/PART`, `/SURF/PART/EXT`), 쉘 그룹(`/SURF/GRSHEL`), 명시적 면(`/SURF/SEG`) 중 한 방식만 사용합니다. 명시적 면은 부모 쉘이 하나여야 하고 그 둘레를 따라야 합니다. 선택한 표면을 합친 뒤 자유 경계만 추출합니다.
+- 종속선 번호는 필수입니다. 주선 번호가 0이거나 종속선과 같으면 자기 접촉입니다. Python에서는 `secondary_surface`를 생략하고 `self_contact=True`를 지정합니다.
+- TYPE11은 일정 간격(`Igap=0/1000`)을 사용합니다. `GAPmin=0`이면 양쪽 쉘의 두께와 최소 모서리 길이로 간격을 구합니다. `Istf=0/5`의 `Stfac`는 무차원 배율이고 `Istf=1`에서는 모서리 하나의 강성입니다. `Iform=0/1`은 점성 마찰, `Iform=2`는 증분 마찰입니다. `Irem_gap=0/1`에서는 끝점을 공유하는 쌍을 제외하고, `Inacti=0/1000`에서는 초기 겹침을 유지합니다.
+- 끝점을 공유하지 않는 모서리 쌍마다 독립적으로 힘을 계산합니다. 자기 접촉에서도 같은 쌍의 힘은 한 번만 더합니다. 증분 마찰 이력은 종속 모서리당 네 쌍까지 저장합니다.
+- `Idel=2`이면 모서리를 공유하는 부모 요소가 하나라도 삭제된 모서리와 그 모서리를 가리키는 마찰 이력을 제거합니다. 처음에 선에 속하지 않았던 내부 모서리는 새로 추가하지 않습니다.
+- 특이점 또는 `dtmin` 조건에 걸리면 종속 모서리를 영구 제거합니다. 두 모서리가 모두 종속측이 될 수 있으면 절점 번호에 따라 결과가 달라지지 않도록 둘 다 제거합니다. 실행 중 모서리가 붕괴하거나 접촉 법선을 정할 수 없으면 해석을 중단합니다.
+- TYPE24·25는 면 접촉만 지원합니다. `Iedge=0/1000` 외의 값과 `PenaltyContact(edge_contact=True)`는 `ValueError`로 거부합니다. 세 건의 독립 검토에서 끝점에 따라 반력을 전환하는 방법과 거리·간격의 비로 힘을 섞는 방법 모두 에너지 일관성을 보장하지 못한다는 결론이 나왔습니다. 이에 따라 [TYPE25 결합은 M10.5c로 미뤘습니다](docs/known_issues.md).
+- TYPE19와 솔리드 모서리 선택은 지원하지 않습니다. 한 선에 선택한 쉘 세 개 이상이 같은 모서리를 공유해도 입력을 거부합니다.
+
+[교차 충돌·플랜지·마찰 예제](examples/m105b_edge_contact.py) · [이론 매뉴얼 §17](docs/theory.md) · [시험 결과와 적용 범위](docs/verification.md)
 
 ### M8 트러스·보·스프링 입력
 

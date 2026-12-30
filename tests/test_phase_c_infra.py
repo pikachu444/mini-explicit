@@ -14,6 +14,7 @@ import inspect
 from itertools import product
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from textwrap import dedent
@@ -40,6 +41,7 @@ from miniexp import (
 from miniexp.elements import get_element_handler
 from miniexp.model import Material
 from miniexp.io.rad import load_rad
+from miniexp.io.rad.starter import STARTER_PARSERS
 from miniexp.io.units import resolve_unit_scale
 from miniexp.resources import DeviceMemoryInfo, HostMemoryInfo, is_consumer_fp64_gpu
 
@@ -92,7 +94,9 @@ def _import_edges(tree: ast.Module, package: str) -> Iterator[tuple[ast.AST, str
             module = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
             for alias in node.names:
                 yield node, f"{module}.{alias.name}"
-        elif isinstance(node, ast.Call) and refs.key(node.func) in loaders:
+        elif isinstance(node, ast.Call) and any(
+            refs.key(target) in loaders for target in refs.direct_targets(node.func)
+        ):
             target = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg == "name"), None
             )
@@ -144,15 +148,6 @@ def _referenced_name(node: ast.AST, constants: dict[ast.Name, str] | None = None
     return None
 
 
-def _bindings(target: ast.expr, value: ast.expr) -> Iterator[tuple[ast.Name, ast.expr]]:
-    if isinstance(target, ast.Name):
-        yield target, value
-    elif (isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List))
-          and len(target.elts) == len(value.elts)):
-        for left, right in zip(target.elts, value.elts, strict=True):
-            yield from _bindings(left, right)
-
-
 def _string_values(
     node: ast.expr | None, strings: dict[ast.Name, str],
     refs: _References | None = None, seen: frozenset[_Symbol] = frozenset(),
@@ -160,6 +155,19 @@ def _string_values(
     """Fold literal expressions, optionally checking every possible loop binding."""
     def parts(expr: ast.expr) -> Iterator[str]:
         return _string_values(expr, strings, refs, seen)
+
+    def integers(expr: ast.expr) -> Iterator[int]:
+        # Resolve only literal integer bindings, and only in formatting positions.
+        for origin in refs.origins(expr, seen) if refs is not None else (expr,):
+            if isinstance(origin, ast.Constant) and type(origin.value) is int:
+                yield origin.value
+
+    def decimal(expr: ast.expr, spec: str | None) -> Iterator[str]:
+        # Restrict widths and fields before formatting. Never evaluate a
+        # template's attribute lookups or allocate an arbitrary padding.
+        if spec is not None and re.fullmatch(r"0?[0-9]{0,2}d?", spec):
+            for number in integers(expr):
+                yield format(number, spec)
 
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         yield node.value
@@ -172,19 +180,39 @@ def _string_values(
     elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         for left, right in product(parts(node.left), parts(node.right)):
             yield left + right
-    elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)
-          and isinstance(node.right, ast.Constant) and type(node.right.value) is int):
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
         for template in parts(node.left):
-            if template.count("%") == 1 and "%d" in template:
-                yield template % node.right.value
+            value = node.right
+            # A trailing card ID may be dynamic. Fold only the keyword.
+            if (refs is not None and isinstance(value, ast.Tuple) and len(value.elts) == 2
+                    and re.search(r"/%0?[0-9]{0,2}[diu]$", template)):
+                template = template.rsplit("/", 1)[0]
+                value = value.elts[0]
+            if re.fullmatch(r"[^%]*%0?[0-9]{0,2}[diu][^%]*", template):
+                for number in integers(value):
+                    yield template % number
     elif isinstance(node, ast.JoinedStr):
         for combination in product(*(parts(part) for part in node.values)):
             yield "".join(combination)
-    elif isinstance(node, ast.FormattedValue) and node.conversion == -1 and node.format_spec is None:
-        if isinstance(node.value, ast.Constant) and type(node.value.value) is int:
-            yield str(node.value.value)
-        else:
+        if (refs is not None and len(node.values) >= 2 and isinstance(node.values[-1], ast.FormattedValue)
+                and isinstance(node.values[-2], ast.Constant) and node.values[-2].value.endswith("/")):
+            yield from parts(ast.JoinedStr(values=node.values[:-1]))
+    elif isinstance(node, ast.FormattedValue):
+        spec = "" if node.format_spec is None else _string_value(node.format_spec, strings)
+        if node.conversion == -1 or (not spec and node.conversion in (ord("s"), ord("r"), ord("a"))):
+            yield from decimal(node.value, spec)
+        if spec == "" and node.conversion in (-1, ord("s")):
             yield from parts(node.value)
+    elif isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+        if isinstance(node.func, ast.Name) and refs is not None and refs.key(node.func) == "str":
+            yield from decimal(node.args[0], "")
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            for template in parts(node.func.value):
+                field = re.fullmatch(r"([^{}]*)\{0?(?::([^{}]*))?\}([^{}]*)", template)
+                if field:
+                    prefix, spec, suffix = field.groups()
+                    for value in decimal(node.args[0], spec or ""):
+                        yield prefix + value + suffix
 
 
 def _string_value(node: ast.expr | None, strings: dict[ast.Name, str]) -> str | None:
@@ -205,6 +233,8 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
     values: dict[ast.Name, ast.expr] = {}
 
     loops: list[tuple[ast.expr, ast.expr]] = []
+    unpacking: list[tuple[ast.expr, ast.expr]] = []
+    indexed: list[tuple[ast.Subscript, ast.expr]] = []
     positions: dict[ast.Name, int] = {}
 
     def visit(node: ast.AST, parents: tuple[ast.AST, ...]) -> None:
@@ -245,7 +275,12 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
             loops.append((node.target, node.iter))
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                values.update(_bindings(target, node.value))
+                if isinstance(target, ast.Name):
+                    values[target] = node.value
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    unpacking.append((target, node.value))
+                elif isinstance(target, ast.Subscript):
+                    indexed.append((target, node.value))
         elif isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Load):
                 reads[node] = parents
@@ -266,16 +301,76 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
         symbols[node] = next(
             ((p, node.id) for p in reversed(parents) if (p, node.id) in writes), node.id
         )
+
+    def sequences(source: ast.expr, seen: frozenset[ast.expr] = frozenset()) -> Iterator[ast.List | ast.Tuple]:
+        if source in seen:
+            return
+        seen = seen | {source}
+        if isinstance(source, (ast.List, ast.Tuple)):
+            yield source
+        elif isinstance(source, ast.Name):
+            for choice in tuple(writes.get(symbols[source], ())):
+                if choice is not None:
+                    yield from sequences(choice, seen)
+        elif (isinstance(source, ast.Subscript) and isinstance(source.slice, ast.Constant)
+              and type(source.slice.value) is int):
+            i = source.slice.value
+            for base in sequences(source.value, seen):
+                if 0 <= i < len(base.elts):
+                    yield from sequences(base.elts[i], seen)
+
+    # Retain a possible indexed update at its exact position, including
+    # conditional writes. Other members keep their original provenance.
+    updates = []
+    for target, value in indexed:
+        if (isinstance(target.value, ast.Name) and isinstance(target.slice, ast.Constant)
+                and type(target.slice.value) is int):
+            i = target.slice.value
+            for base in sequences(target.value):
+                if isinstance(base, ast.List) and 0 <= i < len(base.elts):
+                    items = [*base.elts[:i], value, *base.elts[i + 1:]]
+                    updates.append((symbols[target.value], ast.List(elts=items, ctx=ast.Load())))
+    for key, value in updates:
+        writes[key].append(value)
+
+    def bindings(target: ast.expr, source: ast.expr) -> Iterator[tuple[ast.Name, ast.expr]]:
+        # Resolve the container after all lexical scopes and rebindings
+        # are known. Keep a name as-is when binding a single member.
+        if isinstance(target, ast.Name):
+            yield target, source
+            return
+        if not isinstance(target, (ast.Tuple, ast.List)):
+            return
+        if not isinstance(source, (ast.Tuple, ast.List)):
+            for choice in sequences(source):
+                yield from bindings(target, choice)
+            return
+        targets, items = target.elts, source.elts
+        for i, left in enumerate(targets):
+            if isinstance(left, ast.Starred):
+                # A star receives a list, leaving any suffix aligned to the end.
+                end = len(items) - (len(targets) - i - 1)
+                if end < i:
+                    return
+                targets = [*targets[:i], left.value, *targets[i + 1:]]
+                items = [*items[:i], ast.List(elts=items[i:end], ctx=ast.Load()), *items[end:]]
+                break
+        if len(targets) == len(items):
+            for left, right in zip(targets, items, strict=True):
+                yield from bindings(left, right)
+
     def loop_items(source: ast.expr, seen: frozenset[_Symbol] = frozenset()) -> Iterator[ast.expr]:
         if isinstance(source, ast.Name):
             key = symbols[source]
-            choices = writes.get(key, ())
-            if key not in seen and len(choices) == 1 and choices[0] is not None:
-                items = tuple(loop_items(choices[0], seen | {key}))
-                if items:
-                    yield from items
-                    return
-            yield source  # Preserve ID provenance even for an opaque iterable.
+            found = False
+            if key not in seen:
+                for choice in tuple(writes.get(key, ())):
+                    if choice is not None:
+                        for item in loop_items(choice, seen | {key}):
+                            found = True
+                            yield item
+            if not found:
+                yield source  # Preserve ID provenance even for an opaque iterable.
         elif isinstance(source, (ast.List, ast.Tuple, ast.Set)):
             yield from source.elts
         elif isinstance(source, ast.Call) and source.args and isinstance(source.func, ast.Name):
@@ -286,17 +381,21 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
                 for item in loop_items(source.args[0], seen):
                     yield ast.Tuple(elts=[ast.Constant(None), item], ctx=ast.Load())
 
-    # Resolve iterable aliases only after lexical scope and all rebindings are known.
-    # Replace each target's store in place: a synthetic second write would obscure
-    # a unique loop constant, e.g. a prefix used to construct a class name.
+    def record(target: ast.expr, source: ast.expr) -> None:
+        # Replace the original store in place before adding alternatives.
+        # A synthetic second write would obscure a unique loop constant.
+        for name, value in bindings(target, source):
+            bound = writes[symbols[name]]
+            if name in positions:
+                bound[positions.pop(name)] = value
+            else:
+                bound.append(value)
+
+    for target, source in unpacking:
+        record(target, source)
     for target, iterable in loops:
         for item in loop_items(iterable):
-            for name, value in _bindings(target, item):
-                bound = writes[symbols[name]]
-                if name in positions:
-                    bound[positions.pop(name)] = value
-                else:
-                    bound.append(value)
+            record(target, item)
     return symbols, writes
 
 
@@ -367,6 +466,42 @@ class _References:
             return self.symbols[node]
         return next((name for _, name in self.members(node)), None)
 
+    def direct_targets(self, expr: ast.expr, seen: frozenset[ast.expr] = frozenset()) -> Iterator[ast.expr]:
+        """Follow literal container lookups, conservatively retaining all choices for opaque indices."""
+        if expr in seen:
+            return
+        yield expr
+        if isinstance(expr, ast.Subscript):
+            containers = (expr.value,)
+            index = expr.slice
+        elif isinstance(expr, ast.Call) and expr.args:
+            containers = tuple(self.tables(expr.func))
+            index = expr.args[0]
+            if containers and len(expr.args) > 1:
+                yield from self.direct_targets(expr.args[1], seen | {expr})
+        else:
+            return
+        for container in containers:
+            for base in self.origins(container):
+                for table in self.direct_targets(base, seen | {expr}):
+                    yield from self._selected_targets(table, index, seen | {expr})
+
+    def _selected_targets(
+        self, table: ast.expr, index: ast.expr, seen: frozenset[ast.expr],
+    ) -> Iterator[ast.expr]:
+        if isinstance(table, (ast.List, ast.Tuple)):
+            choices = table.elts
+            if isinstance(index, ast.Constant) and type(index.value) is int:
+                choices = choices[index.value:index.value + 1]
+        elif isinstance(table, ast.Dict):
+            key = _string_value(index, self.strings)
+            choices = [value for k, value in zip(table.keys, table.values, strict=True)
+                       if key is None or _string_value(k, self.strings) in (None, key)]
+        else:
+            return
+        for value in choices:
+            yield from self.direct_targets(value, seen)
+
     def aliases(self, names: set[_Symbol], *, strings: bool = False, direct: bool = False) -> set[_Symbol]:
         """Propagate aliases by binding, so unrelated functions may reuse local names."""
         aliases = names.copy()
@@ -376,7 +511,7 @@ class _References:
         for key, value in self.assignments:
             if strings and _has_string(value):
                 aliases.add(key)
-            refs = (value,) if direct else ast.walk(value)
+            refs = self.direct_targets(value) if direct else ast.walk(value)
             bindings.append((key, {self.key(ref) for ref in refs}))
         while True:
             before = len(aliases)
@@ -446,6 +581,13 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
             name = refs.key(node.target)
         if name:
             keyed.add(name)
+    # Mutating a direct alias also mutates its source table.
+    while True:
+        sources = {refs.symbols[value] for name, value in refs.assignments
+                   if name in keyed and isinstance(value, ast.Name)}
+        if sources <= keyed:
+            break
+        keyed.update(sources)
     maps = refs.aliases(keyed)
 
     def dispatch(table: ast.expr, key: ast.expr) -> bool:
@@ -533,6 +675,7 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     'mapping = dict(none=fn)\nmapping.get(block.failure_type)',
     'make = dict\ntable = make(law01_elastic=cb)\ntable.get(mat.law_type)',
     'table = {}\ntable["none"] = cb\ntable.get(block.failure_type)',
+    'table = {}\nput = table\nput["none"] = fn\ntable[block.failure_type]()',
     'table = {}\ntable.update(none=cb)\ntable.get(block.failure_type)',
     'table = {}\ntable |= {"none": cb}\ntable[block.failure_type]',
     'key = "none"\ntable = {}\ntable[key] = cb\nlookup = table.get\nlookup(block.failure_type)',
@@ -575,6 +718,7 @@ def test_id_dispatch_mutations(source: str) -> None:
     'from operator import eq as same\ndef other(same): return same(block.fail_type, "none")',
     'def first(): tag = "none"\ndef other(tag): return block.failure_type == tag',
     'def first(): table = {"none": fn}\ndef other(table): return table.get(block.failure_type)',
+    'table = {}\ndef other(table):\n    put = table\n    put["none"] = fn\ntable[block.failure_type]()',
     'def first(): read = block.__dict__.get\ndef other(read): return read("failure_type") == "none"',
     'def first(): read = getattr\ndef other(read): return read(block, "failure_type")',
     'FIELD = "label"\nclass C:\n    FIELD = "failure_type"\n'
@@ -668,11 +812,41 @@ def test_rebound_type_checking_retains_runtime_import(source: str) -> None:
     'import importlib\nmethod = "import_module"\nload = getattr(importlib, method)\nload("miniexp.solver")',
     'import importlib\ntarget = "math"\ntarget = "miniexp.solver"\nimportlib.import_module(target)',
     'import importlib\ntarget = "math"\ntarget = choose()\nimportlib.import_module(target)',
+    'import importlib as loader\nload = [loader.import_module][0]\nload("miniexp.solver")',
+    'import importlib as loader\nloaders = [loader.import_module]\n(load,) = loaders\nload("miniexp.solver")',
+    'import importlib\nloaders = [importlib.import_module, log]\n(load, *rest) = loaders\nload("miniexp.solver")',
+    'loaders = (log, __import__)\n*rest, load = loaders\nload("miniexp.solver")',
+    'loaders = [[__import__, print]]\nload, *rest = loaders[0]\nload("miniexp.solver")',
+    'loaders = [print]\nloaders[0] = __import__\nload, *rest = loaders\nload("miniexp.solver")',
+    'first, *rest, last = [log, __import__, log]\nrest[0]("miniexp.solver")',
+    'items = (log,)\nif enabled: items = (__import__,)\nalias = items\n(load,) = alias\nload("miniexp.solver")',
+    'items = [__import__]\nif quiet: items = [log]\nfor load in items: load("miniexp.solver")',
+    'items = (__import__, log)\nalias = items\n[load, other] = alias\nload("miniexp.solver")',
+    'from importlib import import_module as load\nitems = (load,)\nitems[0]("miniexp.solver")',
+    'items = {"load": __import__}\nload = items[key]\nload("miniexp.solver")',
+    'items = {"load": __import__}\nitems.get("load")("miniexp.solver")',
+    'items = ([__import__],)\nitems[0][0]("miniexp.solver")',
     '__import__("miniexp.solver")',
 ])
 def test_dynamic_internal_import_mutations(source: str) -> None:
     with pytest.raises(AssertionError, match="dynamic import"):
         _imports_in_tree(ast.parse(source), "miniexp.contact", runtime_only=False)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    'items = [log, __import__]\necho, *rest = items\necho("miniexp.solver")',
+    'items = [[__import__], [print]]\nload, *rest = items[1]\nload("miniexp.solver")',
+    'items = [print, print]\nitems[1] = __import__\nload, *rest = items\nload("miniexp.solver")',
+    'items = [print]\ndef other(items): items[0] = __import__\nload, *rest = items\nload("miniexp.solver")',
+    'items = [__import__, log]\n*rest, echo = items\necho("miniexp.solver")',
+    'first, *rest, last = [__import__, log, __import__]\nrest[0]("miniexp.solver")',
+    'items = (log, __import__)\nif enabled: items = (echo,)\nload, *rest = items\nload("miniexp.solver")',
+    'items = [__import__]\ndef other(items):\n    load, *rest = items\n    load("miniexp.solver")',
+    'def first(): items = [__import__]\ndef other():\n    items = [log]\n    (load,) = items\n    load("miniexp.solver")',
+])
+def test_dynamic_import_preserves_member_and_scope(source: str) -> None:
+    assert not _imports_in_tree(ast.parse(source), "miniexp.contact", runtime_only=False)
 
 
 @pytest.mark.host
@@ -684,13 +858,17 @@ def test_dynamic_external_import_still_visible_to_layer_checks() -> None:
         'def other(load): return load("miniexp.solver")'
     )
     assert _imports_in_tree(tree, "miniexp.model", runtime_only=True) == ["importlib"]
+    tree = ast.parse('import importlib\nitems = [importlib.import_module, log]\nitems[1]("miniexp.solver")')
+    assert _imports_in_tree(tree, "miniexp.model", runtime_only=True) == ["importlib"]
+    tree = ast.parse('items = [__import__, log]\n(load, echo) = items\necho("miniexp.solver")\nload("warp")')
+    assert _imports_in_tree(tree, "miniexp.model", runtime_only=True) == ["warp"]
 
 
 # OpenCourant hm_cfg_files/config/CFG/radioss2026/INTER/inter_type{7,25}.cfg,
 # radioss2023/INTER/inter_type24.cfg and starter/source/interfaces/int07/hm_read_inter_type07.F
 # use both public card names and older reader aliases for the same switches.
 _CONTACT_FLAGS = {
-    "type7", "type24", "type25",
+    "type2", "type7", "type11", "type24", "type25", "idel11", "line_ids", "line_idm",
     "istf", "type7_istf", "ithe", "i_th", "igap", "iedge", "multimp", "ibag",
     "idel", "idel7", "icurv", "iadm", "itied", "ists", "irem_gap", "irem_i2",
     "ikrem", "icog", "ibc", "deactivate_x_bc", "deactivate_y_bc", "deactivate_z_bc",
@@ -713,7 +891,11 @@ def _check_contact_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -
         names = (_string_values(node, refs.strings, refs)
                  if isinstance(node, ast.expr) and name is None else (name,))
         for candidate in names:
-            if candidate and candidate.lower() in _CONTACT_FLAGS:
+            if not candidate:
+                continue
+            # Starter dispatch omits the leading slash and the optional card ID.
+            key = candidate.strip().strip("/").lower()
+            if key in _CONTACT_FLAGS or re.fullmatch(r"(?:(?:inter/)?type[0-9]+|line/edge)(?:/[0-9]+)?", key):
                 raise AssertionError(f"{path}:{node.lineno} Radioss flag {candidate}")
 
 
@@ -721,6 +903,40 @@ def _check_contact_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -
 def test_contact_ir_format_neutral() -> None:
     for path in _shared_layer_paths():
         _check_contact_ir(_without_docstrings(path), path)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("keyword", sorted(
+    {key for key in STARTER_PARSERS if key.startswith(("INTER/", "LINE/"))} | {"INTER/TYPE2"}
+))
+def test_contact_ir_keyword_mutations(keyword: str) -> None:
+    for spelling in (keyword, f"/{keyword}", f"/{keyword.lower()}/17"):
+        with pytest.raises(AssertionError, match="Radioss flag"):
+            _check_contact_ir(ast.parse(f"if spec.formulation == {spelling!r}: pass"))
+
+
+@pytest.mark.host
+def test_contact_ir_excludes_keyword_docstrings(tmp_path: Path) -> None:
+    path = tmp_path / "contact.py"
+    path.write_text(
+        '"/INTER/TYPE11"\nclass C:\n    "TYPE19"\ndef resolve():\n    "/LINE/EDGE"\n    return "edge"\n',
+        encoding="utf-8",
+    )
+    _check_contact_ir(_without_docstrings(path), path)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("expr", [
+    'f"/INTER/TYPE{i:02d}"', '"/INTER/TYPE{}".format(i)', '"/INTER/TYPE{0:02d}".format(i)',
+    '"/INTER/TYPE" + str(i)', '"/INTER/TYPE%02d" % i',
+    '"/INTER/TYPE%02d/%d" % (i, 42)', 'f"/INTER/TYPE{i:02d}/{iid}"',
+])
+def test_contact_ir_decimal_formats(expr: str) -> None:
+    source = f"for i in (7, 11): key = {expr}"
+    with pytest.raises(AssertionError, match="Radioss flag"):
+        _check_contact_ir(ast.parse(source))
+    _check_contact_ir(ast.parse(source.replace("/INTER/TYPE", "panel")))
+    _check_contact_ir(ast.parse(f"def label(i): return {expr}"))
 
 
 @pytest.mark.host
@@ -733,6 +949,17 @@ def test_contact_ir_format_neutral() -> None:
     'prefix = "i"\nspec.__dict__[f"{prefix}shape"]',
     'for prefix in ["Ip"]:\n    getattr(spec, prefix + "stif")',
     'if spec.formulation == "type7": pass',
+    'if spec.formulation == "type11": pass',
+    'if spec.formulation == "type2": pass',
+    'if spec.formulation == "TYPE19": pass',
+    'if spec.formulation == "TYPE2": pass',
+    'for i in (11, 25): keyword = f"/INTER/TYPE{i}"',
+    'for i in (11, 25): keyword = f"TYPE{i:d}"',
+    'for i in (11, 25): keyword = f"TYPE{i!s}"',
+    'ids = (19, 2)\nfor i in ids: keyword = "TYPE%d" % i',
+    'ids = []\nif enabled: ids = [11]\nfor i in ids: keyword = "/INTER/TYPE%02d" % i',
+    'prefix = "/INTER/"\nif kind == prefix + "TYPE19": pass',
+    "def resolve(idel11): pass",
     'offset = formulation == "TYPE24"',
     'kind = "type" + "25"',
     'kind = f"type{24}"',
@@ -757,6 +984,7 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
+        root / "model/edge_contact.py",
         root / "solver.py", root / "_solver_kernels.py", root / "_contact_orchestrator.py",
         root / "resources.py",
     ]
@@ -1235,6 +1463,7 @@ _HOST_ONLY_MODULES = {
     "miniexp/elements/spring.py",
     "miniexp/elements/_common.py",
     "miniexp/contact/penalty.py",
+    "miniexp/contact/edge.py",
     "miniexp/contact/surface.py",
     "miniexp/contact/symmetric.py",
     "miniexp/solver.py",

@@ -18,7 +18,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.contact._status import report_contact_error
+from miniexp.contact._status import contact_status, free_orphan, report_contact_error
 from miniexp.precision import Precision
 
 STATUS_LOAD_NUMERICS = 10
@@ -144,7 +144,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         i = wp.tid()
         # Combine all interfaces once, before predicting a sweep. At a window
         # boundary the split kick must wait for the accepted timestep.
-        if assemble:
+        if assemble and contact_status(status) < 5:
             force[i] = force[i] + vec3_t(normal[i] + friction[i])
         # This also runs at final synchronization, after the last work reduction.
         if i == 0 and (not wp.isfinite(energy[5]) or not wp.isfinite(energy[6])):
@@ -154,13 +154,12 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
                 or not wp.isfinite(vec3_t(prior_n[i])) or not wp.isfinite(vec3_t(prior_t[i]))):
             report_contact_error(status, 7)
             return
-        if mass[i] <= wp.float64(0.0):
-            if (bc_mask[i] & 7) != 7:
-                # A retained free orphan cannot carry the master reaction.
-                if nodal_k[i] > wp.float64(0.0):
-                    report_contact_error(status, 6)
-                force[i] = vec3_t()
-        elif nodal_kc[i][0] > wp.float64(0.0):
+        if free_orphan(mass[i], bc_mask[i]):
+            # A retained free orphan cannot carry the master reaction.
+            if nodal_k[i] > wp.float64(0.0):
+                report_contact_error(status, 6)
+            force[i] = vec3_t()
+        elif mass[i] > wp.float64(0.0) and nodal_kc[i][0] > wp.float64(0.0):
             stiffness = wp.max(nodal_k[i], nodal_kc[i][0])
             root_m = wp.sqrt(mass[i])
             root_two = wp.sqrt(wp.float64(2.0))
@@ -197,6 +196,8 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         status: wp.array(dtype=wp.int32),
     ):
         i = wp.tid()
+        if contact_status(status) >= 5:
+            return
         normal[i] = previous * prior_n[i] + following * normal[i]
         friction[i] = previous * prior_t[i] + following * friction[i]
         force[i] = force[i] + vec3_t(normal[i] + friction[i])

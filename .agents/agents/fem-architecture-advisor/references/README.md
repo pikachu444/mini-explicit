@@ -11,7 +11,7 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - `warp_perf.md` — Warp JIT cache behavior, compile-time drivers, CPU vs CUDA crossover measurements
 - `opencourant_map.md` — Exact OpenCourant Fortran ↔ `miniexp` Python module correspondence and sign conventions
 
-## Current Architectural Baseline (post-M10)
+## Architectural baseline through M10
 
 - **Milestones complete**: **M0–M10** (M9 baseline: `2,614 passed`; M10 full unfiltered run: `3,214 passed, 0 failed, 0 errors, 0 skipped`, followed by approved fast post-fix rerun: `3,012 passed` fast suite + `885 passed` targeted 8-file suite, `0 failed, 0 errors, 0 skipped`; Design & Correctness auditors both `PASS WITH NOTES` with zero P0/P1).
   - M8 introduced 1D `truss`, `beam`, and `spring` elements with polymorphic `Property` capability selection.
@@ -45,9 +45,15 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - `miniexp/contact/symmetric.py` owns the traversals and their shared elastic potential. The signed projection in `_symmetric_projection.py` distinguishes TYPE24 shell offsets from TYPE25 interpolated gaps. Solid search depth adds no physical clearance.
 - See `docs/verification.md` for measured results and open gates. Internal-face erosion, mixed element families within one contact skin, and active edge options are outside this implementation (separate homogeneous sides, such as a solid main and shell secondary, are supported).
 
-## Upcoming Milestones (M10.5b-M13)
+## M10.5b standalone shell edge contact
 
-- **M10.5b**: `/INTER/TYPE24` & `/INTER/TYPE25` edge contact (`Iedge`, free-edge updates after deletion) and `/INTER/TYPE11` as specified.
+- Use `EdgeContact` for `/INTER/TYPE11` on the original free shell perimeters selected by `/LINE/EDGE`. With `Idel=2`, the first deleted parent disables its edge permanently. A neighbor outside the selected set can be a parent. An exposed interior seam never joins the line.
+- Each nonincident pair has its own hyperbolic spring. Preserve the closest points and use the opposing edge ID for incremental friction. For doubly eligible pairs, mirror traction on both history rows and scatter force, energy and stability once. Keep activity flags binary.
+- Probe all cutoffs before assembly. Remove both members of a doubly eligible pair. See `docs/theory.md` and `docs/verification.md` for the dimensionless cutoff, differences from OpenCourant and measured results.
+
+## Upcoming Milestones (M10.5c-M13)
+
+- **M10.5c**: Resolve coupled surface and edge contact for `/INTER/TYPE25`. Reject active `Iedge` on TYPE24 and TYPE25 until supported. Endpoint switching and scalar distance blending failed the conservation and continuity review.
 - **M11**: Tied contact (`/INTER/TYPE2`, kinematic constraints, mass/inertia/BCS interactions).
 - **M12**: LS-DYNA `.k` reader (format-neutral IR & unit conversion reuse, zero Radioss leakage).
 - **M13**: Performance scaling (100k–1M elements on CPU/GPU, specialization-cache churn, precision profiling).

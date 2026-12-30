@@ -593,8 +593,130 @@ def native_blocks() -> None:
     fig.save("m105a_native")
 
 
+def _edge_histories(
+    fig: Figure, runs: list, labels: tuple[str, str, str],
+    panels: tuple[tuple[str, str, list[np.ndarray]], ...],
+) -> None:
+    """Keep each adaptive solver clock and give both panels a common time axis."""
+    styles = [(BLUE, ""), (ORANGE, "10 5"), (TEAL, "3 5")]
+    for x, label, (color, dash) in zip((432, 560, 692), labels, styles, strict=True):
+        fig.path([(x, 27), (x + 27, 27)], color, 2.6, dash)
+        fig.text(x + 34, 32, label, 13, color, bold=True)
+    ticks = _ticks(*(r.time * 1e6 for r in runs))
+    for x, (title, note, signals) in zip((64, 472), panels, strict=True):
+        curves = [(r.time, values, color, dash)
+                  for r, values, (color, dash) in zip(runs, signals, styles, strict=True)]
+        chart(fig, x, 90, 164, title, note, ticks, _ticks(*signals), curves)
+    fig.path([(24, 311), (816, 311)])
+
+
+def crossed_edges() -> None:
+    """Reconstruct distance from the deformed segments independently of the force."""
+    from examples.m105b_edge_contact import crossed
+    from test_m105b_benchmarks import trace
+
+    angles = (90, 45, 7)
+    cases = [crossed(angle) for angle in angles]
+    runs = [trace(case) for case in cases]
+    ratios = [np.maximum(0., 1. - r.distance / c.gap) for r, c in zip(runs, cases, strict=True)]
+    fig = Figure("M10.5b   교차각에 따른 쉘 모서리 충돌", 388,
+                 "세 교차각에서의 법선 반력과 두 선분의 최소 거리. 각도별 최대 간격 압축률은 아래에 표시한다.")
+    _edge_histories(fig, runs, ("90°", "45°", "7°"), (
+        ("법선 반력 (N)", "TYPE11", [r.normal for r in runs]),
+        ("선분 사이 거리 (µm)", f"간격 g = {cases[0].gap*1e6:g} µm", [r.distance*1e6 for r in runs]),
+    ))
+    fig.text(420, 335, "세 각도의 곡선이 겹칩니다. 최대 간격 압축률 p / g의 허용 한계는 30%입니다.",
+             13, MUTED, "middle")
+    for x, angle, ratio, color in zip((162, 420, 678), angles, ratios, (BLUE, ORANGE, TEAL), strict=True):
+        fig.text(x, 363, f"{angle}°     {ratio.max():.3%}", 15, color, "middle", True)
+    fig.save("m105b_crossed")
+
+
+def flange_edges() -> None:
+    from examples.m105b_edge_contact import flange
+    from test_m105b_benchmarks import trace
+
+    runs = [trace(flange(edges=False)), trace(flange()), trace(flange(delete=True))]
+    fig = Figure("M10.5b   접힌 플랜지의 모서리 충돌", 420,
+                 "접촉을 끈 경우와 TYPE11을 켠 경우의 높이 차와 반력. "
+                 "세 번째 계산에서는 탭이 파손되면서 공유 모서리의 접촉이 해제된다.")
+    _edge_histories(fig, runs, ("접촉 끔", "TYPE11", "탭 파손"), (
+        ("모서리 높이 차 (µm)", "0 아래는 교차", [r.signed_gap*1e6 for r in runs]),
+        ("법선 반력 (N)", "TYPE11", [r.normal for r in runs]),
+    ))
+    _, intact, deleted = runs
+    release = deleted.time[np.flatnonzero(deleted.active == 0)[0]] * 1e6
+    onset = intact.time[np.flatnonzero(intact.normal > 0)[0]] * 1e6
+    if not 0 < release < onset:
+        raise ValueError("Expected the tab to fail before the intact flange contacts")
+    # Enlarge the pre-impact interval to show when the shared edge disappears.
+    switch_x = 64 + 734 * release / onset
+    fig.text(64, 339, "Idel=2  ·  탭 파손 후 반력은 0 N입니다.", 14, bold=True)
+    fig.text(798, 339, f"공유 모서리 비활성화 {release:.3f} µs", 14, TEAL, "end", True)
+    fig.path([(64, 362), (switch_x, 362)], TEAL, 7)
+    fig.path([(switch_x, 362), (798, 362)], MUTED, 7)
+    fig.path([(switch_x, 352), (switch_x, 372)], INK, 2)
+    fig.text(64, 392, "0 µs  ·  모서리 활성", 13, TEAL)
+    fig.text(798, 392, f"탭 없는 플랜지의 첫 접촉 {onset:.3f} µs", 13, ORANGE, "end")
+    fig.save("m105b_flange")
+
+
+def edge_friction() -> None:
+    from examples.m105b_edge_contact import oblique
+    from test_m105b_benchmarks import trace
+
+    runs = [trace(oblique(mode)) for mode in ("none", "viscous", "incremental")]
+    fig = Figure("M10.5b   사선 충돌과 재접촉", 410,
+                 "무마찰, 점성 마찰, 증분 마찰에서 측정한 접선 반력의 크기와 누적 마찰 일의 부호를 바꾼 값.")
+    labels = ("무마찰", "점성 마찰", "증분 마찰")
+    _edge_histories(fig, runs, labels, (
+        ("접선 반력의 크기 (N)", "TYPE11", [r.friction for r in runs]),
+        ("마찰 소산량 (mJ)", "−Wₜ", [r.dissipation*1e3 for r in runs]),
+    ))
+    fig.text(64, 363, "법선 충격량 (mN·s)", 13, MUTED)
+    fig.text(64, 388, "최종 −Wₜ (mJ)", 13, MUTED)
+    for x, r, label, color in zip((320, 510, 700), runs, labels, (BLUE, ORANGE, TEAL), strict=True):
+        fig.text(x, 338, label, 13, color, "middle", True)
+        fig.text(x, 363, f"{r.impulse*1e3:.5g}", 14, INK, "middle")
+        fig.text(x, 388, f"{r.dissipation[-1]*1e3:z.5g}", 14, INK, "middle")
+    fig.save("m105b_friction")
+
+
+def native_edges(results: Path | None = None) -> None:
+    """Use a single TYPE11 impact history for the force and energy panels."""
+    from test_m105b_native import collect_reference, compare_reference, read_reference
+
+    with TemporaryDirectory(prefix="verify-m105b-") as temp:
+        ref = collect_reference(Path(temp) / "xpull") if results is None else read_reference(results)
+        q = compare_reference(ref, "cpu", "float64")
+    fig = Figure("M10.5b   TYPE11 교차 충돌의 반력과 에너지", 418,
+                 "동일한 덱에서 두 솔버의 반력과 탄성 접촉에너지를 시간 이동 없이 비교한다.")
+    fig.legend("mini-explicit", "OpenCourant")
+    ticks = _ticks(q["time"] * 1e6, q["energy_time"] * 1e6)
+    for x, title, note, t, mini, native in (
+        (64, "법선 반력 (N)", f"최댓값 오차 {q['peak_error']:.2%}",
+         q["time"], q["mini_force"], q["native_force"]),
+        (472, "탄성 접촉에너지 (mJ)", "출력 시각 기준",
+         q["energy_time"], q["mini_energy"] * 1e3, q["native_energy"] * 1e3),
+    ):
+        chart(fig, x, 90, 164, title, note, ticks, _ticks(mini, native),
+              [(t, mini, BLUE, ""), (t, native, ORANGE, "7 5")])
+    fig.path([(24, 311), (816, 311)])
+    for x, key, label in ((227, "onset", "접촉 개시"), (635, "separation", "분리")):
+        fig.text(x, 338, f"{label}    {q['mini_'+key]*1e6:.3f} µs  /  {q['native_'+key]*1e6:.3f} µs",
+                 13, INK, "middle", True)
+    fig.text(420, 364, f"충격량 오차 {q['impulse_error']:.3%}    ·    반발 속도 오차 {q['velocity_error']:.3%}",
+             13, INK, "middle", True)
+    fig.text(420, 397, "접촉에너지가 양수인 첫 시각과 마지막 시각을 mini-explicit과 OpenCourant 순으로 표시했습니다.",
+             13, MUTED, "middle")
+    fig.save("m105b_native")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--m105b", action="store_true", help="Only regenerate the edge contact figures")
+    parser.add_argument("--edge-results", type=Path, metavar="TYPE11_DIR",
+                        help="Reuse the native TYPE11 impact output directory for the M10.5b figures")
     parser.add_argument("--m105a", action="store_true", help="Only regenerate the symmetric contact figures")
     parser.add_argument("--m10", action="store_true", help="Only regenerate the self-contact figures")
     parser.add_argument("--strip", action="store_true", help="Only regenerate the M10 strip figure")
@@ -608,6 +730,13 @@ if __name__ == "__main__":
         tube_response(args.tube_results)
         sys.exit(0)
     if not (args.m10 or args.strip):
+        if not args.m105a:
+            crossed_edges()
+            flange_edges()
+            edge_friction()
+            native_edges(args.edge_results)
+            if args.m105b or args.edge_results:
+                sys.exit(0)
         contact_patch()
         hertz_response()
         block_impact()

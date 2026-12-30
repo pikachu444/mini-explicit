@@ -13,14 +13,14 @@ precision.py
   -> model/              (순수 Python + NumPy IR & EnergyHistory; Warp 임포트 금지)
     -> materials/        (구성 방정식 & 조합 가능 파손 스펙)
       -> elements/       (요소 정식화 & 무상태 블록 핸들러)
-        -> contact/      (강체벽, 절점-면 페널티 접촉)
+        -> contact/      (강체벽, 절점–면 및 모서리–모서리 페널티 접촉)
           -> resources.py (Warp-free 바이트 추정 + 실시간 VRAM/RAM 실행 계획)
             -> solver.py (RESOL 시간적분 & OutputSink 프로토콜; io 임포트 0건)
               -> io/     (VtkWriter, units.py, Radioss/LS-DYNA 리더)
 ```
 
 ### 반드시 유지해야 하는 성능 불변식
-1. **디바이스 상주 핫 루프**: 매 사이클 Host↔Device 전송은 스칼라 `dt_min_buf[0]` 및 `status_buf[4]`로 제한합니다.
+1. **디바이스 상주 핫 루프** — 매 주기 호스트는 `dt_min_buf[0]`와 `status_buf`의 시간 증분과 상태 플래그만 읽습니다.
 2. **요소 커널 특화** — `Model.build_element_blocks()`가 `(elem_type, law_type, failure_type, formulation)`별로 묶습니다. 호스트는 블록과 정밀도에 맞는 Warp 커널을 `functools.lru_cache`에서 선택합니다. 요소별로 재료·파손 법칙을 분기하지 않습니다.
 3. **Warp 모듈 제약**: `@wp.kernel`, `@wp.func`, `@wp.struct`가 있는 파일에는 절대 `from __future__ import annotations`를 쓰지 않습니다.
 
@@ -31,7 +31,7 @@ precision.py
 - **`miniexp/model/`** — `core.py`에 `Model`, `properties.py`에 단면과 메모리 산정식, `entities.py`에 `Part`·`ElementMesh`·`ElementBlock`과 경계조건·하중, `history.py`에 에너지 이력을 둡니다. `materials.py`가 `resolve_state_cols()`와 `estimate_material_table_bytes()`를 제공합니다. 이 패키지는 Warp 없이 임포트할 수 있습니다.
 - **`miniexp/materials/`**: `base.py`(`MaterialLawSpec` + 선택적 `@wp.func` `yield_stress`/`hardening_modulus`, `make_j2_yield_stress`/`make_j2_hardening`), `return_mapping.py`(단위 불변 J2 허용오차 `tol = nr_tol * s_eq`), 구성 방정식(`law01`, `law02_jc`, `law02_za`, `law34`, `law36`, `law42`, `law44`, `law70`), `failure.py`.
 - **`miniexp/_solver_kernels.py` / `miniexp/solver.py`**: 순수 Warp 절점 커널(`@wp.kernel`, 병진 + M6 6-DOF 회전 6개 커널)과 호스트 `RESOL` 루프 오케스트레이션을 물리 분리했습니다. `solver.py`는 `@wp.*` 데코레이터 0개를 유지하며 `has_rotational_dofs`일 때만 `omega`/`alpha`/`moment`/`rot_mass`를 지연 할당하고, `OutputSink` 프로토콜(`write_frame`, `finalize`)로 `solver -> io` 역방향 의존을 완전히 제거했습니다.
-- **`miniexp/_contact_orchestrator.py`** — 솔버 계층의 호스트 전용 모듈입니다. `Solver`의 접촉 버퍼를 초기화하고 접촉 시작·종료 시각에 맞춰 시간 증분과 반스텝별 충격량을 조정합니다. 접촉력 조립과 강체벽을 고려한 이동 예측을 순서대로 실행하고, 접촉 오류와 해석 종료 후 비활성화된 절점 정보를 처리합니다.
+- **`miniexp/_contact_orchestrator.py`** — 솔버 계층의 호스트 전용 모듈입니다. `Solver`의 접촉 버퍼를 초기화하고 접촉 시작·종료 시각에 맞춰 시간 증분과 반스텝별 충격량을 조정합니다. 접촉력 조립과 강체벽을 고려한 이동 예측을 순서대로 실행하고, 접촉 오류와 해석 종료 후 비활성화된 절점·모서리 정보를 처리합니다.
 - **`miniexp/elements/` (커널/호스트 분리)**:
   - 호스트 전용(`@wp.*` 0개): `__init__.py`(`ElementHandler` 프로토콜 — 6-DOF 선택 인자), `_common.py`(공통 패킹·추정·`init_geom` 런처·응력 추출, `searchsorted` fail-fast), `hex8.py`, `tet4.py`, `shell4.py`(공통 `_ShellHandler` 기반 BT `Ishell=1` / QEPH `Ishell=24` 디스패치), `tri3.py`(`Tri3Handler`, `Ish3n=1/2`), `truss.py`, `beam.py`, `spring.py`.
   - 순수 Warp 커널 전용(`fuse_fp: False`): `_kernel_common.py`(`make_material_dispatch`), `_hex8_kernels.py`, `_tet4_kernels.py`, `_shell_common.py`(Gauss-Legendre 및 TYPE1 `1..9`, `Shell4PropParams`, 정밀도별 평면응력 secant), `_shell_section.py`(원자적 `History` 스냅샷/원복, `N=1` 막 전용 처리, `H/(H+E)` 접선계수·라이브 파이버 집계), `_shell4_kernels.py`(BT 4절점 쉘), `_shell4_qeph_kernels.py`(QEPH `Ishell=24` 무차원 스핀 투영 + 12열 물리적/점성 안정화), `_tri3_kernels.py`(C0 `/SH3N`, 극회전 응력 이송, 연성 안정시간 상한), `_bar1d_common.py`, `_truss_kernels.py`, `_beam_kernels.py`, `_spring_kernels.py`.
@@ -79,7 +79,7 @@ TYPE1의 Ishell=24는 입력된 Dn과 별도로 요소 그룹의 기본 막 점�
 3. **투영과 조립** — `_projection.py`는 면 크기로 정규화한 국소 좌표에서 삼각형과 사각형의 최근접점을 배정도로 구합니다. `_penalty_kernels.py`는 법칙·마찰·정밀도별로 특화합니다. 현재 접촉력을 모두 조립한 뒤 합력으로 이동을 예측하고 접근하는 면을 다시 탐색해 시간 증분을 제한합니다. 탐색 순서와 무관하게 다음으로 작은 면 번호를 반복 선택하므로 후보 수에 제한이 없습니다. 후보가 많은 절점에서는 탐색 비용이 제곱으로 증가할 수 있습니다. 같은 평면의 공유 모서리·꼭짓점에서는 한 번만 조립하고 꺾인 면은 각각 유지합니다.
 4. **삭제와 메모리** — `Idel=2`에서는 부모 요소의 활성 상태를 면에 반영하고 연결 요소를 모두 잃은 종속 절점을 제외합니다. 삭제 주기에는 커널이 상태 플래그를 보고 힘과 이력 갱신을 보류합니다. 활성 질량을 재조립한 뒤 새 질량으로 감쇠·접촉력·시간 증분을 한 번 계산합니다. `resources.py`는 Warp 1.20.1의 CUDA 트리 크기와 배열을 합산합니다. CPU 트리는 트리 절점당 4바이트 작습니다. 가장 큰 트리의 재구축 버퍼를 임시 메모리에 반영하고 장치별 정렬 작업 공간은 실행 여유 메모리에서 사용합니다.
 5. **이동 예측과 강체벽** — 합력으로 구한 이동 속도의 두 끝값은 가속도와 접촉 전 속도 배열을 재사용합니다. 강체벽과 페널티 접촉을 함께 쓰면 절점마다 배정도 두 값(16바이트)을 추가합니다. `rwall.py`는 초기 관통과 속도에 따른 위치 보정의 상한을 구합니다. 양쪽 탐색 상자를 이만큼 넓히고 주면의 모든 꼭짓점에 대한 접근 한계에 반영합니다. 반력과 일은 시간 증분을 확정한 뒤에만 계산합니다.
-6. **오류와 진단** — `_status.py`는 기존 요소 오류를 보존하고 동시에 발생한 접촉 오류 중 가장 큰 상태 코드(5~9)를 선택합니다. 합력과 수직력·마찰력, 경계 시각의 반스텝별 힘, 강성과 감쇠 누적값, 마지막 주기를 포함한 접촉 일의 유한성을 디바이스에서 확인합니다. 주기별 호스트 판독은 기존 시간 증분과 상태 버퍼만 사용합니다. 명시한 인터페이스 번호는 중복을 거부하며 생략한 번호는 충돌 없이 배정합니다.
+6. **오류와 진단** — `_status.py`는 기존 요소 오류를 보존하고 동시에 발생한 접촉 오류 중 가장 큰 상태 코드(5~9, 11)를 선택합니다. 합력과 수직력·마찰력, 경계 시각의 반스텝별 힘, 강성과 감쇠 누적값, 마지막 주기를 포함한 접촉 일의 유한성을 디바이스에서 확인합니다. 명시한 인터페이스 번호는 중복을 거부하며 생략한 번호는 충돌 없이 배정합니다.
 
 ### TYPE1 단면과 재료별 계산
 
@@ -142,6 +142,34 @@ QEPH 단정도 블록은 연결표의 모서리 절점 번호를 초기화 때 �
 절점 그룹에 연결된 외부 면이 G개이고 그 면의 꼭짓점 항목이 V개이면 연결·활성 배열과 꼭짓점 CSR에 `20G+8(N+1)+4V`바이트를 추가합니다. 이 표로 종속 절점에 실제로 연결된 면의 법선을 확인합니다. 연결된 면이 없는 절점 그룹은 빈 배열을 사용합니다. 어느 경우에도 두 번째 BVH는 만들지 않습니다. 쉘 삭제를 지원할 때는 연결된 면의 부모 대응·반두께·강성에 `(8+2f)G`바이트가 더 필요합니다. 삭제 직후에는 살아 있는 쉘의 최대 반두께와 평균 강성을 다시 구합니다.
 
 CPU 트리는 방향당 4(2F−1)바이트 작습니다. 단정도 초기 비교에는 원래 좌표·간격·면별 탐색 깊이에 32N+8(S+F)바이트, TYPE24 쉘이면 원래 법선에 추가로 24N바이트가 필요합니다. 두 방향의 면을 모두 준비한 뒤 한 방향씩 접촉 소유권과 반력 방향을 검사하므로 이 값과 트리 작업 공간의 최댓값을 씁니다. 절점별 공유 배열과 이벤트 버퍼는 §2.4와 같습니다.
+
+### 2.7 TYPE11 쉘 모서리 접촉
+
+`io/rad/edge_contact.py`는 `/LINE/EDGE`에 나열한 쉘 표면을 합칩니다. `model/edge_contact.py`의 `resolve_edges()`는 각 선의 자유 경계를 추출한 뒤 원래 절점 번호로 모서리의 방향과 행 순서를 정합니다. 두 선에 같은 모서리가 있으면 한 행에 양쪽 소속을 함께 기록합니다. 장치 배열에는 절점과 요소의 내부 인덱스를 저장합니다.
+
+초기 물성과 삭제 판정에는 서로 다른 연결 정보를 씁니다. 두께와 영률은 두 끝점을 모두 포함하는 쉘에서 구하므로 사각형의 대각선도 대상입니다. 반면 삭제를 추적할 때는 선택 범위 밖의 이웃 요소까지 검사하되, 두 끝점이 실제 모서리로 이어진 경우만 부모로 셉니다. 근거는 OpenCourant `starter/source/interfaces/inter3d1/i11coq.F:68–153`과 `engine/source/interfaces/interf/find_edge_inter.F:315–325,375–428,453–488`입니다.
+
+OpenCourant `starter/source/model/sets/create_line_from_surface.F:62–71`과 `create_line_from_ext_surface_ext_all.F:91–155,191–219`에서 `IEXT=2`가 자유 경계를 추출합니다. 기본 분기 `IEXT=1`은 내부 모서리도 남깁니다. 네이티브 Starter가 각 입력에서 고른 분기는 출력의 충돌 후보 수만으로 판별할 수 없습니다.
+
+`contact/edge.py`의 `EdgeContactHandler`는 인터페이스마다 BVH 하나로 두 선을 탐색합니다. `side`가 1이면 종속선, 2이면 주선, 3이면 양쪽에 속합니다. `active`에는 0 또는 1만 저장합니다. `/INTER/TYPE24`와 `/INTER/TYPE25`의 면 탐색은 별도 경로로 유지하며 활성 `Iedge` 입력은 거부합니다.
+
+1. **삭제와 탐색** — `Idel=2`에서는 모서리별 부모 목록을 CSR 형식으로 장치에 둡니다. 삭제 후 질량을 재조립하고 부모 중 하나라도 사라진 모서리를 즉시 비활성화합니다. 이 모서리의 경계 상자는 유한한 한 점으로 접고 새 모서리는 추가하지 않습니다. `_edge_pairs.py`는 공통 절점이 있는 쌍을 제외합니다. 두 방향이 모두 가능하면 모서리 번호가 작은 쪽을 종속측으로 정합니다.
+2. **제거 판정** — 힘을 조립하기 전에 모든 후보에 대해 특이점과 최소 시간 증분 조건을 검사합니다. `_edge_cutoff.py`는 특이점과의 거리를 보상 연산으로 구합니다. `commit_cutoff`는 한 방향 쌍의 종속 모서리 또는 양방향 쌍의 두 모서리를 한꺼번에 제거합니다. 쌍의 강성은 이웃 쌍의 생존 여부에 영향을 받지 않습니다. `RunResult.contact_deactivations`에는 이 조건으로 제거한 수와 대표 모서리의 원래 끝점 번호를 기록합니다.
+3. **힘과 이력** — `_edge_kernels.py`는 남은 쌍마다 힘·에너지·안정성 강성을 한 번씩 조립합니다. 증분 마찰이 있으면 각 스레드가 자기 행의 이전 접선력을 읽고 현재 접촉 중인 상대 모서리 번호와 접선력만 기록합니다. 양방향 쌍은 두 행에 반대 부호의 접선력을 저장합니다. 삭제되거나 분리된 상대의 이력은 양쪽에서 사라집니다. 네 칸이 모두 찬 행에 다섯 번째 접촉이 생기면 상태 5로 중단합니다.
+4. **진단** — `min_distance`는 경계 상자가 겹치는 유효 후보의 최소 거리입니다. 후보가 없으면 무한대입니다. 실행 중 모서리가 붕괴하거나 법선을 정할 수 없으면 상태 11을 기록합니다. 같은 행의 나머지 후보도 확인하고 접촉 오류 중 가장 큰 코드를 남깁니다. 치명적인 접촉 오류를 확인한 이후에는 뒤따르는 인터페이스에서도 힘을 더하지 않습니다.
+
+모서리 수를 E, 부모 참조 수를 L, 전체 절점 수를 N, 전체 요소 수를 B, 해석 실수의 바이트 수를 f라 둡니다. `resources.py`의 `_edge_bytes()`는 §2.4의 공용 절점 배열에 다음 저장량을 더합니다.
+
+| TYPE11 인터페이스별 상주 배열 | 바이트 |
+|---|---:|
+| 끝점·소속·활성·반간격·강성·경계 상자 | (40+2f)E |
+| 제거 표시와 제거 수·대표 모서리 번호 | 4E+8 |
+| 탄성 위치에너지와 최소 거리 | 16 |
+| `Idel=2`의 부모 CSR과 요소 활성 표 | 8(E+1)+4L+4B |
+| `Iform=2`이고 마찰계수가 양수일 때 상대 모서리 번호와 접선력 | 4E(4+3f) |
+| CUDA BVH | 40(2E−1)+4E+116 |
+
+CPU 트리는 CUDA보다 4(2E−1)바이트 작습니다. CUDA의 BVH 재구축에는 임시 공간 52E+24바이트를 씁니다. 단정도 초기 검사에는 원래 좌표와 반간격을 위해 24N+8E바이트가 필요합니다. 트리 재구축과 초기 검사를 순차 실행하므로 메모리 계획에는 다른 인터페이스를 포함한 임시 공간의 최댓값을 반영합니다.
 
 ## 3. 30줄 확장 레시피 (Extension Recipes)
 

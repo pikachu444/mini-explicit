@@ -24,6 +24,7 @@ from miniexp.model import (
 )
 from .cards import _parse_id_list_lines
 from .contact import _resolve_surfaces
+from .edge_contact import _PendingType11, _resolve_edge_lines
 from .materials import _reject_zeril_filter
 from .unit_scale import _apply_unit_scale
 
@@ -239,8 +240,12 @@ def _resolve_starter(st: _RadState) -> Model:
             return np.unique(np.concatenate(chunks)).astype(np.int32)
         raise KeyError(f"{st.source_name}: Undefined node group ID={gid}")
 
+    edge_lines = _resolve_edge_lines(st, surfaces)
     for iid, interface in st.interfaces.items():
-        model.add_contact(interface.resolve(iid, surfaces, resolve_grnod, resolve_surface_nodes))
+        if isinstance(interface, _PendingType11):
+            model.add_contact(interface.resolve(iid, edge_lines))
+        else:
+            model.add_contact(interface.resolve(iid, surfaces, resolve_grnod, resolve_surface_nodes))
 
     for aid, (mass, gid) in st.added_masses.items():
         try:

@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from miniexp.model.contact import PenaltyContact
+from miniexp.model.edge_contact import EdgeContact
 from miniexp.model.entities import (
     BoundaryCondition, ConcentratedLoad, ELEM_NODE_COUNTS, ElementBlock, ElementMesh,
     InitialVelocity, OutputRequest, Part, PointMass, Property, RigidWall,
@@ -52,7 +53,7 @@ class Model:
         self.initial_velocities: List[InitialVelocity] = []
         self.loads: List[ConcentratedLoad] = []
         self.rigid_walls: List[RigidWall] = []
-        self.contacts: List[PenaltyContact] = []
+        self.contacts: List[PenaltyContact | EdgeContact] = []
         self.output: Optional[OutputRequest] = None
 
     @property
@@ -193,9 +194,9 @@ class Model:
         indices = _node_indices(node_indices, "ConcentratedLoad")
         self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz), curve_id))
 
-    def add_contact(self, contact: PenaltyContact) -> None:
-        if not isinstance(contact, PenaltyContact):
-            raise ValueError("Model.add_contact requires a PenaltyContact")
+    def add_contact(self, contact: PenaltyContact | EdgeContact) -> None:
+        if not isinstance(contact, (PenaltyContact, EdgeContact)):
+            raise ValueError("Model.add_contact requires a PenaltyContact or EdgeContact")
         self.contacts.append(contact)
 
     def contact_interface_ids(self) -> tuple[int, ...]:

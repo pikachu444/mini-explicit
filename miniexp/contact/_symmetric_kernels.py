@@ -15,7 +15,7 @@ import numpy as np
 import warp as wp
 
 from miniexp.contact._penalty_kernels import _contains, _nodes
-from miniexp.contact._status import report_contact_error
+from miniexp.contact._status import contact_status, report_contact_error
 from miniexp.contact._symmetric_projection import excluded, get_signed_projection
 from miniexp.precision import Precision
 
@@ -458,15 +458,19 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
                     speed_t = wp.length(slip)
                     if speed_t > D(0.0):
                         friction = -wp.min(ct, D(mu) * fn / speed_t) * slip
+            if (not wp.isfinite(kc) or k <= D(0.0) or not wp.isfinite(stability)
+                    or not wp.isfinite(V(force)) or not wp.isfinite(V(friction))):
+                report_contact_error(status, 7)
+                return
+            # Keep diagnosing other candidates, but never load a failed step.
+            if contact_status(status) >= 5:
+                continue
+            if not sweep:
                 energy = D(0.5) * k * d * d
                 old = wp.atomic_add(potential, 0, energy)
                 if not wp.isfinite(old + energy):
                     report_contact_error(status, 7)
                     return
-            if (not wp.isfinite(kc) or k <= D(0.0) or not wp.isfinite(stability)
-                    or not wp.isfinite(V(force)) or not wp.isfinite(V(friction))):
-                report_contact_error(status, 7)
-                return
             _scatter(n, D(1.0), force, friction, stability, kc, normal, tangent, nodal_k, nodal_kc,
                      phases, prior_n, prior_t, sweep)
             for a in range(4):

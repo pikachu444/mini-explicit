@@ -22,6 +22,7 @@ import numpy as np
 import warp as wp
 
 from miniexp.contact.rwall import _walls_coupled
+from miniexp.contact._status import STATUS_CONTACT_EDGE
 from miniexp.model import ElementBlock, Model, OutputRequest
 from miniexp.precision import Precision
 
@@ -34,6 +35,8 @@ STATUS_CONTACT_BVH = 9
 
 def raise_contact_error(st: int, cycle: int) -> None:
     """Contact errors are fatal regardless of the element inversion policy."""
+    if st == STATUS_CONTACT_EDGE:
+        raise RuntimeError(f"Collapsed contact edge or undefined edge normal at cycle={cycle}")
     if st == STATUS_CONTACT_NUMERICS:
         raise RuntimeError(f"Nonfinite or unrepresentable contact force, stiffness, dt or state at cycle={cycle}")
     if st == STATUS_CONTACT_PROJECTION:
@@ -53,6 +56,7 @@ class ContactDeactivation:
     interface_id: int
     count: int
     node_id: int
+    edge_node_ids: tuple[int, int] | None = None
 
 
 class _ScheduledStep(NamedTuple):
@@ -169,6 +173,10 @@ class _ContactOrchestrator:
                     from miniexp.contact.symmetric import SymmetricContactHandler
 
                     state = SymmetricContactHandler(*args, bc_mask=self.bc_mask)
+                elif spec.edge_contact:
+                    from miniexp.contact.edge import EdgeContactHandler
+
+                    state = EdgeContactHandler(*args)
                 else:
                     state = PenaltyContactHandler(*args)
                 self.contact_states.append(state)
@@ -287,6 +295,15 @@ class _ContactOrchestrator:
                 continue
             count, node = state.deactivations.numpy()
             if count:
+                if state.spec.edge_contact:
+                    pair = tuple(int(self.model.node_ids[i]) for i in state.conn.numpy()[node])
+                    deactivations.append(ContactDeactivation(iid, int(count), pair[0], pair))
+                    warnings.warn(
+                        f"Contact interface {iid} deactivated {count} secondary edge(s) at the "
+                        f"singular gap or minimum time step cutoff, including edge {pair}",
+                        RuntimeWarning, stacklevel=3,
+                    )
+                    continue
                 node_id = int(self.model.node_ids[node])
                 deactivations.append(ContactDeactivation(iid, int(count), node_id))
                 warnings.warn(

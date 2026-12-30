@@ -186,8 +186,13 @@ def _parse_mixed_row(
     line: str, specs: Sequence[Tuple[str, int]], *, ctx: str = "", required: int = 0,
     defaults: Optional[Mapping[int, float | int]] = None,
     layout: Literal["auto", "fixed", "free"] = "auto",
+    omit_empty: bool = False,
 ) -> List[float | int]:
-    """Compare complete interpretations with identical defaults and required fields."""
+    """Compare complete interpretations with identical defaults and required fields.
+
+    For variable-length object lists, omit empty slots while retaining explicit
+    zeros so ID validation can distinguish a malformed reference from padding.
+    """
     if any(kind not in ("i", "f", "blank") or width <= 0 for kind, width in specs):
         raise ValueError(f"Invalid field specification in {ctx}: {specs!r}")
     raw = line.rstrip("\r\n")
@@ -214,6 +219,7 @@ def _parse_mixed_row(
             _parse_float(token, float(fallback.get(i, 0.0)), ctx=ctx) if kind == "f"
             else _parse_int(token, int(fallback.get(i, 0)), ctx=ctx)
             for i, (kind, token) in enumerate(zip(kinds, tokens))
+            if not omit_empty or token.strip()
         ]
 
     # Some cards have different field counts in the two layouts. Their
