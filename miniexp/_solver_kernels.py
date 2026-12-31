@@ -19,9 +19,9 @@ import warp as wp
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.contact._status import contact_status, free_orphan, report_contact_error
+from miniexp.elements._kernel_common import STATUS_LOAD_NUMERICS
 from miniexp.precision import Precision
 
-STATUS_LOAD_NUMERICS = 10
 
 
 @functools.lru_cache(maxsize=4)
@@ -289,8 +289,13 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         bc_mask: wp.array(dtype=wp.int32),
         dt_half: f_t,
         dt: f_t,
+        dependent: wp.array(dtype=wp.int32),
+        drift_error: wp.array(dtype=vec3_t),
     ):
         tid = wp.tid()
+        if dependent:
+            if dependent[tid] != 0:
+                return
         mask = bc_mask[tid]
         vi = v[tid] + dt_half * a[tid]
         vx = vi[0]
@@ -304,7 +309,15 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
             vz = f_t(0.0)
         v_new = vec3_t(vx, vy, vz)
         v[tid] = v_new
-        x[tid] = x[tid] + dt * v_new
+        if drift_error:
+            # Recover drift below one ulp of an absolute coordinate. Keep the
+            # residual separate from the velocity used for work and stress.
+            dx = dt * v_new - drift_error[tid]
+            updated = x[tid] + dx
+            drift_error[tid] = (updated - x[tid]) - dx
+            x[tid] = updated
+        else:
+            x[tid] = x[tid] + dt * v_new
 
     # Float64 diagnostic accumulators (even during float32 simulations) to avoid drift at 1M nodes
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
@@ -319,6 +332,34 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         vi = wp.sqrt(mass[tid]) * wp.vec3d(v[tid])
         ke_i = wp.dot(wp.float64(0.5) * vi, vi)
         wp.atomic_add(ke_out, 0, ke_i)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def tied_diagnostics(
+        mass: wp.array(dtype=wp.float64), effective: wp.array(dtype=wp.float64),
+        x: wp.array(dtype=vec3_t), v: wp.array(dtype=vec3_t),
+        inertia: wp.array(dtype=wp.float64), omega: wp.array(dtype=vec3_t),
+        effective_inertia: wp.array(dtype=wp.float64), out: wp.array(dtype=wp.float64),
+    ):
+        # Orbital angular momentum about the global origin and spin with
+        # either the physical or the condensed scalar nodal inertia.
+        i = wp.tid()
+        vi = wp.vec3d(v[i])
+        xi = wp.vec3d(x[i])
+        physical_l = wp.cross(xi, mass[i] * vi)
+        effective_l = wp.cross(xi, effective[i] * vi)
+        scaled_v = wp.sqrt(effective[i]) * vi
+        ke = wp.dot(wp.float64(0.5) * scaled_v, scaled_v)
+        if inertia:
+            wi = wp.vec3d(omega[i])
+            physical_l += inertia[i] * wi
+            effective_l += effective_inertia[i] * wi
+            scaled_w = wp.sqrt(effective_inertia[i]) * wi
+
+            ke += wp.dot(wp.float64(0.5) * scaled_w, scaled_w)
+        wp.atomic_add(out, 0, ke)
+        for axis in range(3):
+            wp.atomic_add(out, 1 + axis, physical_l[axis])
+            wp.atomic_add(out, 4 + axis, effective_l[axis])
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def compute_linear_momentum_f64(
@@ -402,9 +443,11 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         alpha: wp.array(dtype=vec3_t),
         omega: wp.array(dtype=vec3_t),
         bc_mask: wp.array(dtype=wp.int32),
-        dt_half: f_t,
+        dt_half: f_t, dependent: wp.array(dtype=wp.int32),
     ):
         tid = wp.tid()
+        if dependent and dependent[tid] != 0:
+            return
         mask = bc_mask[tid] & 56
         wi = omega[tid] + dt_half * alpha[tid]
         wx = f_t(0.0) if (mask & 8) != 0 else wi[0]
@@ -434,6 +477,7 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         "compute_acceleration_and_bc": compute_acceleration_and_bc,
         "leapfrog_step": leapfrog_step,
         "compute_kinetic_energy_f64": compute_kinetic_energy_f64,
+        "tied_diagnostics": tied_diagnostics,
         "compute_linear_momentum_f64": compute_linear_momentum_f64,
         "clamp_orphaned_mass": clamp_orphaned_mass,
         "zero_moments": zero_moments,

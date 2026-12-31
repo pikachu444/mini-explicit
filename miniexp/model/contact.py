@@ -161,6 +161,8 @@ class PenaltyContact:
     For the first two selections validate() derives the complete secondary set.
     edge_mode=1 enables shell free-boundary contact for the first two selections
     with interpolated_gap_linear. The default 0 uses only surface contact.
+    Symmetric contact always excludes tied pairs. The reference-gap law
+    cannot coexist with tied contact.
     Stiffness bounds have units of force/length, gap bounds have units of length.
     """
 
@@ -191,6 +193,7 @@ class PenaltyContact:
     gap_scale: float = 1.0
     edge_contact: bool = False
     edge_mode: int = 0
+    exclude_tied_pairs: bool | None = None
 
     @property
     def requires_vertex_normals(self) -> bool:
@@ -204,10 +207,14 @@ class PenaltyContact:
                             else _as_checked_int32(self.slave_nodes, "Contact slave_nodes"))
         if self.vis_t is None:
             self.vis_t = 1.0 if self.friction_form == "viscous" and self.friction_coeff else 0.0
+        if self.exclude_tied_pairs is None:
+            self.exclude_tied_pairs = self.symmetric
         self._validate_options()
 
     def _validate_options(self) -> None:
         _validate_contact_options(self)
+        if self.exclude_tied_pairs is not self.symmetric:
+            raise ValueError("Only symmetric contact supports and requires exclude_tied_pairs=True")
         if self.penalty_law not in ("linear", "hyperbolic_gap"):
             raise ValueError(f"Unsupported penalty_law={self.penalty_law!r}")
         if self.initial_penetration != "allow":
@@ -719,6 +726,18 @@ def secondary_stiffness(
     if spec.stiffness_mode < 2:
         return np.ones(len(nodes))
 
+    stiffness = _nodal_stiffness(model, nodes, blocks, coordinates=coordinates)
+    stiffness *= spec.stiffness_scale
+    if not np.all(np.isfinite(stiffness) & (stiffness > 0)):
+        raise ValueError("Secondary nodal stiffness must be positive and finite")
+    return stiffness
+
+
+def _nodal_stiffness(
+    model: Model, nodes: np.ndarray, blocks: Sequence[ElementBlock],
+    *, coordinates: np.ndarray | None = None,
+) -> np.ndarray:
+    """Unscaled STIFINT for distinct nodes, starter/source/interfaces/inter3d1/asstifi.F."""
     # All incident elements contribute, even if no face reaches the exterior.
     # Use true tet volume here, not the collapsed-brick VOLINT segment volume.
     index = np.full(model.num_nodes, -1, dtype=np.int32)
@@ -743,16 +762,16 @@ def secondary_stiffness(
                     if not np.all(np.isfinite(share) & (share > 0)):
                         raise ValueError("Contact stiffness requires positive signed solid volume")
                     np.add.at(volume, node, share[element])
-                    np.add.at(bulk_volume, node, material.contact_bulk_modulus() * share[element])
+                    bulk = material.contact_bulk_modulus()
+                    if not np.isfinite(bulk) or bulk <= 0:
+                        raise ValueError("Solid contact bulk modulus must be positive and finite")
+                    np.add.at(bulk_volume, node, bulk * share[element])
                 else:
                     prop = block.properties[part.property_id]
                     np.add.at(et, node, material.contact_young_modulus() * (2 * prop.contact_half_thickness()))
                     np.add.at(count, node, 1.)
     stiffness = bulk_volume / np.maximum(1.e-30, volume) * np.cbrt(2 * volume)
     stiffness += et / np.maximum(1., count)
-    stiffness *= spec.stiffness_scale
-    if not np.all(np.isfinite(stiffness) & (stiffness > 0)):
-        raise ValueError("Secondary nodal stiffness must be positive and finite")
     return stiffness
 
 
@@ -763,6 +782,59 @@ class ContactDirection:
     spec: PenaltyContact
     main: ExtractedSurface
     secondary: ExtractedSurface | None
+    pair_exclusions: tuple[np.ndarray, np.ndarray] | None = None
+    fully_excluded: bool = False
+
+
+def _tied_exclusions(
+    direction: ContactDirection, blocks: Sequence[ElementBlock], count: int,
+    secondary: np.ndarray, main: np.ndarray,
+) -> ContactDirection:
+    """Filter tied pairs without changing the incidence used for opposition and normals.
+
+    OpenCourant starter/source/interfaces/inter3d1/i7remnode.F:985-1015,1294-1337
+    links every corner, even at zero interpolation weight. The edge analogue
+    (starter/source/interfaces/int25/i25remlin.F:719-790) has no eligible links
+    for solid-only ties because only shell parents generate free edges.
+    """
+    data, nodes = direction.main, direction.spec.slave_nodes
+    dependent = np.zeros(count + 1, dtype=bool)  # padding -1 remains false
+    dependent[secondary] = True
+    dependent_faces = dependent[data.conn].any(axis=1)
+    if not dependent[nodes].any() and not dependent_faces.any():
+        return direction
+
+    # Join the two orientations of the tie graph with direct facet incidence.
+    # Parent exclusions also include opposite solid vertices, which must not
+    # propagate through a tie. Flat int64 keys keep duplicates out of the CSR.
+    row, col = np.nonzero(main >= 0)
+    a, b = secondary[row], main[row, col]
+    source, target = np.concatenate((a, b)), np.concatenate((b, a))
+    ptr, ids = data.node_to_segments(count)
+    degree = ptr[target + 1] - ptr[target]
+    starts = np.cumsum(degree) - degree
+    slots = np.arange(degree.sum(), dtype=np.int64) + np.repeat(ptr[target] - starts, degree)
+    size = len(data.conn)
+    keys = np.repeat(source.astype(np.int64), degree) * size + ids[slots]
+    ptr, ids = data.exclusion_csr(blocks, count)
+    parent = np.repeat(np.arange(count, dtype=np.int64), np.diff(ptr)) * size + ids
+    source, facet = np.divmod(np.union1d(parent, keys), size)
+    ptr = np.empty(count + 1, dtype=np.int64)
+    ptr[0] = 0
+    np.cumsum(np.bincount(source, minlength=count), out=ptr[1:])
+
+    # A distinct penalty load on a dependent DOF would need a second force,
+    # damping and stiffness transfer before the sweep. Prove every such pair
+    # is excluded, without enumerating the full node x facet product.
+    touched = nodes[dependent[nodes]]
+    active = np.zeros(count, dtype=bool)
+    active[nodes] = True
+    covered = np.bincount(facet[active[source]], minlength=size)
+    if (np.any(ptr[touched + 1] - ptr[touched] != size)
+            or np.any(covered[dependent_faces] != len(nodes))):
+        raise ValueError("Unsupported penalty overlap on a dependent tied node")
+    return replace(direction, pair_exclusions=(ptr, facet.astype(np.int32)),
+                   fully_excluded=bool(np.all(covered == len(nodes))))
 
 
 def contact_directions(
@@ -793,7 +865,17 @@ def resolve_contact_directions(
         spec = replace(spec, slave_nodes=nodes)
     _validate_incidence(blocks, spec.slave_nodes, model.num_nodes, secondary,
                         paired=spec.stiffness_mode >= 2, deletion=spec.delete_segments_on_fail)
-    forward = ContactDirection(spec, main, secondary)
+    if model.ties:
+        if spec.exclude_tied_pairs is not True:
+            raise ValueError("Symmetric contact with ties requires exclude_tied_pairs=True")
+        mapping = model.build_tied_mapping()
+
+    def filtered(direction: ContactDirection) -> ContactDirection:
+        if not model.ties:
+            return direction
+        return _tied_exclusions(direction, blocks, model.num_nodes, mapping.secondary, mapping.main)
+
+    forward = filtered(ContactDirection(spec, main, secondary))
     if spec.self_contact:
         return (forward,)
     main_nodes = main.node_indices
@@ -809,6 +891,6 @@ def resolve_contact_directions(
     reverse = replace(spec, surface=spec.secondary_surface, secondary_surface=spec.surface,
                       slave_nodes=main_nodes)
     keep = i24s1s2 if spec.formulation == "offset_surface_linear" else i25s1s2
-    backward = ContactDirection(reverse, secondary, main)
+    backward = filtered(ContactDirection(reverse, secondary, main))
     return tuple(direction for direction, on_first in ((forward, False), (backward, True))
                  if keep(on_first, not on_first, not on_first, on_first))

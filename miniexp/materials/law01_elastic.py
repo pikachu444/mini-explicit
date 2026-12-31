@@ -127,6 +127,7 @@ def make_law01_spec(prec: Precision) -> MaterialLawSpec:
         sound_speed=sound_speed,
         membrane_speed=uniaxial_membrane_speed,
         tangent_shear=tangent_shear,
+        directional_hourglass=True,
         young_modulus=packed_young_modulus,
         uniaxial_update=uniaxial_update,
     )

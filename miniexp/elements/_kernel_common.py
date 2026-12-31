@@ -18,6 +18,9 @@ from miniexp.materials import get_material_spec
 from miniexp.materials.base import MaterialLawSpec
 from miniexp.precision import Precision
 
+# Shared with the solver when rounding an assembled nodal resultant.
+STATUS_LOAD_NUMERICS = 10
+
 
 @functools.lru_cache(maxsize=32)
 def make_material_dispatch(

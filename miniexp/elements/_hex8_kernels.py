@@ -11,6 +11,7 @@
 #   - engine/source/elements/solid/solide/sfint3.F
 #   - engine/source/elements/solid/solide/shvis3.F
 #   - engine/source/elements/solid/solide/s_hg5.F
+#   - engine/source/elements/solid/solidez/szhour3.F (mode order and directional metric)
 #   - engine/source/elements/solid/solide/sdlen3.F
 #   - engine/source/elements/solid/solide/schkjab3.F
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
@@ -255,12 +256,14 @@ def _build_hex8_kernels(
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
     MatParams = mat_spec.param_struct
     mat_g = mat_spec.tangent_shear
+    directional_hg = mat_spec.directional_hourglass
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
     fail_check = fail_spec.check_failure
     n_state, n_fail = mat_spec.n_state, fail_spec.n_fail_state
     State = wp.types.vector(length=max(1, n_state), dtype=f_t)
     Damage = wp.types.vector(length=max(1, n_fail), dtype=f_t)
+    ModeLengths = wp.types.vector(length=4, dtype=f_t)
 
     PropParams = _get_prop_struct(prec)
     compute_vol_and_b, gamma_base, init_hex8_geom, hex8_reassemble_active_mass = make_hex8_geometry(prec)
@@ -456,10 +459,29 @@ def _build_hex8_kernels(
         sum_g2 = f_t(0.0)
         g_eff = mat_g(mat_p, state, e)
         c_visc = prop_p.hg_visc * rho_cur * c_sound * (h_char * h_char) * f_t(0.25)
-        k_hg_rate = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0))
+        k_hg_trace = f_t(0.0)
         has_hg = prop_p.hg_visc > f_t(0.0) or prop_p.hg_stiff > f_t(0.0)
         if has_hg:
-            k_stiff_dt = k_hg_rate * dt_old
+            # D_i = grad(natural coordinate i)/2. For an affine brick the
+            # reciprocal-basis identity V |D_j x D_k| = |edge_i| makes work
+            # in the jk mode additive across subdivisions along i. This is
+            # a scalar FB approximation to the directional metric in SZHOUR3,
+            # not its coupled constitutive update. The xyz mode has no
+            # complementary axis. Promote before squaring inverse areas.
+            # Other responses retain the isotropic scale. Plastic HG control
+            # in SZHOUR3 requires an additional yield-limiting formulation.
+            if wp.static(directional_hg):
+                dx = wp.vec3d(f_t(0.5) * ((B1 - B0) + (B2 - B3) + (B5 - B4) + (B6 - B7)))
+                dy = wp.vec3d(f_t(0.5) * ((B2 - B1) + (B3 - B0) + (B6 - B5) + (B7 - B4)))
+                dz = wp.vec3d(f_t(0.5) * ((B4 - B0) + (B5 - B1) + (B6 - B2) + (B7 - B3)))
+                lengths = ModeLengths(
+                    f_t(wp.float64(V) * wp.length(wp.cross(dy, dz))),
+                    f_t(wp.float64(V) * wp.length(wp.cross(dz, dx))),
+                    f_t(wp.float64(V) * wp.length(wp.cross(dx, dy))),
+                    h_char,
+                )
+            else:
+                k_stiff_dt = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0)) * dt_old
 
             for alpha in range(4):
                 g0 = gamma_base(alpha, 0)
@@ -490,6 +512,10 @@ def _build_hex8_kernels(
                     + gam4 * gam4 + gam5 * gam5 + gam6 * gam6 + gam7 * gam7
                 )
                 sum_g2 = sum_g2 + g2_alpha
+                if wp.static(directional_hg):
+                    k_hg_rate = prop_p.hg_stiff * (g_eff * lengths[alpha] / f_t(12.0))
+                    k_stiff_dt = k_hg_rate * dt_old
+                    k_hg_trace = k_hg_trace + k_hg_rate * g2_alpha
 
                 qd = (
                     gam0 * v0_e + gam1 * v1_e + gam2 * v2_e + gam3 * v3_e
@@ -528,21 +554,33 @@ def _build_hex8_kernels(
         c_eff = c_sound * (wp.sqrt(f_t(1.0) + b_eff * b_eff) + b_eff)
         dt_e = cfl / (c_eff * inv_l)
 
-        # Coupled damped central-difference HG stability using Gram-trace upper bound sum_g2:
+        # Coupled damped central-difference HG stability using weighted Gram traces:
         #   omega^2 <= k_hg / m_node,  2*zeta*omega <= c_hg / m_node
         #   dt <= (sqrt(1 + zeta^2) - zeta) * (2 / omega) = 2 / (sqrt(omega^2 + (c_hg/(2m))^2) + c_hg/(2m))
         if has_hg and sum_g2 > f_t(0.0):
             m_node = f_t(0.125) * mat_p.rho * V_ref
-            # Divide by 4 only when orthogonal? No: trace upper bound covers non-orthogonal modes too!
-            k_hg_max = k_hg_rate * sum_g2
+            # Trace bounds the largest eigenvalue even for nonorthogonal modes.
             c_hg_max = c_visc * sum_g2
-            damp_half = c_hg_max / (f_t(2.0) * m_node)
-            omega2 = k_hg_max / m_node
-            denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
-            if denom > f_t(0.0):
-                dt_hg = cfl * f_t(2.0) / denom
-                if dt_hg < dt_e:
-                    dt_e = dt_hg
+            if wp.static(directional_hg):
+                # Acoustic and directional HG forces share nodal inertia.
+                # Add their spectral bounds before solving the damped root.
+                # Use the undamped speed here since b_eff enters only once.
+                two = wp.float64(2.0)
+                acoustic = two * wp.float64(c_sound) * wp.float64(inv_l)
+                omega2 = acoustic * acoustic + wp.float64(k_hg_trace) / wp.float64(m_node)
+                damp_half = (wp.float64(b_eff) * acoustic
+                             + wp.float64(c_hg_max) / (two * wp.float64(m_node)))
+                denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
+                dt_e = f_t(wp.float64(cfl) * two / denom)
+            else:
+                k_hg_max = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0)) * sum_g2
+                damp_half = c_hg_max / (f_t(2.0) * m_node)
+                omega2 = k_hg_max / m_node
+                denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
+                if denom > f_t(0.0):
+                    dt_hg = cfl * f_t(2.0) / denom
+                    if dt_hg < dt_e:
+                        dt_e = dt_hg
 
         if not (
             wp.isfinite(dt_e) and dt_e > f_t(0.0) and wp.isfinite(q_bv) and wp.isfinite(dE_int)

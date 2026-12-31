@@ -97,6 +97,11 @@ class _Direction:
             model, spec, blocks, block_states, x, v, prec, free_massless, self.slave_nodes, status,
             data=data, search_depth=search_depth, secondary_margin=0.0 if shells else float(slave_gap.max()),
         )
+        self.pair_ptr = self.pair_ids = None
+        if direction.pair_exclusions is not None:
+            ptr, ids = direction.pair_exclusions
+            self.pair_ptr = wp.array(ptr, dtype=wp.int64, device=x.device)
+            self.pair_ids = wp.array(ids, dtype=wp.int32, device=x.device)
         group = not spec.self_contact and spec.secondary_surface is None
         self.group_facets = None
         if group and other is not None:
@@ -110,6 +115,12 @@ class _Direction:
         self.kernel = get_symmetric_kernel(prec, spec.requires_vertex_normals)
         if prec.wp_float == wp.float32:
             self._exact_geometry = main_gap, slave_gap, search_depth
+
+    @property
+    def candidate_csr(self) -> tuple[wp.array, wp.array]:
+        if self.pair_ptr is None:
+            return self.surface.excluded_csr_indptr, self.surface.excluded_csr_indices
+        return self.pair_ptr, self.pair_ids
 
     def bind_secondary(
         self, reverse: _Direction, x: wp.array, status: wp.array, bc_mask: wp.array,
@@ -136,8 +147,8 @@ class _Direction:
             self.update_normals(original, status, exact_normals)
             wp.launch(
                 get_symmetric_initial_kernel(self.spec.requires_vertex_normals), dim=len(self.slave_nodes), device=x.device,
-                inputs=[surf.bvh.id, surf.reference_node, surf.conn, surf.excluded_csr_indptr,
-                        surf.excluded_csr_indices, surf.search_depth, self.slave_nodes,
+                inputs=[surf.bvh.id, surf.reference_node, surf.conn, *self.candidate_csr,
+                        surf.search_depth, self.slave_nodes,
                         original, x, self.main_gap,
                         self.slave_gap, status, self.normals, error,
                         wp.array(main_gap, dtype=wp.float64, device=x.device),
@@ -193,6 +204,7 @@ class SymmetricContactHandler:
         coordinates: np.ndarray, sides: tuple[ContactDirection, ...],
     ) -> None:
         self.spec = spec
+        self.fully_excluded = all(side.fully_excluded for side in sides)
         self.directions = tuple(
             _Direction(model, direction, blocks, block_states, x, v, prec,
                        initial_count, free_massless, status, coordinates)
@@ -258,7 +270,7 @@ class SymmetricContactHandler:
                 direction.kernel, dim=len(direction.slave_nodes), device=x.device,
                 inputs=[
                     surf.bvh.id, surf.reference_node, surf.conn, surf.seg_active,
-                    surf.excluded_csr_indptr, surf.excluded_csr_indices, surf.search_depth,
+                    *direction.candidate_csr, surf.search_depth,
                     surf.stiffness, direction.slave_nodes, x, v, mass, status, wp.float64(dt_old),
                     scalar(spec.vis_n), scalar(spec.friction_coeff), normal, friction, nodal_k, dt_min,
                     horizon, nodal_kc, start, predicted, bc_mask, phases, prior_n, prior_t, sweep,

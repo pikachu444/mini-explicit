@@ -21,9 +21,26 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.elements._kernel_common import make_material_dispatch
+from miniexp.elements._kernel_common import STATUS_LOAD_NUMERICS, make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision, get_precision
+
+
+@wp.kernel(enable_backward=False)
+def merge_tet4_forces(
+    nodes: wp.array(dtype=wp.int32),
+    sums: wp.array(dtype=wp.vec3d),
+    f: wp.array(dtype=wp.vec3f),
+    status: wp.array(dtype=wp.int32),
+):
+    """One writer per touched node. Preserve contributions from earlier blocks."""
+    i = wp.tid()
+    node = nodes[i]
+    total = wp.vec3f(wp.vec3d(f[node]) + sums[i])
+    if not wp.isfinite(total):
+        wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+        return
+    f[node] = total
 
 
 @functools.lru_cache(maxsize=2)
@@ -167,7 +184,8 @@ def _build_tet4_kernels(
         elem_ids: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
         v: wp.array(dtype=vec3_t),
-        f: wp.array(dtype=vec3_t),
+        f: wp.array(dtype=wp.vec3d),
+        force_conn: wp.array2d(dtype=wp.int32),
         elem_mat_idx: wp.array(dtype=wp.int32),
         elem_prop_idx: wp.array(dtype=wp.int32),
         mat_params_arr: wp.array(dtype=MatParams),
@@ -317,10 +335,13 @@ def _build_tet4_kernels(
             return
 
         stress[e] = sig_new
-        wp.atomic_add(f, n0, f0)
-        wp.atomic_add(f, n1, f1)
-        wp.atomic_add(f, n2, f2)
-        wp.atomic_add(f, n3, f3)
+        # A large number of tetrahedra can share a node. Summing their
+        # cancelling forces at working precision amplifies scatter-order
+        # differences before the first kick. Reduce in double on both devices.
+        wp.atomic_add(f, force_conn[e, 0], wp.vec3d(f0))
+        wp.atomic_add(f, force_conn[e, 1], wp.vec3d(f1))
+        wp.atomic_add(f, force_conn[e, 2], wp.vec3d(f2))
+        wp.atomic_add(f, force_conn[e, 3], wp.vec3d(f3))
         if dt_old > f_t(0.0):
             wp.atomic_add(energy_buf, 0, dE_int)
         wp.atomic_min(dt_min_buf, 0, dt_e)

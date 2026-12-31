@@ -30,6 +30,7 @@ import numpy as np
 
 from miniexp.model.core import Model
 from miniexp.model.entities import ElementBlock
+from miniexp.model.history import PENALTY_TIED_HISTORY_SLOTS, TIED_HISTORY_SLOTS
 
 if TYPE_CHECKING:
     from miniexp.model.contact import ContactDirection, ExtractedSurface
@@ -176,8 +177,7 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     if model.rigid_walls:
         total += model.num_nodes * 2 * 8  # wall projection displacement and speed bounds
     end = model.output.t_end if model.output else 0.0
-    if any(0 < t < end for spec in model.contacts for t in (spec.t_start, spec.t_stop)):
-        total += model.num_nodes * 6 * 8  # split impulses at window boundaries
+    has_window = False
     scratch = 0
     # A single potential scalar is shared by the two directions. All trees
     # coexist, but only one is rebuilt or checked for packing loss at a time.
@@ -185,6 +185,7 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     coordinates = model.nodes
     for spec in model.contacts:
         if spec.edge_contact:
+            has_window |= 0 < spec.t_start < end or 0 < spec.t_stop < end
             resident, temporary = _edge_bytes(model, spec, blocks, coordinates, fsize)
             total += resident
             scratch = max(scratch, temporary)
@@ -204,6 +205,8 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
 
     for direction, data, unified in surfaces():
         spec = direction.spec
+        if not direction.fully_excluded:
+            has_window |= 0 < spec.t_start < end or 0 < spec.t_stop < end
         n = len(data.conn)
         # Connectivity, activity, area, half thickness, gap or signed search
         # depth, stiffness, two float3 boxes.
@@ -221,6 +224,8 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
             entries = sum(block.conn.shape[1] * int(np.count_nonzero(data.parent_block == b))
                           for b, block in enumerate(blocks))
             total += 8 * (model.num_nodes + 1) + 4 * entries
+            if direction.pair_exclusions is not None:
+                total += sum(a.nbytes for a in direction.pair_exclusions)
             if spec.edge_mode and np.any(data.half_thickness):
                 total += _shell_edge_bytes(data, fsize, history=unified and spec.friction_coeff > 0)
             if unified:
@@ -254,6 +259,8 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
             total += 8  # singular cutoff count and representative index
         if spec.friction_form == "incremental":
             total += len(spec.slave_nodes) * 4 * (8 + 3 * fsize)
+    if has_window:
+        total += model.num_nodes * 6 * 8  # split impulses at window boundaries
     return total, scratch
 
 
@@ -278,6 +285,9 @@ def estimate_model_memory(
     has_rot = any(b.has_rotational_dofs for b in blocks)
     # x0, x, v, a, f (5 * vec3) + mass, base_point_mass (2 * float64) + node_elem_count, bc_mask (2 * int32)
     nodal_bytes = n_nodes * (5 * 3 * fsize + 2 * 8 + 2 * 4)
+    if fsize == 4:
+        # Compensated accumulation of single-precision position increments.
+        nodal_bytes += 3 * fsize * n_nodes
     if has_rot:
         # omega, alpha, moment (3 * vec3) + rot_mass (float64)
         nodal_bytes += n_nodes * (3 * 3 * fsize + 8)
@@ -288,6 +298,27 @@ def estimate_model_memory(
     element_bytes = sum(int(estimator(b, norm)) for b in blocks)
 
     contact_bytes, tree_scratch = _penalty_bytes(model, blocks, fsize) if model.contacts else (0, 0)
+    mapping = model.build_tied_mapping() if model.ties else None
+    history_slots = 0
+    if mapping is not None and mapping.penalty_stiffness is not None:
+        # Secondary, four main IDs and weights, k, c, stabilized k, local displacement.
+        contact_bytes += len(mapping.secondary) * (4 + 16 + 32 + 3 * 8 + 24)
+        # Force, nodal stiffness, elastic and viscous bounds, two energies, maximum rate.
+        contact_bytes += n_nodes * (24 + 8 + 16) + 3 * 8
+        history_slots = PENALTY_TIED_HISTORY_SLOTS
+    elif mapping is not None:
+        history_slots = TIED_HISTORY_SLOTS
+        # Secondary, four main IDs and weights, four transpose slots, saved force.
+        rows = len(mapping.secondary)
+        contact_bytes += rows * (4 + 16 + 32 + 16 + 24)
+        # Independent masses, dependent mask, CSR offsets, work and two peaks.
+        contact_bytes += n_nodes * (8 + 4) + 4 * (n_nodes + 1) + 3 * 8
+        if mapping.rotational:
+            # Effective inertia plus moment, reference and current arms,
+            # reference normal and the unit quaternion for each row.
+            contact_bytes += 8 * n_nodes + rows * (4 * 24 + 32)
+            # Four node indices and one transported material normal per shell.
+            contact_bytes += mapping.shell_cells.nbytes + len(mapping.shell_cells) * 3 * 8
     temp_init_bytes = max(temp_init_bytes, tree_scratch)
     for rw in model.rigid_walls:
         # RigidWallHandler packs each slave once to avoid concurrent writes.
@@ -311,6 +342,7 @@ def estimate_model_memory(
 
     # Tiny scalar buffers (dt_min, energy_buf, ke_buf, mom_buf, status_buf)
     scalar_bytes = fsize + 7 * 8 + 8 + 24 + 16
+    scalar_bytes += 8 * history_slots
     total = nodal_bytes + temp_init_bytes + element_bytes + contact_bytes + load_bytes + scalar_bytes
     return MemoryBreakdown(
         precision=norm,

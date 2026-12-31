@@ -33,6 +33,7 @@ from miniexp.model import (
 
 from .edge_contact import _PendingType11
 from .symmetric_contact import _PendingSymmetricContact
+from .tied import _PendingType2
 
 if TYPE_CHECKING:
     from .starter import _RadState
@@ -55,6 +56,9 @@ def _apply_unit_scale(st: _RadState) -> None:
     st.nodes = [(nid, x * f_l, y * f_l, z * f_l) for nid, x, y, z in st.nodes]
     for interface in st.interfaces.values():
         ctx = interface.ctx
+        if isinstance(interface, _PendingType2):
+            interface.dsearch = _scaled_contact(interface.dsearch, f_l, "dsearch", ctx)
+            continue
         interface.t_start = _scaled_contact(interface.t_start, u.time, "t_start", ctx)
         if interface.t_stop != math.inf:  # Omitted stop is the sole unlimited-window sentinel.
             interface.t_stop = _scaled_contact(interface.t_stop, u.time, "t_stop", ctx)

@@ -133,6 +133,65 @@ def test_rigid_velocity_float32(device: str) -> None:
     assert vm == pressure == ie == 0.
 
 
+def test_tet4_shared_force_reduction(device: str) -> None:
+    """Preserve small nodal loads between cancelling element contributions."""
+    nodes = np.vstack((UNIT_TET, -UNIT_TET[2:]))
+    cells = np.array([[0, 1, 2, 3], [0, 1, 3, 4], [0, 1, 4, 5]])
+    solver = Solver(_solid(nodes, cells), SolverConfig(device=device, precision="float32"))
+    _, block = solver.block_states[0]
+    storage = (block.force_conn, block.force_nodes, block.force_sums)
+    assert sum(a.capacity for a in storage) == 4 * cells.size + 28 * len(nodes)
+    initial = np.zeros((len(nodes), 3), np.float32)
+    initial[0, 0] = 4.  # Contribution already present from another block.
+    solver.f.assign(initial)
+    stress = np.zeros((len(cells), 3, 3), np.float32)
+    stress[:, 0, 0] = [6 * 2**26, 6., -6 * 2**26]
+    block.stress.assign(stress)
+    solver.dt_min_buf.fill_(1.)
+    solver._launch_internal_forces(0., .9)
+    assert solver.status_buf.numpy()[0] == STATUS_OK
+    expected = initial.copy()
+    expected[:2, 0] += [1., -1.]
+    np.testing.assert_array_equal(solver.f.numpy(), expected)
+    # An inactive element must never contribute a stale reduction on the next call.
+    block.active.zero_()
+    solver._launch_internal_forces(0., .9)
+    np.testing.assert_array_equal(solver.f.numpy(), expected)
+
+
+def test_tet4_sparse_force_merge(device: str) -> None:
+    """Distinct material blocks share one node and use different local numbering."""
+    model = _solid(np.vstack((UNIT_TET, -UNIT_TET[1:])))
+    model.add_material(JohnsonCookMaterial(2, "plastic", RHO, E=E, A=2.e8, B=1.e9))
+    model.add_part(Part(2, "second", 2, 1))
+    model.add_elements("tet4", 2, [[0, 5, 4, 6]], elem_ids=[72])
+    solver = Solver(model, SolverConfig(device=device, precision="float32"))
+    assert len(solver.block_states) == 2
+    for _, block in solver.block_states:
+        assert len(block.force_nodes) == 4
+        amplitude = 6. if 1 in block.block.conn else 18.
+        block.stress.assign(np.diag([amplitude, 0., 0.]).astype(np.float32)[None])
+    solver.dt_min_buf.fill_(1.)
+    solver._launch_internal_forces(0., .9)
+    assert solver.status_buf.numpy()[0] == STATUS_OK
+    expected = np.zeros((7, 3), np.float32)
+    expected[[0, 1, 4], 0] = [-2., -1., 3.]
+    np.testing.assert_array_equal(solver.f.numpy(), expected)
+
+
+def test_tet4_force_cast_overflow(device: str) -> None:
+    solver = Solver(_solid(), SolverConfig(device=device, precision="float32"))
+    _, block = solver.block_states[0]
+    initial = np.zeros((4, 3), np.float32)
+    initial[0, 0] = np.finfo(np.float32).max
+    solver.f.assign(initial)
+    block.stress.assign(np.diag([1.e38, 0., 0.]).astype(np.float32)[None])
+    solver.dt_min_buf.fill_(1.)
+    solver._launch_internal_forces(0., .9)
+    with pytest.raises(RuntimeError, match="Nonfinite assembled force"):
+        solver._check_status_or_raise(1, 0.)
+
+
 def test_failure_threshold_parity() -> None:
     m = _solid(mat=JohnsonCookMaterial(1, "steel", 7800., E=2e11, A=2e8, B=1e9, eps_max=.003))
     m.add_inivel([3], vx=20., vz=5836.45654296875)
@@ -763,7 +822,8 @@ def test_mixed_vtu_and_memory(tmp_path: Path, device: str) -> None:
         tet_bytes = get_element_handler("tet4").estimate_block_bytes(blocks[1], prec)
         # Padded material and failure structs, float64 density and two auxiliary sentinels.
         fixed = (31 + 6) * size + 8 + size + 4
-        assert tet_bytes == 40 + 11 * size + fixed + 3 * size
+        force_scratch = 4 * 4 + 4 * (4 + 24) if size == 4 else 0
+        assert tet_bytes == 40 + 11 * size + fixed + 3 * size + force_scratch
         expected = tet_bytes + get_element_handler("hex8").estimate_block_bytes(blocks[0], prec)
         # Both Warp-free fallback and handler-aware plan reserve three property
         # scalars for tet4 and five for hex8.

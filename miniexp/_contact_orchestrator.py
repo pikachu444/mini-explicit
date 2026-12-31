@@ -134,6 +134,7 @@ class _ContactOrchestrator:
     a: wp.array
     f: wp.array
     mass: wp.array
+    effective_mass: wp.array
     bc_mask: wp.array
     node_elem_count: wp.array
     dt_min_buf: wp.array
@@ -146,9 +147,7 @@ class _ContactOrchestrator:
         model = self.model
         self.contact_states: list[Any] = []
         self._contact_ids = model.contact_interface_ids()
-        self._contact_events = sorted({
-            t for spec in model.contacts for t in (spec.t_start, spec.t_stop) if 0.0 < t < self.output.t_end
-        })
+        events: set[float] = set()
         if model.contacts:
             from miniexp.contact.penalty import PenaltyContactHandler
 
@@ -161,8 +160,7 @@ class _ContactOrchestrator:
             self.contact_normal_force = wp.zeros(self.num_nodes, dtype=wp.vec3d, device=self.device)
             self.contact_friction_force = wp.zeros_like(self.contact_normal_force)
             self._contact_v_start = wp.empty_like(self.v)
-            self._prior_n = wp.zeros_like(self.contact_normal_force) if self._contact_events else self.contact_normal_force
-            self._prior_t = wp.zeros_like(self.contact_normal_force) if self._contact_events else self.contact_friction_force
+
             free_massless = (mass_check <= 0) & ((bc_np & 7) != 7)
             for spec in model.contacts:
                 args = (
@@ -180,6 +178,13 @@ class _ContactOrchestrator:
                 else:
                     state = PenaltyContactHandler(*args)
                 self.contact_states.append(state)
+                # A permanently empty interface has no impulse discontinuity.
+                # A single surviving direction still needs both window events.
+                if not getattr(state, "fully_excluded", False):
+                    events.update(t for t in (spec.t_start, spec.t_stop) if 0.0 < t < self.output.t_end)
+            self._prior_n = wp.zeros_like(self.contact_normal_force) if events else self.contact_normal_force
+            self._prior_t = wp.zeros_like(self.contact_friction_force) if events else self.contact_friction_force
+        self._contact_events = sorted(events)
 
         # Initialize rigid walls (M1) if present
         self.rwall_states: list[Any] = []
@@ -225,7 +230,7 @@ class _ContactOrchestrator:
                 # Reuse acceleration and work buffers until the actual kick.
                 wp.launch(
                     self._kernels["predict_contact_velocity"], dim=self.num_nodes, device=self.device,
-                    inputs=[self.v, self.f, self.mass, self.bc_mask, self.dt_min_buf, wp.float64(dt_old),
+                    inputs=[self.v, self.f, self.effective_mass, self.bc_mask, self.dt_min_buf, wp.float64(dt_old),
                             self.prec.wp_float(horizon), self._contact_horizon, self.a, self._contact_v_start,
                             int(event is not None), self._prior_n, self._prior_t, self.contact_normal_force,
                             self.contact_friction_force, self.status_buf],
@@ -240,7 +245,7 @@ class _ContactOrchestrator:
             for state in self.contact_states:
                 state.apply(
                     cycle, t, dt_old, dt12, self._contact_horizon, deleted and not sweep,
-                    self.x, self.v, self.mass, self.status_buf,
+                    self.x, self.v, self.effective_mass, self.status_buf,
                     self.contact_normal_force, self.contact_friction_force,
                     self.nodal_k_contact, self.dt_min_buf, self.node_elem_count, self._contact_kc,
                     self.a if sweep else self.v, self._contact_v_start if sweep else self.v,
@@ -248,7 +253,7 @@ class _ContactOrchestrator:
                 )
             wp.launch(
                 self._kernels["limit_contact_dt"], dim=self.num_nodes, device=self.device,
-                inputs=[self.mass, self.nodal_k_contact, self._contact_kc, self.f,
+                inputs=[self.effective_mass, self.nodal_k_contact, self._contact_kc, self.f,
                         self.contact_normal_force, self.contact_friction_force, self._prior_n, self._prior_t,
                         not sweep and event is None, self.energy_buf, self.dt_min_buf,
                         self.prec.wp_float(self.output.cfl), self.bc_mask, self.status_buf],

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from graphlib import TopologicalSorter
 import importlib.util
@@ -94,6 +94,13 @@ def _imports_in_tree(tree: ast.Module, package: str, *, runtime_only: bool) -> L
     return [module for _, module in _import_edges(tree, package)]
 
 
+def _import_name(call: ast.Call, refs: _References) -> str | None:
+    target = call.args[0] if call.args else next(
+        (kw.value for kw in call.keywords if kw.arg == "name"), None
+    )
+    return _string_value(target, refs.strings)
+
+
 def _import_edges(tree: ast.Module, package: str) -> Iterator[tuple[ast.AST, str]]:
     """Keep the import site for checks that depend on where a dependency is loaded."""
     refs = _References(tree)
@@ -109,11 +116,8 @@ def _import_edges(tree: ast.Module, package: str) -> Iterator[tuple[ast.AST, str
         elif isinstance(node, ast.Call) and any(
             refs.key(target) in loaders for target in refs.direct_targets(node.func)
         ):
-            target = node.args[0] if node.args else next(
-                (kw.value for kw in node.keywords if kw.arg == "name"), None
-            )
             # Internal edges must be explicit, including lazy imports inside functions.
-            module = _string_value(target, refs.strings)
+            module = _import_name(node, refs)
             assert module and module.split(".")[0] not in {"", "miniexp"}, (
                 f"{package}:{node.lineno} dynamic import {ast.unparse(node)}"
             )
@@ -221,6 +225,29 @@ def _string_values(
     elif isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
         if isinstance(node.func, ast.Name) and refs is not None and refs.key(node.func) == "str":
             yield from decimal(node.args[0], "")
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "join":
+            # Fold literal sequences only. Never iterate a user expression or
+            # expand a long separator into an unbounded intermediate string.
+            items = node.args[0]
+            if isinstance(items, ast.Name) and refs is not None:
+                key = refs.symbols[items]
+                bindings = refs.writes.get(key, ())
+                # A second use could mutate or expose a list before this join.
+                if len(bindings) == 1 and refs.read_counts[key] == 1:
+                    items = bindings[0]
+            if not isinstance(items, (ast.List, ast.Tuple)) or len(items.elts) > 64:
+                return
+            sep = _string_value(node.func.value, strings)
+            if sep is None:
+                return
+            values = []
+            for item in items.elts:
+                literal = _string_value(item, strings)
+                if literal is None:
+                    return
+                values.append(literal)
+            if sum(map(len, values)) + max(0, len(values) - 1) * len(sep) <= 4096:
+                yield sep.join(values)
         elif isinstance(node.func, ast.Attribute) and node.func.attr == "format":
             for template in parts(node.func.value):
                 field = re.fullmatch(r"([^{}]*)\{0?(?:!s)?(?::([^{}]*))?\}([^{}]*)", template)
@@ -238,6 +265,16 @@ def _string_values(
 def _string_value(node: ast.expr | None, strings: dict[ast.Name, str]) -> str | None:
     # Dynamic imports and Warp options require one unambiguous value.
     return next(_string_values(node, strings), None)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    'sep.join(["a", "b"])', '"".join(["a", value])', '"".join(make_parts())',
+    '"".join(["a", *tail])', '"".join(["a", 1])', '"".join(["a"] * 1000)',
+    pytest.param(f'{"x"*4096!r}.join(["a", "b"])', id="oversized-separator"),
+])
+def test_dynamic_or_oversized_join_is_not_folded(source: str) -> None:
+    assert _string_value(ast.parse(source, mode="eval").body, {}) is None
 
 
 _Symbol = str | tuple[ast.AST, str]
@@ -425,6 +462,8 @@ class _References:
 
     def __init__(self, tree: ast.Module) -> None:
         self.symbols, self.writes, indexed = _lexical_bindings(tree)
+        self.read_counts = Counter(key for node, key in self.symbols.items()
+                                   if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load))
         self.imports = {
             key: _referenced_name(node) for node, key in self.symbols.items() if isinstance(node, ast.alias)
         }
@@ -923,6 +962,7 @@ def test_rebound_type_checking_retains_runtime_import(source: str) -> None:
     'from importlib import import_module as load\nload(name="miniexp.solver")',
     'import importlib\nload = importlib.import_module\nload("..solver", __package__)',
     'import importlib\nload = getattr(importlib, "import_module")\nload("miniexp.solver")',
+    'import importlib\ngetattr(importlib, "_".join(["import", "module"]))("miniexp.solver")',
     'import importlib\nread = getattr\nread(importlib, "import_module")("miniexp.solver")',
     'import importlib\nfrom builtins import getattr as read\n'
     'load = read(importlib, "import_module")\nload("miniexp.solver")',
@@ -1011,6 +1051,8 @@ def test_dynamic_external_import_still_visible_to_layer_checks() -> None:
 # use both public card names and older reader aliases for the same switches.
 _CONTACT_FLAGS = {
     "type2", "type7", "type11", "type24", "type25", "idel11", "line_ids", "line_idm",
+    "spotflag", "isearch", "idel2",
+    "wflag", "ibuc", "iproj", "surf_ids", "grnd_ids",
     "istf", "type7_istf", "ithe", "i_th", "igap", "iedge", "multimp", "ibag",
     "idel", "idel7", "icurv", "iadm", "itied", "ists", "irem_gap", "irem_i2",
     "ikrem", "icog", "ibc", "deactivate_x_bc", "deactivate_y_bc", "deactivate_z_bc",
@@ -1087,6 +1129,10 @@ def test_contact_ir_decimal_formats(expr: str) -> None:
     "self.Igap = 1",
     "def build(idel7): pass",
     'getattr(spec, "Inacti")',
+    'getattr(spec, "".join(("Spot", "flag")))',
+    'getattr(spec, "".join(["Spot", "fl" + "ag"]))',
+    'parts = ["Spot", "flag"]\ngetattr(spec, "".join(parts))',
+    'SEP = "_"\ngetattr(spec, SEP.join(["Irem", "i2"]))',
     'PREFIX = "Ig"\ngetattr(spec, PREFIX + "ap0")',
     'prefix = "i"\nspec.__dict__[f"{prefix}shape"]',
     'for prefix in ["Ip"]:\n    getattr(spec, prefix + "stif")',
@@ -1109,6 +1155,8 @@ def test_contact_ir_decimal_formats(expr: str) -> None:
     "PenaltyContact(inacti=1000)",
     *(f"class PenaltyContact:\n    {flag}: int = 0" for flag in (
         "Istf", "Igap", "Idel", "Idel7", "Inacti", "Iform", "Ifric", "Ifiltr",
+        "Spotflag", "Isearch", "Idel2",
+        "WFLAG", "IBUC", "IPROJ", "surf_IDs", "grnd_IDs",
         "Ithe", "Iadm", "Icurv", "Irem_gap", "Irem_i2", "Ibag", "Iedge", "Ivis2",
         "Multimp", "Itied", "Ists", "IBC", "Ithe_form", "Nradm", "Fric_ID",
         "Igap0", "Ishape", "IPSTIF", "Ithick", "Ipen0", "Ipen_max", "ILEV", "TYPE24_Idel",
@@ -1120,13 +1168,18 @@ def test_contact_ir_flag_mutations(source: str) -> None:
         _check_contact_ir(ast.parse(source))
 
 
+@pytest.mark.host
+def test_mutated_join_parts_are_not_constants() -> None:
+    _check_contact_ir(ast.parse('parts = ["Spot", "flag"]\nparts[0] = "my"\ngetattr(spec, "".join(parts))'))
+
+
 def _shared_layer_paths() -> list[Path]:
     root = REPO_ROOT / "miniexp"
     return [
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
-        root / "model/edge_contact.py", root / "model/shell_edges.py",
+        root / "model/edge_contact.py", root / "model/shell_edges.py", root / "model/tied.py",
         root / "solver.py", root / "_solver_kernels.py", root / "_contact_orchestrator.py",
         root / "resources.py",
     ]
@@ -1174,6 +1227,7 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
 @pytest.mark.host
 @pytest.mark.parametrize("source", [
     'type(m).__name__ == "Elastic" + "Material"',
+    'getattr(model, "".join(("Elastic", "Material")))',
     'BASE = "Elastic"\ngetattr(model, BASE + "Material")',
     'BASE = "Other"\ndef f():\n    BASE = "Elastic"\n    return vars(model)[BASE + "Material"]',
     'BASE = "Elastic"\ndef f():\n    prefix = BASE\n    return getattr(model, prefix + "Material")',
@@ -1551,6 +1605,15 @@ def _warp_names(tree: ast.Module, refs: _References) -> dict[ast.expr, str]:
             modules.update(refs.symbols[a] for a in node.names if a.name == "warp")
         elif isinstance(node, ast.ImportFrom) and node.module == "warp":
             names.update((refs.symbols[a], a.name) for a in node.names)
+    loaders = refs.aliases({"__import__"}, direct=True)
+    for key, value in refs.assignments:
+        if not isinstance(value, ast.Call) or _import_name(value, refs) != "warp":
+            continue
+        func = value.func
+        if ((isinstance(func, ast.Name) and refs.key(func) in loaders)
+                or (isinstance(func, ast.Attribute) and func.attr == "import_module"
+                    and refs.imports.get(refs.key(func.value)) == "importlib")):
+            modules.add(key)
     if not modules and not names:
         return {}
     modules = refs.aliases(modules, direct=True)
@@ -1587,6 +1650,7 @@ def _warp_names(tree: ast.Module, refs: _References) -> dict[ast.expr, str]:
 
 @pytest.mark.host
 @pytest.mark.parametrize("statement, decorator, expected", [
+    ('wp = __import__("warp")', "wp.kernel()", "kernel"),
     ("import warp as wp", 'getattr(wp, "ker" + "nel")()', "kernel"),
     ("import warp as w", "w.kernel()", "kernel"),
     ("import warp as wp\nw = wp", "w.kernel()", "kernel"),
@@ -1622,6 +1686,8 @@ _HOST_ONLY_MODULES = {
     "miniexp/contact/edge.py",
     "miniexp/contact/surface.py",
     "miniexp/contact/symmetric.py",
+    "miniexp/contact/tied.py",
+    "miniexp/contact/penalty_tied.py",
     "miniexp/contact/shell_contact.py",
     "miniexp/contact/_shell_edges.py",
     "miniexp/solver.py",
@@ -1778,6 +1844,24 @@ def test_warp_getattr_mutations(decorator: str) -> None:
     tree = ast.parse(f"import warp as wp\n@{decorator}\nclass Probe: pass")
     with pytest.raises(AssertionError, match="set_module_options"):
         _check_warp_module(tree, "probe.py")
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("imports", [
+    'import importlib\nw = importlib.import_module("warp")',
+    'load = __import__\nw = load("warp")',
+    'w = __import__(name="warp")',
+])
+def test_dynamic_warp_import_requires_options(imports: str) -> None:
+    tree = ast.parse(f"{imports}\n@w.kernel()\ndef probe(): pass")
+    with pytest.raises(AssertionError, match="set_module_options"):
+        _check_warp_module(tree, "probe.py")
+
+
+@pytest.mark.host
+def test_unrelated_module_loader_is_not_warp() -> None:
+    tree = ast.parse('w = plugin.import_module("warp")\n@w.kernel()\ndef probe(): pass')
+    assert not _check_warp_module(tree, "probe.py")
 
 
 @pytest.mark.host

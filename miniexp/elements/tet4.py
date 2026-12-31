@@ -26,7 +26,7 @@ from miniexp.elements._common import (
     run_block_init_geom,
     upload_block_indices,
 )
-from miniexp.elements._tet4_kernels import _build_tet4_kernels
+from miniexp.elements._tet4_kernels import _build_tet4_kernels, merge_tet4_forces
 from miniexp.model import ElementBlock
 from miniexp.precision import Precision
 
@@ -59,6 +59,9 @@ class Tet4BlockState:
     fail_state: Any
     n_state: int
     n_fail_state: int
+    force_conn: Any = None
+    force_nodes: Any = None
+    force_sums: Any = None
     _x0_init: Any = None
 
 
@@ -89,6 +92,13 @@ class Tet4Handler:
         n_elem = int(conn.shape[0])
         n_state, n_fail = int(mat_spec.n_state), int(fail_spec.n_fail_state)
         f_t, m_t = prec.wp_float, prec.wp_mat33
+        force_conn = force_nodes = force_sums = None
+        if prec.name == "float32":
+            # Avoid a mesh-sized accumulator per material block.
+            touched, inverse = np.unique(block.conn, return_inverse=True)
+            force_nodes = wp.array(touched, dtype=wp.int32, device=device)
+            force_conn = wp.array(inverse.reshape(block.conn.shape), dtype=wp.int32, device=device)
+            force_sums = wp.zeros(len(touched), dtype=wp.vec3d, device=device)
         return Tet4BlockState(
             block=block, device=device, prec=prec, kernels=kernels, n_elem=n_elem,
             conn=conn,
@@ -103,6 +113,7 @@ class Tet4Handler:
             state=wp.zeros((n_elem, max(1, n_state)), dtype=f_t, device=device),
             fail_state=wp.zeros((n_elem, max(1, n_fail)), dtype=f_t, device=device),
             n_state=n_state, n_fail_state=n_fail,
+            force_conn=force_conn, force_nodes=force_nodes, force_sums=force_sums,
             _x0_init=(
                 nodes if isinstance(nodes, wp.array)
                 else wp.array(nodes, dtype=wp.vec3d, device=device)
@@ -148,15 +159,23 @@ class Tet4Handler:
     ) -> None:
         b = block_state
         f_t = b.prec.wp_float
+        target, indices = f, b.conn
+        if b.force_sums is not None:
+            target, indices = b.force_sums, b.force_conn
+            target.zero_()
         wp.launch(
             b.kernels["internal_forces"], dim=b.n_elem, device=b.device,
             inputs=[
-                b.conn, b.elem_ids, x, v, f, b.elem_mat_idx, b.elem_prop_idx,
+                b.conn, b.elem_ids, x, v, target, indices, b.elem_mat_idx, b.elem_prop_idx,
                 b.mat_params_arr, b.aux_f, b.aux_i, b.fail_params_arr, b.prop_params_arr,
                 b.vol0, b.active, b.stress, b.state, b.fail_state,
                 f_t(dt_old), f_t(cfl), dt_min_buf, energy_buf, status_buf,
             ],
         )
+
+        if b.force_sums is not None:
+            wp.launch(merge_tet4_forces, dim=len(b.force_nodes), device=b.device,
+                      inputs=[b.force_nodes, b.force_sums, f, status_buf])
 
     def extract_cell_fields(self, block_state: Tet4BlockState) -> Dict[str, np.ndarray]:
         return extract_solid_cell_fields(block_state)

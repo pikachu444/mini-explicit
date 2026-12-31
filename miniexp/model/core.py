@@ -17,6 +17,7 @@ import numpy as np
 
 from miniexp.model.contact import PenaltyContact
 from miniexp.model.edge_contact import EdgeContact
+from miniexp.model.tied import TiedContact, TiedMapping, build_tied_mapping
 from miniexp.model.entities import (
     BoundaryCondition, ConcentratedLoad, ELEM_NODE_COUNTS, ElementBlock, ElementMesh,
     InitialVelocity, OutputRequest, Part, PointMass, Property, RigidWall,
@@ -54,6 +55,7 @@ class Model:
         self.loads: List[ConcentratedLoad] = []
         self.rigid_walls: List[RigidWall] = []
         self.contacts: List[PenaltyContact | EdgeContact] = []
+        self.ties: List[TiedContact] = []
         self.output: Optional[OutputRequest] = None
 
     @property
@@ -194,6 +196,15 @@ class Model:
         indices = _node_indices(node_indices, "ConcentratedLoad")
         self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz), curve_id))
 
+    def add_tie(self, tie: TiedContact) -> None:
+        if not isinstance(tie, TiedContact):
+            raise ValueError("Model.add_tie requires a TiedContact")
+        self.ties.append(tie)
+
+    def build_tied_mapping(self) -> TiedMapping:
+        """Resolve the current constraints from the undeformed geometry."""
+        return build_tied_mapping(self)
+
     def add_contact(self, contact: PenaltyContact | EdgeContact) -> None:
         if not isinstance(contact, (PenaltyContact, EdgeContact)):
             raise ValueError("Model.add_contact requires a PenaltyContact or EdgeContact")
@@ -202,7 +213,7 @@ class Model:
     def contact_interface_ids(self) -> tuple[int, ...]:
         """Resolve diagnostic IDs in model order without modifying shared inputs."""
         explicit: set[int] = set()
-        for contact in self.contacts:
+        for contact in (*self.contacts, *self.ties):
             if contact.interface_id is not None:
                 iid = _check_int32_id(contact.interface_id, "interface_id")
                 if iid in explicit:
@@ -447,6 +458,9 @@ class Model:
                 _validate_node_indices(rw.node_indices, n_nodes, f"RigidWall({rw.wall_id})")
             if rw.radius is not None and (not math.isfinite(rw.radius) or rw.radius <= 0.0):
                 raise ValueError(f"RigidWall radius must be positive and finite, got {rw.radius}")
+
+        if self.ties:
+            self.build_tied_mapping()
 
         if self.output is not None:
             self.output.validate()

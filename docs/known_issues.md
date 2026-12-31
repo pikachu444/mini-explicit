@@ -1,5 +1,202 @@
 # Known Issues & Deferred Items
 
+## M11 Stage C · TYPE2 Spotflag 25 operating limits
+
+The [Stage C verification contract](m11.md#c단계-페널티-결합의-검증-계약)
+covers initially coincident exterior hex8 faces. Both native pull decks
+mapped all expected secondary nodes (4 and 9). The largest relative
+response difference across CPU and CUDA in both precisions was 2.095%
+for cumulative dissipation on the nine-tie deck (10% limit). Both the
+correctness and design reviews ended after two rounds. The final review
+decision was BLOCK. The subsequent corrections have regression evidence
+and have received no further independent review.
+
+### Collapsed reference edge in a tied hex8
+
+The second review found that float64 solver construction accepted an
+upper hex8 with distinct nodes 8 and 9 (zero-based) at the same original
+position. A positive volume at the cell center can coexist with a
+zero-length edge. This failure occurs before any float32 rounding.
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_m11_penalty_mechanics.py::test_penalty_solver_reference_edge -v
+.venv\Scripts\python.exe -m pytest tests/test_m11_penalty_mapping.py -k "reference_edge" -v
+```
+
+The shared model check in `miniexp/model/tied.py::_exterior` now tests
+all 12 edges of each hex8 incident on either side of the tie before
+precision conversion. Exact equality of the endpoints within one edge
+is rejected. Separate cells can still have coincident interface nodes.
+The reader preserves a width of 1.25×10⁻⁷. Separate CPU and CUDA runs in
+both precisions rejected width zero and completed one step at width 2⁻²⁰.
+The reported energy agreed across devices at each precision.
+The latter is a representability check, with no claim of mesh quality.
+
+### Unique main facet and stored coordinates
+
+OpenCourant `b86362f3`, `starter/source/interfaces/inter3d1/i2trivox.F90`
+lines 205–329 and `i2dst3.F` lines 218–232, retains the first candidate
+when both distance and `max(|S|, |T|)` tie. On a shared edge or corner,
+changing the input order changed the pre-fix penalty stiffness from
+24.67 to 60.89 MN/m in the audit case. Zero-weight corners still affect
+the mean stiffness, harmonic mass, damping and moment balance.
+
+Spotflag 25 now rejects multiple eligible main facets in either order.
+Spotflag 0 and 5 still accept equivalent nonzero weights on the same
+global nodes. The float32 geometry check uses the independently stored
+penalty coordinates when testing for collapsed or reversed cell edges.
+The two regressions cover both facet orders and all three coordinate axes.
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_m11_penalty_mapping.py -k "unique_facet or actual_packed_edge" -v
+```
+
+### Finite slip and rotation
+
+OpenCourant `b86362f3`, `common_source/interf/i2pen_rot.F` lines 62–65
+and 114–121, uses the initial `SKEW` for the relative velocity. With zero
+initial offset this gives `Qᵀ(v_s − Σⱼ Hⱼ vⱼ)` even after slip.
+`common_source/interf/i2loceq.F` lines 62–141 balances the forces about
+the **current** separation. In mini-explicit the transpose of that
+force distribution also determines the relative velocity. This keeps
+nodal power equal to the negative local force–velocity product, including
+zero power under instantaneous rigid spin after slip. The velocity
+expressions agree at zero current separation. Check the effect of this
+difference before interpreting results with finite slip and rotation.
+
+<a id="M11-block"></a>
+## M11 Stage B · correction history and operating limits
+
+The first Stage B review blocked qualification on the original decks.
+The commands below exercise the corresponding regressions in the current
+tree. The initial limits still apply. Each result describes the stated
+devices and cases only. See [the M11 verification report](m11.md) for
+the deck, sampling clocks and mesh controls.
+
+<a id="M11-hex8-bending"></a>
+### Nonmatching hex8 cantilever
+
+**Accepted limitation at M11 closure.** The user accepted the mesh sensitivity
+of absolute bending stiffness in the two-layer hex8 model. The original
+tie-transfer tolerances remain in force. The Stage C review decision and
+post-review corrections are recorded separately above.
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_m11_bending.py -k "hex8 or solid" -v -s
+```
+
+The original 10×(2→4)×2 bar failed against the continuous 10×4×2 bar.
+The first and last counts are the axial and through-thickness divisions.
+Relative errors for tip displacement, tip rotation and interface strain
+energy were 9.439%, 8.044% and 13.439% in float64 and 9.440%, 8.026% and
+13.440% in float32. Limits remain 3%, 3% and 5%. The matching seam
+reproduced the continuous bar. The two monolithic widths showed different
+hourglass stiffness, and the refined 20×(2→4)×4 case passed.
+
+After the linear elastic hourglass stiffness and time-step corrections,
+the same **two-layer** comparison gave errors below 0.004% on both
+devices in both precisions. Each row uses the corresponding continuous mesh.
+
+| Device and precision | Tip displacement | Tip rotation | Interface strain energy |
+|---|---:|---:|---:|
+| CPU float64 | 0.0016137% | 0.0014659% | 0.0025147% |
+| CPU float32 | 0.0011635% | 0.0005871% | 0.0031053% |
+| CUDA float64 | 0.0016137% | 0.0014659% | 0.0025147% |
+| CUDA float32 | 0.0010018% | 0.0005266% | 0.0017368% |
+
+Both bars share the axial and thickness discretization and hourglass
+control. A common stiffness bias can leave a very small difference between
+the tied and continuous responses. The original OpenCourant bending tests
+in `tests/test_m11_bending_native.py` cover shell4 only.
+
+The CPU float64 nonmatching bar gave the following results. The errors
+are shortfalls in magnitude against Euler–Bernoulli beam theory.
+
+| Axial × width × thickness divisions | Tip displacement error | Tip rotation error | Final global HG/IE |
+|---|---:|---:|---:|
+| 10×(2→4)×2 | 4.59% | 4.50% | 39.94% |
+| 20×(2→4)×4 | 1.09% | 1.17% | 7.99% |
+
+The refined case halved **both axial and through-thickness spacing**.
+These two runs cannot isolate the effect of thickness or establish
+convergence. Check refinement in both directions before relying on
+absolute bending predictions.
+
+[Abaqus continuum element guidance](https://docs.software.vt.edu/abaqusv2025/English/SIMACAEGSARefMap/simagsa-c-ctmsummary.htm)
+recommends at least four elements through the thickness for bending with
+first-order reduced-integration elements. The [Ansys LS-DYNA hourglass
+guidance](https://lsdyna.ansys.com/hourglass/) suggests keeping hourglass
+energy below 10% of each part's peak internal energy as a rule of thumb.
+Here `tests/m11_bending.py` divides the whole model's final hourglass
+energy by its final internal energy. Neither table entry establishes
+compliance or noncompliance with the part-level guideline.
+
+In a [supplemental OpenCourant hex8 comparison](m11.md#추가-opencourant-hex8-굽힘-대조-record)
+the mini-explicit tip displacement was 4.4040% lower at two layers and
+1.1312% lower after joint axial and thickness refinement. Both comparisons
+used the same time window as the corresponding Isolid 24 run. OpenCourant
+includes HEPH stabilization work in internal energy and reported zero
+separate hourglass energy. Mini-explicit tracks Flanagan–Belytschko work
+separately. The ratios are formulation-specific. This supplemental check
+did not change the original acceptance criteria.
+
+### M10.5a folded strip · device divergence
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_m105a_impact.py::test_symmetric_impact -k "fold and self and direct" -v -s
+```
+
+Before the force reduction change, six cases passed and two CUDA
+float32 cases failed on Windows with Warp 1.20.1 and an RTX 3060
+Laptop GPU. The measured quantity is the
+integrated z contact impulse on side 1 in N·s. The test compares each
+CUDA value with the CPU result at the **same precision**.
+
+| Interface | CPU float32 | CUDA float32 | Relative difference | Limit |
+|---|---:|---:|---:|---:|
+| TYPE24 | 0.01591706133962427 | 0.015977774903606287 | 0.3814% | 0.2% |
+| TYPE25 | 0.01591706133962427 | 0.015977516515553472 | 0.3798% | 0.2% |
+
+The separate CPU float32 versus CPU float64 comparison used
+0.01588489829581292 N·s as its reference. The 0.2025% difference passed
+the 1% cross-precision limit. The failing CUDA assertions preceded the
+same-device cross-precision assertions in `test_symmetric_impact`.
+
+The first nodal force difference occurred at cycle 1, before contact at
+cycle 101. The float32 tet4 path now accumulates nodal contributions in
+float64 and rounds once per node per block. All eight original cases
+passed. At the printed precision both devices and both interfaces gave
+0.015926505 N·s in float32 and 0.015884898 N·s in float64. Their
+cross-precision difference was 0.2619%.
+
+### Whole secondary shell reversal · independent orientation check
+
+Use the zero-based secondary connectivity [4, 5, 6, 7] in
+`tests/test_m11_shell_mapping.py::_patch(.125)`. Keep all rotations zero
+and move both free vertices to x = 0.5. This PowerShell command evaluates
+the geometry formula on the host without launching a solver.
+
+```powershell
+.venv\Scripts\python.exe -c "import sys, numpy as np; sys.path.insert(0, 'tests'); from test_m11_shell_mapping import _patch; x = _patch(.125).nodes.copy(); n = lambda: np.cross(x[6]-x[4], x[7]-x[5]); print(n()); x[[5,6],0] = .5; q = x[4:8]; print(n(), np.cross(np.roll(q,-1,axis=0)-q, np.roll(q,1,axis=0)-q) @ n())"
+```
+
+The diagonal cross product changes from (0, 0, 2) to (0, 0, −1).
+Every corner cross product reverses with it. All four signed dot products
+are +0.5. The original check using the current diagonals alone missed
+the reversal. This construction prescribes a geometry change directly.
+
+`miniexp/contact/_tied_rotation.py::check_corners` now also compares the
+diagonal cross product to an independently transported director after
+restoring all tied spins. A nonpositive dot product stops the solve.
+The check assumes that the geometric normal and the transported director
+remain less than 90° apart. In CPU and CUDA kernel regressions at gaps of 0
+and 0.125 m, both precisions rejected the unrotated reversal and accepted
+a true 180° rigid rotation.
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_m11_rotational.py -k secondary -v
+```
+
 ## M10.5b · TYPE11 operating limits
 
 **Singular gap.** OpenCourant `b86362f3`,

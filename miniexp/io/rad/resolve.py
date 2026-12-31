@@ -23,10 +23,12 @@ from miniexp.model import (
     Model, ShellProperty, SolidProperty, ZerilliArmstrongMaterial, extract_surface,
 )
 from .cards import _parse_id_list_lines
+from .cload import _prepare_cloads
 from .contact import _resolve_surfaces
 from .edge_contact import _PendingType11, _resolve_edge_lines
 from .materials import _reject_zeril_filter
 from .unit_scale import _apply_unit_scale
+from .tied import _PendingType2
 
 if TYPE_CHECKING:
     from .starter import _RadState
@@ -55,6 +57,7 @@ def _resolve_starter(st: _RadState) -> Model:
         pending_v.resolve(model)
     for pending_spring in st.spring_curves:
         pending_spring.resolve(model)
+    _prepare_cloads(st)
     _apply_unit_scale(st)
 
     # mmain.F90:2199-2203 supplies the filtered material rate to
@@ -242,7 +245,9 @@ def _resolve_starter(st: _RadState) -> Model:
 
     edge_lines = _resolve_edge_lines(st, surfaces)
     for iid, interface in st.interfaces.items():
-        if isinstance(interface, _PendingType11):
+        if isinstance(interface, _PendingType2):
+            model.add_tie(interface.resolve(iid, surfaces, resolve_grnod))
+        elif isinstance(interface, _PendingType11):
             model.add_contact(interface.resolve(iid, edge_lines))
         else:
             model.add_contact(interface.resolve(iid, surfaces, resolve_grnod, resolve_surface_nodes))
@@ -261,6 +266,15 @@ def _resolve_starter(st: _RadState) -> Model:
             fix_x=tr_code[0] == "1", fix_y=tr_code[1] == "1", fix_z=tr_code[2] == "1",
             fix_rx=rot_code[0] == "1", fix_ry=rot_code[1] == "1", fix_rz=rot_code[2] == "1",
         )
+
+    for load in st.cloads.values():
+        try:
+            nodes = resolve_grnod(load.group_id)
+        except KeyError as exc:
+            raise ValueError(f"{load.ctx}: undefined node group ID={load.group_id}") from exc
+        force = [0.0, 0.0, 0.0]
+        force[load.axis] = load.magnitude
+        model.add_load(nodes, *force, curve_id=load.curve_id)
 
     for kind, v1, v2, v3, gid in st.inivel_raw:
         nidx = resolve_grnod(gid)

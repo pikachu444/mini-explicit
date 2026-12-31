@@ -59,6 +59,7 @@ class _PendingSymmetricContact:
     t_stop: float
     delete_segments_on_fail: bool
     edge_mode: int
+    exclude_tied_pairs: bool
 
     def resolve(
         self, interface_id: int, surfaces: dict[int, ContactSurfaceSpec],
@@ -86,6 +87,7 @@ class _PendingSymmetricContact:
             friction_coeff=self.friction_coeff, vis_n=self.vis_n,
             t_start=self.t_start, t_stop=self.t_stop,
             delete_segments_on_fail=self.delete_segments_on_fail, edge_mode=self.edge_mode,
+            exclude_tied_pairs=self.exclude_tied_pairs,
         )
 
 
@@ -163,8 +165,7 @@ def _parse_symmetric_contact(st: _RadState, hdr: list[str], lines: list[str], li
         friction, [_I, _I, _F, _B10, _I, _F, _B10, _I], ctx=ctx,
     )
     require("Istf", istf, (0, 1, 2, 3, 4, 5))
-    # /INTER/TYPE2 itself is rejected. The native default therefore
-    # cannot remove a tied pair on any deck accepted by this reader.
+    # Zero selects the default 1 on both symmetric interfaces.
     require("Irem_i2", irem, (0, 1))
     require("Idel", idel, (0, 2, 1000))
     # TYPE25 defaults to 135 degrees. Only solid sharp-edge selection
@@ -212,4 +213,5 @@ def _parse_symmetric_contact(st: _RadState, hdr: list[str], lines: list[str], li
         gap_max_secondary=gap_s or math.inf, gap_max_main=gap_m or math.inf,
         friction_coeff=fric, vis_n=vis or 0.05, t_start=start, t_stop=stop or math.inf,
         delete_segments_on_fail=idel == 2, edge_mode=1 if iedge == 1 else 0,
+        exclude_tied_pairs=(irem or 1) == 1,
     )

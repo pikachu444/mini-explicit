@@ -15,12 +15,17 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /TRUSS, /BEAM, /SPRING, /PROP/TYPE2, TYPE3, TYPE4 and TYPE13,
 /PROP/SHELL or /PROP/TYPE1 (Ishell 1/24, Ish3n 1/2), /PROP/SOLID or
 /PROP/TYPE14 (Isolid 1 or 24, combined FB approximates HEPH), /FUNCT,
+/CLOAD (global X/Y/Z time function with unit Ascalex and flat final interval),
 /PROP/TYPE9 (SH_ORTH), /PROP/TYPE10 (SH_COMP), /PROP/TYPE11 (SH_SANDW),
 /MAT/LAW32 (HILL), /MAT/LAW43 (HILL_TAB), /MAT/LAW25 (COMPSH, Tsai-Wu),
 /MAT/LAW1 or /MAT/ELAST, /MAT/LAW2 or /MAT/PLAS_JOHNS, /MAT/PLAS_ZERIL,
 /MAT/LAW36 or /MAT/PLAS_TAB (single curve), /MAT/LAW44 or /MAT/COWPER, /FAIL/JOHNSON,
 /GRNOD/NODE, /GRNOD/PART, /GRNOD/SURF, /ADMAS/0, /INIVEL, /INIVEL/TRA, /BCS, /RWALL/PLANE,
 /SURF/PART (also /EXT and TYPE7-only /ALL), /SURF/SEG, /SURF/GRSHEL, /GRSHEL/SHEL,
+/INTER/TYPE2 (node group to /SURF/SEG, Spotflag 0 or 5 for zero-offset solids
+or shell4 pairs with optional normal offset inside an explicit search length,
+Spotflag 25 for isolated zero-offset hex8 penalty ties on exterior parallelograms
+with a unique main facet, positive Stfac and Visc, and Istf 1–5 after defaults),
 /INTER/TYPE7, /LINE/EDGE with standalone /INTER/TYPE11, and linear surface
 contact /INTER/TYPE24 and /INTER/TYPE25 with inactive Iedge (0 or 1000).
 /INTER/TYPE25 also accepts Iedge=1 for shell free boundaries on one or two surfaces.

@@ -12,6 +12,7 @@ from __future__ import annotations
 from miniexp.model.contact import ContactSurfaceSpec, ExtractedSurface, PenaltyContact, extract_surface
 from miniexp.model.edge_contact import EdgeContact, ExtractedEdges, resolve_edges
 from miniexp.model.core import Model
+from miniexp.model.tied import TiePenalty, TiedContact, TiedMapping, build_tied_mapping
 from miniexp.model.entities import (
     BoundaryCondition,
     ConcentratedLoad,
@@ -115,6 +116,9 @@ __all__ = [
     "SpringProperty",
     "TabulatedFoamMaterial",
     "TabulatedPlasticMaterial",
+    "TiedContact",
+    "TiePenalty",
+    "TiedMapping",
     "TrussProperty",
     "ViscoelasticMaterial",
     "ZerilliArmstrongMaterial",
@@ -124,6 +128,7 @@ __all__ = [
     "_validate_failure_state_cols",
     "_validate_node_indices",
     "estimate_material_table_bytes",
+    "build_tied_mapping",
     "extract_surface",
     "resolve_edges",
     "resolve_state_cols",

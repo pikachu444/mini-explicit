@@ -149,6 +149,8 @@ class MaterialLawSpec:
     # returns (axial stress tensor, lateral rate, work density, conv_ok).
     uniaxial_update: Any = None
     beam_work_factor: Any = None  # Optional @wp.func(params, material_rate) multiplying plastic work / yield
+    # Directional scalar FB stiffness assumes a linear elastic shear response.
+    directional_hourglass: bool = False
 
 
 @dataclass(frozen=True)

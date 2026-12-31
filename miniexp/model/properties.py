@@ -171,7 +171,11 @@ class SolidProperty(Property):
 
     def estimate_block_bytes(self, block: Any, fsize: int) -> int:
         hg, scalars = (12, 5) if block.elem_type == "hex8" else (0, 3)
-        return _material_bytes(block, fsize, 9, extra=hg) + len(block.properties) * scalars * fsize
+        total = _material_bytes(block, fsize, 9, extra=hg) + len(block.properties) * scalars * fsize
+        if block.elem_type == "tet4" and fsize == 4:
+            # Local force indices, global node IDs and float64 vector sums.
+            total += 4 * block.conn.size + (4 + 3 * 8) * len(np.unique(block.conn))
+        return total
 
 
 @dataclass(frozen=True)

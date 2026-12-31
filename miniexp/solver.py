@@ -47,6 +47,7 @@ Status codes:
   - STATUS_CONTACT_BVH = 9 (unrepresentable shifted bounds or query)
   - STATUS_LOAD_NUMERICS = 10 (nonfinite assembled force, loaded state or external work)
   - STATUS_CONTACT_EDGE = 11 (collapsed edge or undefined contact normal)
+  - STATUS_TIED_NUMERICS = 12 (nonfinite tie transfer, projected state or work)
 """
 
 from dataclasses import dataclass, field
@@ -63,9 +64,14 @@ from miniexp._contact_orchestrator import (
     STATUS_CONTACT_PROJECTION, STATUS_ORPHAN_CONTACT, STATUS_CONTACT_EDGE,
 )
 from miniexp._solver_kernels import STATUS_LOAD_NUMERICS, _get_solver_kernels
+from miniexp.contact._tied_kernels import STATUS_TIED_NUMERICS
+from miniexp.contact.penalty_tied import PenaltyTiedState
+from miniexp.contact.tied import TiedState, check_tied_geometry
 from miniexp.elements import get_element_handler
 from miniexp.model import ConcentratedLoad, Curve, ElementBlock, EnergyHistory, Model, OutputRequest, RigidWall
-from miniexp.model.history import get_default_output_sink_factory, register_output_sink_factory
+from miniexp.model.history import (
+    PENALTY_TIED_HISTORY_SLOTS, TIED_HISTORY_SLOTS, get_default_output_sink_factory, register_output_sink_factory,
+)
 from miniexp.precision import Precision, get_precision, select_device
 from miniexp.resources import ResourcePlan, plan_execution
 
@@ -84,6 +90,7 @@ ENERGY_RWALL_NORMAL = 3
 ENERGY_RWALL_FRICTION = 4
 ENERGY_CONTACT_NORMAL = 5
 ENERGY_CONTACT_FRICTION = 6
+ENERGY_TIED_START = 7
 
 
 @dataclass
@@ -222,8 +229,12 @@ class Solver(_ContactOrchestrator):
         self.device = select_device(self.resource_plan.selected_device)
         self._kernels = _get_solver_kernels(self.prec)
 
-        x0_np = np.ascontiguousarray(model.nodes, dtype=np_f)
         self._x0_host = np.array(model.nodes, dtype=np.float64, copy=True)
+        x0_np = np.ascontiguousarray(self._x0_host, dtype=np_f)
+        mapping = model.build_tied_mapping() if model.ties else None
+        is_penalty = mapping is not None and mapping.penalty_stiffness is not None
+        if mapping is not None:
+            check_tied_geometry(mapping, self.element_blocks, x0_np, self._x0_host, self.prec)
         v0_np = np.zeros((self.num_nodes, 3), dtype=np_f)
         for iv in model.initial_velocities:
             if iv.set_trans:
@@ -242,6 +253,17 @@ class Solver(_ContactOrchestrator):
         self.v = wp.array(v0_np, dtype=vec3_t, device=self.device)
         self.a = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
         self.f = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
+        self._drift_error = None
+        if self.prec.name == "float32":
+            # Coordinate packing is the first rounded addition. Seed its
+            # residual so later sub-ulp displacements start at the input point.
+            error = np.empty_like(x0_np)
+            np.subtract(x0_np, self._x0_host, out=error, dtype=np.float64)
+            # Rounding the residual itself can put an odd significand exactly
+            # halfway to its even neighbor. Keep a zero drift bitwise fixed.
+            np.nextafter(error, np.float32(0.), out=error, where=x0_np - error != x0_np)
+            self._drift_error = wp.array(error, dtype=vec3_t, device=self.device)
+            del error
         self.mass = wp.array(mass_np, dtype=wp.float64, device=self.device)
         self.base_point_mass = wp.array(mass_np.copy(), dtype=wp.float64, device=self.device)
         self.node_elem_count = wp.zeros(self.num_nodes, dtype=wp.int32, device=self.device)
@@ -267,7 +289,10 @@ class Solver(_ContactOrchestrator):
 
         # Scalar buffers on device (diagnostics always float64)
         self.dt_min_buf = wp.zeros(1, dtype=wp_f, device=self.device)
-        self.energy_buf = wp.zeros(7, dtype=wp.float64, device=self.device)
+        slots = ENERGY_TIED_START
+        if mapping is not None:
+            slots += PENALTY_TIED_HISTORY_SLOTS if is_penalty else TIED_HISTORY_SLOTS
+        self.energy_buf = wp.zeros(slots, dtype=wp.float64, device=self.device)
         self.ke_buf = wp.zeros(1, dtype=wp.float64, device=self.device)
         self.mom_buf = wp.zeros(1, dtype=wp.vec3d, device=self.device)
         # Status, minimum inverted ID, deletion flag, minimum unconverged ID.
@@ -299,6 +324,7 @@ class Solver(_ContactOrchestrator):
         initial_count = self.node_elem_count.numpy() if self.block_states or model.contacts else None
         if self.block_states and np.any((initial_count > 0) & (mass_check <= 0.0)):
             raise ValueError("Live nodes must have strictly positive assembled mass")
+        rot_check = None
         if self.has_rotational_dofs and self.rot_mass is not None:
             rot_check = self.rot_mass.numpy()
             if not np.all(np.isfinite(rot_check)) or not np.all(rot_check >= 0.0):
@@ -375,6 +401,17 @@ class Solver(_ContactOrchestrator):
             )
 
         self.last_status_code: int = STATUS_OK
+        self.tied = None
+        self.penalty_tied = None
+        if is_penalty:
+            self.penalty_tied = PenaltyTiedState(mapping, mass_check, self.prec, self.device)
+        elif mapping is not None:
+            self.tied = TiedState(mapping, mass_check, self.prec, self.device, self._x0_host, rot_check)
+        self.effective_mass = self.tied.effective_mass if self.tied else self.mass
+        self.effective_rot_mass = self.tied.effective_rot_mass if self.tied and mapping.rotational else self.rot_mass
+        if self.tied:
+            self.tied.restore(self.x, self.v, self.a, 0., self.status_buf, self.omega, self.alpha)
+            self._check_status_or_raise(0, 0.)
         self._init_contacts(bc_np, mass_check, initial_count)
 
     def _launch_kinetic_energy(self) -> None:
@@ -392,6 +429,20 @@ class Solver(_ContactOrchestrator):
                 inputs=[self.rot_mass, self.omega, self.ke_buf],
                 device=self.device,
             )
+        if self.tied:
+            # Keep the full synchronized sample together for device replay.
+            out = self.energy_buf[ENERGY_TIED_START:]
+            out.zero_()
+            wp.launch(
+                self._kernels["tied_diagnostics"], dim=self.num_nodes, device=self.device,
+                inputs=[self.mass, self.effective_mass, self.x, self.v, self.rot_mass, self.omega,
+                        self.effective_rot_mass, out],
+            )
+            wp.copy(out, self.tied.work, dest_offset=7, count=1)
+            wp.copy(out, self.tied.residual, dest_offset=8, count=2)
+        elif self.penalty_tied:
+            wp.copy(self.energy_buf, self.penalty_tied.energy, dest_offset=ENERGY_TIED_START,
+                    count=PENALTY_TIED_HISTORY_SLOTS)
 
     def compute_kinetic_energy(self) -> float:
         self._launch_kinetic_energy()
@@ -400,12 +451,30 @@ class Solver(_ContactOrchestrator):
             raise RuntimeError("Nonfinite diagnostic kinetic energy")
         return ke
 
+    def compute_effective_kinetic_energy(self) -> float:
+        """KE of the independent row-sum lumped system, at t - dt_old/2."""
+        if not self.tied:
+            return self.compute_kinetic_energy()
+        self._launch_kinetic_energy()
+        ke = float(self.energy_buf.numpy()[ENERGY_TIED_START])
+        if not math.isfinite(ke):
+            raise RuntimeError("Nonfinite effective kinetic energy")
+        return ke
+
     def compute_linear_momentum(self) -> np.ndarray:
+        """Physical momentum including dependent nodes at the stored half step."""
+        return self._linear_momentum(self.mass)
+
+    def compute_effective_linear_momentum(self) -> np.ndarray:
+        """Momentum of the independent system without offset chord velocities."""
+        return self._linear_momentum(self.effective_mass)
+
+    def _linear_momentum(self, mass: wp.array) -> np.ndarray:
         self.mom_buf.zero_()
         wp.launch(
             self._kernels["compute_linear_momentum_f64"],
             dim=self.num_nodes,
-            inputs=[self.mass, self.v, self.mom_buf],
+            inputs=[mass, self.v, self.mom_buf],
             device=self.device,
         )
         return np.array(self.mom_buf.numpy()[0], dtype=np.float64, copy=True)
@@ -423,6 +492,9 @@ class Solver(_ContactOrchestrator):
     ) -> None:
         if not np.isfinite(eb).all():
             raise RuntimeError(f"Nonfinite diagnostic energy at cycle={cycle}")
+        extra = tuple(map(float, eb[ENERGY_TIED_START:]))
+        if len(extra) not in (0, TIED_HISTORY_SLOTS, PENALTY_TIED_HISTORY_SLOTS):
+            raise RuntimeError(f"Unexpected energy buffer size at cycle={cycle}")
         history.append(
             cycle=cycle, time=time, dt=dt, kinetic_energy=ke,
             internal_energy=float(eb[ENERGY_INTERNAL]),
@@ -433,6 +505,8 @@ class Solver(_ContactOrchestrator):
             rwall_friction_work=float(eb[ENERGY_RWALL_FRICTION]),
             contact_normal_work=float(eb[ENERGY_CONTACT_NORMAL]),
             contact_friction_work=float(eb[ENERGY_CONTACT_FRICTION]),
+            tied=extra if len(extra) == TIED_HISTORY_SLOTS else None,
+            penalty_tied=extra if len(extra) == PENALTY_TIED_HISTORY_SLOTS else None,
         )
 
     def _collect_cell_fields(self) -> Dict[str, np.ndarray]:
@@ -478,6 +552,42 @@ class Solver(_ContactOrchestrator):
             cell_data=cell_fields if cell_fields else None,
         )
 
+    def _assemble_nodal_forces(self, t: float, dt_old: float, cfl: float) -> None:
+        """Assemble current forces before contact prediction and the kick."""
+        ld_kern = self._kernels["add_loads"]
+        f_t = self.prec.wp_float
+        if self._external_force is not None:
+            self._external_force.zero_()
+        for load in self._loads:
+            scale = 1.
+            if load.curve is not None:
+                scale = float(np.interp(t, load.curve.x, load.curve.y))
+                scalar = self.prec.np_float(scale)
+                if not math.isfinite(scale) or (scale != 0. and scalar == 0.):
+                    raise ValueError(f"Unrepresentable load multiplier for curve_id={load.curve.curve_id} at t={t}")
+                if scalar != 0. and self.prec.np_float(load.min_component) * scalar == 0.:
+                    raise ValueError(f"Scaled force underflows for curve_id={load.curve.curve_id} at t={t}")
+            wp.launch(
+                ld_kern,
+                dim=load.nodes.shape[0],
+                inputs=[load.nodes, load.forces, f_t(scale), self._external_force],
+                device=self.device,
+            )
+
+        # 3. Element block internal forces & Courant stable dt
+        self._launch_internal_forces(dt_old, cfl)
+        if self._external_force is not None:
+            wp.launch(
+                self._kernels["resolve_loads"], dim=self.num_nodes,
+                inputs=[self._external_force, self.f, self.status_buf], device=self.device,
+            )
+        if self.tied:
+            self.tied.transfer(self.f, self.status_buf, self.moment)
+        elif self.penalty_tied:
+            # The spring integrates the same drift interval as the element update.
+            self.penalty_tied.apply(self.x, self.v, self.f, float(self.prec.np_float(dt_old)),
+                                    cfl, self.dt_min_buf, self.status_buf, self.mass)
+
     def _launch_internal_forces(self, dt_old: float, cfl: float) -> None:
         for handler, bstate in self.block_states:
             handler.launch_internal_forces(
@@ -493,6 +603,8 @@ class Solver(_ContactOrchestrator):
         st_arr = self.status_buf.numpy()
         element_status = int(st_arr[0])
         if int(st_arr[2]) != 0:
+            if self.tied or self.penalty_tied:
+                raise RuntimeError(f"Unexpected element deletion with fixed tied mapping at cycle={cycle}")
             # Subtracting a deleted heavy element can erase a light neighbor.
             wp.copy(self.mass, self.base_point_mass)
             if self.has_rotational_dofs:
@@ -525,6 +637,8 @@ class Solver(_ContactOrchestrator):
         st = int(st_arr[0])
         if st != STATUS_OK:
             self.last_status_code = st
+            if st == STATUS_TIED_NUMERICS:
+                raise RuntimeError(f"Invalid tied frame, unrepresentable offset or nonfinite tied state at cycle={cycle}")
             if st == STATUS_LOAD_NUMERICS:
                 raise RuntimeError(f"Nonfinite assembled force, loaded state or external work at cycle={cycle}")
             raise_contact_error(st, cycle)
@@ -543,6 +657,11 @@ class Solver(_ContactOrchestrator):
         out = self.output
         t_end = float(out.t_end)
         cfl = float(out.cfl)
+        if self.tied and self.tied.finite_offset:
+            # |v + omega x r|^2 <= 2 (|v|^2 + |omega|^2 |r|^2).
+            # Bound the omitted translation-rotation coupling in the element
+            # CFL calculation without shrinking user caps on each time step.
+            cfl /= math.sqrt(2.)
         if out.dt_init is not None and out.dt_max is not None:
             dt_max = float(out.dt_max)
             dt_first_cap = min(float(out.dt_init), dt_max)
@@ -580,6 +699,8 @@ class Solver(_ContactOrchestrator):
             hourglass_energy=0.0,
             external_work=0.0,
             initial_energy=initial_energy,
+            tied=tuple(map(float, self.energy_buf.numpy()[ENERGY_TIED_START:])) if self.tied else None,
+            penalty_tied=(0., 0.) if self.penalty_tied else None,
         )
 
         frame_idx = 0
@@ -601,10 +722,12 @@ class Solver(_ContactOrchestrator):
         f_t = self.prec.wp_float
 
         z_kern = self._kernels["zero_forces_and_dt"]
-        ld_kern = self._kernels["add_loads"]
         lw_kern = self._kernels["accumulate_load_work"]
         acc_kern = self._kernels["compute_acceleration_and_bc"]
         lf_kern = self._kernels["leapfrog_step"]
+        # A prescribed output/event horizon is not a structural frequency.
+        # Combine element and penalty rates before applying the user cap.
+        uncapped = np.finfo(self.prec.np_float).max
 
         while t < t_end:
             if max_cycles is not None and cycle >= max_cycles:
@@ -619,7 +742,7 @@ class Solver(_ContactOrchestrator):
             wp.launch(
                 z_kern,
                 dim=self.num_nodes,
-                inputs=[self.f, self.dt_min_buf, f_t(step_dt_cap)],
+                inputs=[self.f, self.dt_min_buf, f_t(uncapped if self.penalty_tied else step_dt_cap)],
                 device=self.device,
             )
             if self.has_rotational_dofs:
@@ -630,32 +753,7 @@ class Solver(_ContactOrchestrator):
                     device=self.device,
                 )
 
-            # 2. External loads
-            if self._external_force is not None:
-                self._external_force.zero_()
-            for load in self._loads:
-                scale = 1.
-                if load.curve is not None:
-                    scale = float(np.interp(t, load.curve.x, load.curve.y))
-                    scalar = self.prec.np_float(scale)
-                    if not math.isfinite(scale) or (scale != 0. and scalar == 0.):
-                        raise ValueError(f"Unrepresentable load multiplier for curve_id={load.curve.curve_id} at t={t}")
-                    if scalar != 0. and self.prec.np_float(load.min_component) * scalar == 0.:
-                        raise ValueError(f"Scaled force underflows for curve_id={load.curve.curve_id} at t={t}")
-                wp.launch(
-                    ld_kern,
-                    dim=load.nodes.shape[0],
-                    inputs=[load.nodes, load.forces, f_t(scale), self._external_force],
-                    device=self.device,
-                )
-
-            # 3. Element block internal forces & Courant stable dt
-            self._launch_internal_forces(dt_old, cfl)
-            if self._external_force is not None:
-                wp.launch(
-                    self._kernels["resolve_loads"], dim=self.num_nodes,
-                    inputs=[self._external_force, self.f, self.status_buf], device=self.device,
-                )
+            self._assemble_nodal_forces(t, dt_old, cfl)
 
             # 3a/b. Refit from the current configuration after element failure.
             if self.contact_states:
@@ -673,7 +771,9 @@ class Solver(_ContactOrchestrator):
             if self.block_states or self.contact_states:
                 dt = float(self.dt_min_buf.numpy()[0])
                 # Recover only the actual rounded cap, preserving smaller Courant steps.
-                if self.prec.name == "float32" and dt == float(np.float32(step_dt_cap)):
+                if self.penalty_tied:
+                    dt = min(dt, step_dt_cap)
+                elif self.prec.name == "float32" and dt == float(np.float32(step_dt_cap)):
                     dt = step_dt_cap
             else:
                 dt = step_dt_cap
@@ -732,34 +832,41 @@ class Solver(_ContactOrchestrator):
             wp.launch(
                 acc_kern,
                 dim=self.num_nodes,
-                inputs=[self.f, self.mass, self.bc_mask, self.v, self.a],
+                inputs=[self.f, self.effective_mass, self.bc_mask, self.v, self.a],
                 device=self.device,
             )
             if self.has_rotational_dofs:
                 wp.launch(
                     self._kernels["compute_rot_acceleration_and_bc"],
                     dim=self.num_nodes,
-                    inputs=[self.moment, self.rot_mass, self.bc_mask, self.omega, self.alpha],
+                    inputs=[self.moment, self.effective_rot_mass, self.bc_mask, self.omega, self.alpha],
                     device=self.device,
                 )
 
-            # 6. Kinematic constraints (rigid walls; tied in M11)
+            # 6. Rigid walls are disjoint from the tied nodes.
             self._apply_rigid_walls(dt_half, dt)
 
             # 7. Leapfrog integration
             wp.launch(
                 lf_kern,
                 dim=self.num_nodes,
-                inputs=[self.a, self.v, self.x, self.bc_mask, f_t(dt_half), f_t(dt)],
+                inputs=[self.a, self.v, self.x, self.bc_mask, f_t(dt_half), f_t(dt),
+                        self.tied.dependent if self.tied else None, self._drift_error],
                 device=self.device,
             )
             if self.has_rotational_dofs:
                 wp.launch(
                     self._kernels["leapfrog_rot_step"],
                     dim=self.num_nodes,
-                    inputs=[self.alpha, self.omega, self.bc_mask, f_t(dt_half)],
+                    inputs=[self.alpha, self.omega, self.bc_mask, f_t(dt_half),
+                            self.tied.dependent if self.tied else None],
                     device=self.device,
                 )
+
+            if self.tied:
+                # Dependent DOFs skipped the drift. Restore all three fields
+                # from the independent state after acceleration and BCs.
+                self.tied.restore(self.x, self.v, self.a, float(device_dt), self.status_buf, self.omega, self.alpha)
 
             # 7b. Accumulate external work consistent with actual dx = dt * v_new
             if self._external_force is not None:
@@ -789,7 +896,7 @@ class Solver(_ContactOrchestrator):
             wp.launch(
                 z_kern,
                 dim=self.num_nodes,
-                inputs=[self.f, self.dt_min_buf, f_t(dt_max)],
+                inputs=[self.f, self.dt_min_buf, f_t(uncapped if self.penalty_tied else dt_max)],
                 device=self.device,
             )
             if self.has_rotational_dofs:
@@ -799,7 +906,11 @@ class Solver(_ContactOrchestrator):
                     inputs=[self.moment],
                     device=self.device,
                 )
-            self._launch_internal_forces(dt_old, cfl)
+            if self.tied or self.penalty_tied:
+                # Report support reactions including applied loads at final t.
+                self._assemble_nodal_forces(t, dt_old, cfl)
+            else:
+                self._launch_internal_forces(dt_old, cfl)
             if self.contact_states:
                 self._launch_contacts(cycle, t, dt_old, 0.0, dt12=dt12)
             st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Any
+import weakref
 
 import numpy as np
 import pytest
@@ -28,8 +29,9 @@ def _measure(model: Model, device: str, precision: str, monkeypatch: pytest.Monk
     def measure_launch(kernel: Any, dim: Any, inputs: Any = (), **kwargs: Any) -> Any:
         if precision == "float32" and kernel.func.__module__.startswith("miniexp.contact."):
             # Record capacities without keeping the exact geometry alive
-            # across launches. Exclude permanent arrays after construction.
-            launches.append({(id(a), a.ptr): a.capacity for a in inputs
+            # across launches. A later impulse buffer can reuse both the
+            # Python ID and device address of a released coordinate upload.
+            launches.append({id(a): (weakref.ref(a), a.capacity) for a in inputs
                              if isinstance(a, wp.array) and a.dtype in (wp.vec3d, wp.float64)})
         return launch(kernel, dim, inputs, **kwargs)
 
@@ -51,8 +53,9 @@ def _measure(model: Model, device: str, precision: str, monkeypatch: pytest.Monk
         arrays.extend(pairs for pairs, _ in surf.owners)
     assert all(a.capacity == a.numpy().nbytes for a in arrays)
     resident = sum(a.capacity for a in {a.ptr: a for a in arrays}.values())
-    permanent = {(id(a), a.ptr) for a in arrays}
-    packing = max((sum(size for key, size in call.items() if key not in permanent)
+    permanent = {id(a): a for a in arrays}
+    packing = max((sum(size for key, (ref, size) in call.items()
+                       if key not in permanent or ref() is not permanent[key])
                    for call in launches), default=0)
     if precision == "float32":
         if directions:

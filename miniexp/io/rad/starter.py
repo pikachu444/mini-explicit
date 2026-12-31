@@ -29,9 +29,11 @@ from .cards import (
     _parse_id, _parse_int, _parse_mixed_row, _parse_node_line,
     _parse_row_floats, _parse_row_ints, _parse_unit_triple,
 )
+from .cload import _PendingLoad, _parse_cload
 from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
 from .edge_contact import _PendingType11, _parse_line_edge, _parse_type11
 from .symmetric_contact import _PendingSymmetricContact, _parse_symmetric_contact
+from .tied import _PendingType2, _parse_type2
 from .properties import _parse_prop_shell, _parse_prop_solid
 from .properties_1d import (
     _PendingSpringCurve, _parse_prop_beam, _parse_prop_spr_beam, _parse_prop_spring, _parse_prop_truss,
@@ -66,8 +68,9 @@ class _RadState:
     shell_groups: dict[int, tuple[list[str], str]] = field(default_factory=dict)
     surfaces: dict[int, tuple[str, list[str], str]] = field(default_factory=dict)
     edge_lines: dict[int, tuple[list[int], str]] = field(default_factory=dict)
-    interfaces: dict[int, _PendingType7 | _PendingType11 | _PendingSymmetricContact] = field(default_factory=dict)
+    interfaces: dict[int, _PendingType2 | _PendingType7 | _PendingType11 | _PendingSymmetricContact] = field(default_factory=dict)
     added_masses: dict[int, tuple[float, int]] = field(default_factory=dict)
+    cloads: dict[int, _PendingLoad] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
     inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
     rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int]] = field(
@@ -370,6 +373,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "PROP/TYPE11": _parse_prop_shell,
     "PROP/SH_SANDW": _parse_prop_shell,
     "FUNCT": _parse_funct,
+    "CLOAD": _parse_cload,
     "MAT/LAW1": _parse_mat_law1,
     "MAT/ELAST": _parse_mat_law1,
     "MAT/LAW2": _parse_mat_law2,
@@ -397,6 +401,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "GRSHEL/SHEL": _parse_grshel,
     "SURF": _parse_surface,
     "LINE/EDGE": _parse_line_edge,
+    "INTER/TYPE2": _parse_type2,
     "INTER/TYPE7": _parse_type7,
     "INTER/TYPE11": _parse_type11,
     "INTER/TYPE24": _parse_symmetric_contact,
