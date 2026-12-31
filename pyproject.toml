@@ -31,4 +31,5 @@ markers = [
     "host: Python, NumPy, parser and infrastructure checks without Warp kernel launches",
     "slow: heavy benchmarks, large sweeps or long dynamic runs",
     "native: runs external OpenCourant executables",
+    "nightly: exhaustive combinatorial matrices and full-suite periodic regressions",
 ]

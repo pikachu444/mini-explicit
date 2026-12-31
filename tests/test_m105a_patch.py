@@ -10,9 +10,11 @@ the batched Step 4b clock, with no frame writer or per-step host copies.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 import pytest
+import warp as wp
 
 from examples.m105a_patch import CELLS, DEPTH, LAYERS, PRESSURE, RAMP, WIDTH, contact_patch
 from miniexp import SolverConfig, STATUS_OK
@@ -134,13 +136,22 @@ def samples() -> dict[SampleKey, PatchResult]:
     return {}
 
 
+# Keep both directions together so each CUDA sample checks CPU parity and
+# surface exchange. The refined cap exercises nonmatching, mixed skins.
+_CUDA_PATCHES = {
+    ("float64", "type24", 1, "hex8", "hex8"),
+    ("float32", "type25", 2, "hex8", "tet4"),
+}
+_SOLIDS = ("hex8", "tet4")
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("swap", [False, True], ids=["direct", "swapped"])
-@pytest.mark.parametrize("kind", ["hex8", "tet4"])
-@pytest.mark.parametrize("cap_kind", ["hex8", "tet4"])
-@pytest.mark.parametrize("ratio", [1, 2])
-@pytest.mark.parametrize("formulation", ["type24", "type25"])
-@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("device,precision,formulation,ratio,cap_kind,kind", [
+    pytest.param(device, *case, marks=() if device == "cpu" or case in _CUDA_PATCHES else pytest.mark.nightly)
+    for device in (("cpu", "cuda:0") if wp.is_cuda_available() else ("cpu",))
+    for case in product(("float64", "float32"), ("type24", "type25"), (1, 2), _SOLIDS, _SOLIDS)
+], indirect=["device"])
 def test_cgs1_patch(
     kind: str, cap_kind: str, ratio: int, formulation: str, device: str, precision: str,
     swap: bool, samples: dict[SampleKey, PatchResult],

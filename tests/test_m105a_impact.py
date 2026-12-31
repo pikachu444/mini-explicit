@@ -15,6 +15,7 @@ from functools import cache
 
 import numpy as np
 import pytest
+import warp as wp
 
 from examples.m105a_contact import Impact, folded_strip, two_blocks
 from examples.m9_contact import grid
@@ -328,16 +329,39 @@ def impact_results() -> Callable[..., ImpactTrace]:
     return simulate
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("formulation", ["type24", "type25"])
-@pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("element,mode,variant", [
+_IMPACTS = [
     *((element, mode, variant) for element in ("hex8", "tet4")
       for mode in ("matching", "nonmatching", "oblique", "nonmatching-oblique")
       for variant in (("direct", "swap", "mirror") if "nonmatching" in mode else ("direct", "swap"))),
     *((element, "matching", variant) for element in ("shell4", "tri3") for variant in ("direct", "swap")),
     ("fold", "self", "direct"),
-])
+]
+
+# Keep matching and sliding solids with their swaps, including a reflected
+# nonmatching experiment. Collect the float64 control before the float32
+# parity check so the latter can reuse the measured direct impact.
+_CUDA_IMPACTS = {
+    ("hex8", "matching", "float64", "type24"): ("direct", "swap"),
+    ("tet4", "nonmatching-oblique", "float64", "type25"): ("direct",),
+    ("tet4", "nonmatching-oblique", "float32", "type25"): ("direct", "swap", "mirror"),
+    ("shell4", "matching", "float64", "type25"): ("direct", "swap"),
+    ("tri3", "matching", "float64", "type24"): ("direct", "swap"),
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("device,element,mode,variant,precision,formulation", [
+    pytest.param(
+        device, element, mode, variant, precision, formulation,
+        marks=() if (device == "cpu" or element == "fold" or
+                     variant in _CUDA_IMPACTS.get((element, mode, precision, formulation), ()))
+        else pytest.mark.nightly,
+    )
+    for device in (("cpu", "cuda:0") if wp.is_cuda_available() else ("cpu",))
+    for element, mode, variant in _IMPACTS
+    for precision in ("float64", "float32")
+    for formulation in ("type24", "type25")
+], indirect=["device"])
 def test_symmetric_impact(
     device: str, precision: str, formulation: str, element: str, mode: str, variant: str,
     impact_results: Callable[..., ImpactTrace],
