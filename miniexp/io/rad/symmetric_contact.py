@@ -13,6 +13,9 @@ OpenCourant references
     starter/source/interfaces/int25/hm_read_inter_type25.F:220–276,372–391,397–444,477–509,
         520–529,545–569,628–643
     starter/source/interfaces/interf1/definter.F:233–311,331–338
+    starter/source/interfaces/inter3d1/i25surfi.F:195–199,598–655
+    starter/source/interfaces/inter3d1/i25neigh.F:805–921
+    engine/source/interfaces/intsort/i25trivox_edg.F:446–448,535–548
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ class _PendingSymmetricContact:
     t_start: float
     t_stop: float
     delete_segments_on_fail: bool
+    edge_mode: int
 
     def resolve(
         self, interface_id: int, surfaces: dict[int, ContactSurfaceSpec],
@@ -81,7 +85,7 @@ class _PendingSymmetricContact:
             gap_max_secondary=self.gap_max_secondary, gap_max_main=self.gap_max_main,
             friction_coeff=self.friction_coeff, vis_n=self.vis_n,
             t_start=self.t_start, t_stop=self.t_stop,
-            delete_segments_on_fail=self.delete_segments_on_fail,
+            delete_segments_on_fail=self.delete_segments_on_fail, edge_mode=self.edge_mode,
         )
 
 
@@ -109,6 +113,7 @@ def _parse_symmetric_contact(st: _RadState, hdr: list[str], lines: list[str], li
         group, iedge, angle, gap_s, gap_m = _parse_mixed_row(
             gaps, [_I, _B20, _I, _F, _F, _F], ctx=ctx,
         )
+        require("Iedge", iedge, (0, 1000))
         scale = 1.0
         stmin, stmax, igap0, ipen0, penmax, mdt = _parse_mixed_row(
             limits, [_F, _F, _I, _I, _F, _F], ctx=ctx,
@@ -141,6 +146,12 @@ def _parse_symmetric_contact(st: _RadState, hdr: list[str], lines: list[str], li
             ctx=f"{ctx} (IBC, IVIS2, Inacti, VisS, Ithick, Pmax)",
         )
         require("Ithe", ithe)
+        require("Iedge", iedge, (0, 1, 1000))
+        # ILEV=3 supplies only main segments. Native edge sorting applies
+        # its cross-set test only for ILEV=2. Main-only edge self-contact
+        # alongside one-way node contact is a separate, unsupported mode.
+        if iedge == 1 and group:
+            raise ValueError(f"Unsupported Iedge=1 with grnd_IDs in {ctx}")
         require("Igap", igap, (0, 1))
         require("%mesh_size", mesh, (0, 0.4))  # GUI default, active only for unsupported Igap=3.
         require("Ishape", shape, (0, 1))
@@ -156,7 +167,8 @@ def _parse_symmetric_contact(st: _RadState, hdr: list[str], lines: list[str], li
     # cannot remove a tied pair on any deck accepted by this reader.
     require("Irem_i2", irem, (0, 1))
     require("Idel", idel, (0, 2, 1000))
-    require("Iedge", iedge, (0, 1000))
+    # TYPE25 defaults to 135 degrees. Only solid sharp-edge selection
+    # consumes this angle in I25NEIGH, and that option is unsupported.
     require("Edge_angle", angle, (0, 135))
     require("Igap0", igap0, (0, 1000))
     require("Inacti", inacti, (0, 1000))
@@ -199,5 +211,5 @@ def _parse_symmetric_contact(st: _RadState, hdr: list[str], lines: list[str], li
         stiffness_min=stmin, stiffness_max=stmax or math.inf, gap_scale=scale or 1.0,
         gap_max_secondary=gap_s or math.inf, gap_max_main=gap_m or math.inf,
         friction_coeff=fric, vis_n=vis or 0.05, t_start=start, t_stop=stop or math.inf,
-        delete_segments_on_fail=idel == 2,
+        delete_segments_on_fail=idel == 2, edge_mode=1 if iedge == 1 else 0,
     )

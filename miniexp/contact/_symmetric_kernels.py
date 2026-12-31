@@ -275,6 +275,39 @@ def _pair_stiffness(a: D, b: D, mode: int, kmin: D, kmax: D, fixed: D):
 
 
 @wp.func
+def _pair_response(
+    ma: D, mb: D, k: D, penetration: D, velocity: wp.vec3d, axis: wp.vec3d,
+    vis: D, mu: D, dt_old: D, sweep: bool, share: D,
+):
+    # Scale the reduced mass without forming ma*mb. Apply quadrature
+    # weights after computing the damping of the full material spring.
+    mr = D(0.0)
+    if ma > D(0.0) and mb > D(0.0):
+        mr = wp.min(ma, mb) / (D(1.0) + wp.min(ma, mb) / wp.max(ma, mb))
+    damping = wp.sqrt(k) * wp.sqrt(mr) * wp.sqrt(D(2.0))
+    cn = vis * damping
+    ct = damping if mu > D(0.0) else D(0.0)
+    kc = share * wp.vec2d(k, wp.max(cn, ct))
+    stability = k
+    if dt_old > D(0.0):
+        stability = wp.max(k + cn / dt_old, ct / dt_old)
+    force = wp.vec3d()
+    friction = wp.vec3d()
+    if not sweep:
+        vn = wp.dot(velocity, axis)
+        # Unilateral damping cannot cause adhesion or sustain friction
+        # once the compressive load vanishes.
+        fn = wp.max(D(0.0), k * penetration - cn * vn)
+        force = share * fn * axis
+        if mu > D(0.0):
+            slip = velocity - vn * axis
+            speed = wp.length(slip)
+            if speed > D(0.0):
+                friction = -share * wp.min(ct, mu * fn / speed) * slip
+    return force, friction, share * stability, kc
+
+
+@wp.func
 def _scatter(
     n: int, h: D, force: wp.vec3d, friction: wp.vec3d, k: D, kc: wp.vec2d,
     normal: wp.array(dtype=wp.vec3d), tangent: wp.array(dtype=wp.vec3d),
@@ -432,32 +465,8 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
                 if j >= 0:
                     mm += w[a] * mass[j]
                     velocity += w[a] * (wp.vec3d(v[n]) - wp.vec3d(v[j]))
-            # Scale the reduced mass without forming the product m*mm.
-            mr = D(0.0)
-            if m > D(0.0) and mm > D(0.0):
-                mr = wp.min(m, mm) / (D(1.0) + wp.min(m, mm) / wp.max(m, mm))
-            damping = wp.sqrt(k) * wp.sqrt(mr) * wp.sqrt(D(2.0))
-            cn = D(vis_n) * damping
-            ct = damping if mu > F(0.0) else D(0.0)
-            kc = wp.vec2d(k, wp.max(cn, ct))
-            stability = k
-            if dt_old > D(0.0):
-                stability = wp.max(k + cn / dt_old, ct / dt_old)
-            force = wp.vec3d()
-            friction = wp.vec3d()
-            if not sweep:
-                vn = wp.dot(velocity, axis)
-                # Unilateral contact: the dashpot cannot cause adhesion
-                # or provide friction after the compressive load vanishes.
-                fn = wp.max(D(0.0), -k * d - cn * vn)
-                force = fn * axis
-                if mu > F(0.0):
-                    # Constant Coulomb cap with a reduced-mass viscous
-                    # regularization. No division by zero at rest.
-                    slip = velocity - vn * axis
-                    speed_t = wp.length(slip)
-                    if speed_t > D(0.0):
-                        friction = -wp.min(ct, D(mu) * fn / speed_t) * slip
+            force, friction, stability, kc = _pair_response(
+                m, mm, k, -d, velocity, axis, D(vis_n), D(mu), dt_old, sweep, D(1.0))
             if (not wp.isfinite(kc) or k <= D(0.0) or not wp.isfinite(stability)
                     or not wp.isfinite(V(force)) or not wp.isfinite(V(friction))):
                 report_contact_error(status, 7)

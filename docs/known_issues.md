@@ -54,28 +54,83 @@ including an exact crossing, stops it with status 11.
   Galilean relative-velocity subtraction (`v_ref = v[ids[3]]`) fixes the
   in-envelope pure tangential sliding frame check at $p/g=0.25$.
 
-## M10.5c · Deferred TYPE25 edge coupling
+## M10.5c · TYPE25 shell free boundaries
 
-TYPE24 and TYPE25 accept only the inactive `Iedge` values 0 and 1000.
-`/INTER/TYPE25` with `Iedge=1` raises `ValueError` at input. The independent
-reviews by Codex, the CAE verifier and Gemini Web Neon rejected both
-proposed ways of combining surface and edge reactions.
+**RECORD · OpenCourant 20261011.** Run `tests/test_m105c_native.py` on
+the identical guided, 1 mm thick crossed strips. Relative errors in onset,
+separation and peak force are 83.279715%, 66.518104% and 16.999557%
+(CPU double). The raw limits remain 5%, 5% and 15%. The native main lip
+moves inward by 0.5 mm in `engine/source/interfaces/int25/i25cor3e.F:378–495`.
+At 2 m/s closure that delays engagement by 250 µs. With `IBM>=0`,
+`i25asse.F:378–413,451–491` adds both endpoint reactions twice.
+The native maximum energy residual is 28.5865%. Counting reported interface
+energy twice as a diagnostic gives 0.125625%. Mini uses the physical rim and
+one reaction. The independent three-row axial calculation and unshifted
+histories are in [verification](verification.md).
 
-- Switching springs at an exact endpoint weight of 0 or 1 can change
-  stored energy and force discontinuously. Reclassifying and reprojecting
-  the nearly parallel regression pair changed the distance from
-  0.09375 m to about 0.36577 m, losing a real contact at a 0.125 m gap.
-  The coordinates are in [verification](verification.md).
-- A scalar weight based on distance divided by gap cannot identify which
-  contacts share a physical point. Blending forces also omits the derivative
-  of the weight in a blended potential. See [theory §17.4](theory.md).
+**Erosion.** In `tests/test_m105c_erosion.py`, the native free-edge sequence
+is reconstructed from connectivity and VTK erosion flags. Internal LEDGE
+entries are unavailable in these outputs. Native inset, initial overlap
+subtraction and series stiffness give 0.03825505 J peak spring energy,
+versus 0.416572191 J for mini's mode 0. Both solvers unload on rupture.
+Both rupture brackets overlap. The maximum native timestep is 61.71 ns.
+The second clock difference of 14.25 ns spans 2.195 local steps of 6.49 ns.
+The native rupture row still contains elastic energy. On the next row it
+falls to zero. The OpenCourant T-file counter `ECONTV` remains at 0.1116428 J.
+For this frictionless deck, `engine/source/interfaces/int25/i25for3e.F:338–355,1664–1668`
+accumulates the normal dashpot term once. `engine/source/output/th/hist2.F:315–318`
+exports it as `FRICTIONAL CONTACT ENERGY`. Independently integrating the
+assembled dashpot forces with midpoint velocities gives 0.207499085 J of
+dissipated work. The counter alone cannot establish energy balance at rupture.
 
-The withdrawn TYPE25 prototype also missed the 5% onset and separation
-limits and the 15% peak limit on the guided crossed-strip comparison
-with OpenCourant 20261011 (83.280%, 66.518% and 17.000% errors).
-Those measurements apply only to that prototype. The M10.5b comparisons
-exercise standalone TYPE11. Separate interfaces assemble independently
-and do not resolve duplicate reactions between a surface and a line.
+**RECORD · Coordinate resolution.** Run `test_coordinate_resolution_limit`
+in `tests/test_m105c_partition.py`. Translate both crossed lips by 393216 m
+along z. Their 0.09375 m separation remains representable in float32.
+For tangential motion at 1 m/s over a 0.125 s horizon, half the clearance
+no longer exceeds the absolute-coordinate error budget. The solver stops
+with status 7. The centered case and both float64 cases pass. Shift the
+origin or use double precision.
+
+**RECORD · Viscous traction capacity.** `test_five_lip_cyclic_history`
+and `test_history_overflow` exercise five simultaneous pairs on one edge.
+The fifth entry is fatal (status 5), including at zero slip. The four
+slots hold current viscous tractions, with no elastic shear carryover.
+The local `edge_mask` splits each traction among all tied free-edge pairs.
+Both ends count toward capacity even when only one row holds the traction.
+The five-lip deck must fail for both `/NODE` orders `21,22,23,24` and
+`21,24,23,22`, including cyclic connectivity and external renumbering.
+
+**Scope.** The welded sheet labels and facet counts at `t=0` determine the
+integration direction throughout the run. Each active integration facet
+uses the largest spring energy among active facets of the opposing initial
+sheet. Contacts on different surviving fragments of that sheet still
+compete. Removing a remote unloaded bridge creates no recoverable contact
+energy. Deleting a loaded facet or exposing a new free edge changes the
+eligible contacts and requires a separate energy check.
+
+At tied maxima with different gradients, the potential is continuous but
+its derivative can be nonunique. Flat overlaps have no unique pressure
+distribution. At a crease, the elastic force uses the mean of the complete
+nodal gradients `w_i n` over the highest-ranked ties. Each node retains the
+magnitude and direction of its own average. Normal damping uses the same
+gradients dotted with nodal velocities. Only slip projection and separation
+use the normalized resultant direction. Exact cancellation
+leaves no force direction and stops contact with status 11. Welded facets
+share the maximum of `sqrt(k) * p` within each facet's own scaled distance
+tolerance. A closed ridge limits travel even while it
+is ineligible for free-edge traction. In `test_warped_fan_cannot_tunnel`,
+the incident energy exceeds the finite spring capacity and the solver
+halts before crossing. TYPE25 tracks current viscous Coulomb traction without an elastic
+stick spring. It does not reproduce the history-dependent stiffness blend
+in `i25for3e.F:272–295` or the absolute determinant floor in
+`i25dst3e.F:165–169`. Separate interfaces accumulate independently.
+Do not place a standalone TYPE11 line on the same physical contact.
+
+Starter `int25/hm_read_inter_type25.F:397–415,523–524` retains the edge flag
+for a node group. That selection can still generate main-side self pairs.
+Mini rejects this combination, nonmanifold seams, incomplete shell incidence,
+mixed families within one skin, active TYPE24 edge flags and solid edge modes.
+Separate solid and shell sides retain signed surface contact.
 
 ## M10.5a · TYPE25 boundary normals and stiffness history
 
@@ -150,7 +205,19 @@ boundary. For the point in `test_free_shell_edge_is_radial_and_continuous`
 the two displacements around 0.03125 m give positive outward forces and
 zero frictionless net moment. This differs from native sharp-edge
 clipping of a bare point outside the footprint. See `int24/i24dst3.F:2289–2304,4333–4356`
-and `int25/i25dst3_3.F:377–414,700–794`. Edge-to-edge contact is unsupported.
+and `int25/i25dst3_3.F:377–414,700–794`. These M10.5a results use inactive edge flags. TYPE25 shell free boundaries are covered in M10.5c.
+
+### M10.5a · Solid rims
+
+TYPE24 and TYPE25 use the signed projection from `cad40e3`. A proposed
+`_paired_rim()` cone was removed because opposing normals alone can load
+disjoint solids and switch off a compressed spring. In the separated hex8
+control in `tests/test_m105a_physics.py`, the x and y clearances are
+1/128 m and 1/512 m. Force and potential must both remain zero. The
+second control moves faces of slope ±1/32 around a frictionless closed
+path at 128 N/m. The cone produced about +0.09384 J per loop. Restoring
+the signed projection removes that contribution. This control does not
+qualify arbitrary edge-to-edge impacts between solids.
 
 ### M10.5a · Shell reaction and deletion conventions
 

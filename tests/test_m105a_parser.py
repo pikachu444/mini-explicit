@@ -179,7 +179,7 @@ def test_common_rejections(tmp_path: Path, number: int, card: int, row: str, fie
     (24, 0, _row(7, 6, 0, 1), "blank column"),
     (24, 1, "0 1", "Iedge"), (24, 2, "0 0 0 1", "Ipen0"),
     (24, 2, "0 0 0 0 1", "Ipen_max"), (24, 4, "0 0 .1 1", "Tpressfit"),
-    (25, 0, "7 6 0 1", "Ithe"), (25, 0, "7 6 0 0 0 0 0 1", "Iedge"),
+    (25, 0, "7 6 0 1", "Ithe"), (25, 0, "7 6 0 0 0 0 0 2", "Iedge"),
     (25, 0, "7 6 0 0 0 0 0 11", "Iedge"),
     *((25, 0, f"7 6 0 0 {gap}", "Igap") for gap in (-1, 2, 3, 5, 1000)),
     (25, 1, "0 1 .3", "mesh_size"), (25, 2, "0 0 0 2", "Ishape"),

@@ -43,7 +43,7 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 
 - `miniexp/model/contact.py` resolves one or two passes, checks cyclic winding and builds node-to-parent-face exclusion rows. Opposite vertices of the owning solid are excluded. Other elements in the same part remain eligible.
 - `miniexp/contact/symmetric.py` owns the traversals and their shared elastic potential. The signed projection in `_symmetric_projection.py` distinguishes TYPE24 shell offsets from TYPE25 interpolated gaps. Solid search depth adds no physical clearance.
-- See `docs/verification.md` for measured results and open gates. Internal-face erosion, mixed element families within one contact skin, and active edge options are outside this implementation (separate homogeneous sides, such as a solid main and shell secondary, are supported).
+- See `docs/verification.md` for measured results and open gates. Internal-face erosion, mixed element families within one contact skin, and active edge options are outside the M10.5a implementation (separate homogeneous sides, such as a solid main and shell secondary, are supported).
 
 ## M10.5b standalone shell edge contact
 
@@ -51,9 +51,17 @@ Add focused Markdown notes here as milestones land (keep each concise and factua
 - Each nonincident pair has its own hyperbolic spring. Preserve the closest points and use the opposing edge ID for incremental friction. For doubly eligible pairs, mirror traction on both history rows and scatter force, energy and stability once. Keep activity flags binary.
 - Probe all cutoffs before assembly. Remove both members of a doubly eligible pair. See `docs/theory.md` and `docs/verification.md` for the dimensionless cutoff, differences from OpenCourant and measured results.
 
-## Upcoming Milestones (M10.5c-M13)
+## M10.5c shell free boundaries
 
-- **M10.5c**: Resolve coupled surface and edge contact for `/INTER/TYPE25`. Reject active `Iedge` on TYPE24 and TYPE25 until supported. Endpoint switching and scalar distance blending failed the conservation and continuity review.
-- **M11**: Tied contact (`/INTER/TYPE2`, kinematic constraints, mass/inertia/BCS interactions).
+- TYPE25 `Iedge=1` maps to `PenaltyContact.edge_mode=1`. For `Idel=2` refresh binary active/free flags and surviving parent properties on the device. Discard dead-edge histories. Mixed shell-solid opposition keeps signed projection. The rejected `_paired_rim()` cone loaded disjoint solids and produced positive closed-path work.
+- Freeze welded sheet labels and counts at `t=0`. Integrate on the initially coarser sheet, averaging directions for equal counts. Maximize spring energy over eligible live opposing facets. A remote unloaded cut must preserve the stored energy. Check loaded deletion separately. Certify swept separation independently over the full triangle fans.
+- Construct both fan centers in a common local frame. Compare each fan triangle with the strict minimum within 64 binary64 epsilons of the local diameter/distance scale. A convex planar fan has one nearest projection per source point regardless of cyclic order. Preserve distinct tied projections on a crease. Share the welded maximum of `sqrt(k) * p` within each candidate's own `sqrt(k) * tolerance`, independent of BVH order.
+- Average complete elastic nodal gradients `w_i n` over the highest-ranked ties without renormalizing. Contract those gradients with the nodal velocities for normal damping. Check cancellation before using the separate unit axis for slip and separation. Reject float32 packing that reverses the separation axis even for an unloaded pair. Cap friction by the resultant normal load.
+- Lower the rank of an edge or vertex projection if distance decreases along an incident source edge. Check both inward face directions and outgoing edges at endpoints before granting a rim pair priority or history. Split viscous traction among all tied eligible free-edge pairs in `edge_mask`, regardless of normal direction. Check both endpoint degrees against four slots and compare masks during float32 packing. Storage order and external renumbering must preserve overflow.
+- Keep active edges on TYPE24, solid edge modes and the node-group combination unsupported. The erosion T-file `ECONTV` counter is 0.1116428 J. Independent assembled midpoint dashpot work is 0.207499085 J. See `i25for3e.F:338–355,1664–1668`, `hist2.F:315–318` and `docs/verification.md`.
+
+## Upcoming Milestones (M11-M13)
+
+- **M11**: TYPE24/25 accept `Irem_i2=0/1` (0 selects the default 1, which removes tied pairs). Resolve this setting from the reader into the IR before enabling `/INTER/TYPE2`. Apply bilateral surface and edge exclusions to packing, search, quadrature, stability, assembly and history. Preserve unrelated contacts and verify force transfer, inertia and boundary condition sequencing.
 - **M12**: LS-DYNA `.k` reader (format-neutral IR & unit conversion reuse, zero Radioss leakage).
 - **M13**: Performance scaling (100k–1M elements on CPU/GPU, specialization-cache churn, precision profiling).

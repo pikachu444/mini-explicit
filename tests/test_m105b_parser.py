@@ -246,7 +246,7 @@ def test_inactive_symmetric_edge_flags(tmp_path: Path, flag: int, secondary: int
 
 
 @pytest.mark.parametrize("body", [
-    *(f"TYPE25/1\nedge\n7 6 0 0 0 0 0 {flag}" for flag in (-1, 1, 2, 5, 11, 13, 22, 23)),
+    *(f"TYPE25/1\nedge\n7 6 0 0 0 0 0 {flag}" for flag in (-1, 2, 5, 11, 13, 22, 23)),
     "TYPE25/1\nedge\n0 6 0 0 0 0 0 1\n5\n/GRNOD/PART/5\ngroup\n20",
     "TYPE24/1\nedge\n7 6\n0 1",
 ])

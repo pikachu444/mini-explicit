@@ -23,7 +23,7 @@ import ctypes
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence
 import warnings
 
 import numpy as np
@@ -32,6 +32,7 @@ from miniexp.model.core import Model
 from miniexp.model.entities import ElementBlock
 
 if TYPE_CHECKING:
+    from miniexp.model.contact import ContactDirection, ExtractedSurface
     from miniexp.model.edge_contact import EdgeContact
 
 _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
@@ -149,9 +150,25 @@ def _edge_bytes(
     return total, scratch
 
 
+def _shell_edge_bytes(data: ExtractedSurface, fsize: int, *, history: bool) -> int:
+    """All selected edges use the swept boxes of their parent facets."""
+    from miniexp.model.edge_contact import EDGE_HISTORY_SLOTS
+    from miniexp.model.shell_edges import shell_edges
+
+    edges = shell_edges(data)
+    n = len(edges.conn)
+    total = (edges.conn.nbytes + edges.face_edges.nbytes
+             + edges.parent_indptr.nbytes + edges.parent_indices.nbytes)
+    total += n * (2 * 4 + 2 * fsize)  # active, free, half gap, stiffness
+    if history:
+        total += n * (4 + EDGE_HISTORY_SLOTS * (4 + 3 * 8))  # degree, partner and double traction
+    return total
+
+
 def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> tuple[int, int]:
     """Resident contact storage, using CUDA's larger tree for either device."""
     from miniexp.model.contact import resolve_contact_directions
+    from miniexp.model.shell_edges import combine_shells, unified_shells
 
     # Nodal stiffness, two force vectors, pre-kick velocity, shared by interfaces.
     # Stability sums and contact reactions stay double even for single-precision positions.
@@ -171,20 +188,48 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
             resident, temporary = _edge_bytes(model, spec, blocks, coordinates, fsize)
             total += resident
             scratch = max(scratch, temporary)
-    directions = (direction for spec in model.contacts if not spec.edge_contact
-                  for direction in resolve_contact_directions(model, spec, blocks, coordinates))
-    for direction in directions:
-        spec, data = direction.spec, direction.main
+
+    def surfaces() -> Iterator[tuple[ContactDirection, ExtractedSurface, bool]]:
+        # Resolve each interface once, without retaining other meshes while
+        # counting its CSR tables. Unified shell pairs share one facet tree.
+        for contact in model.contacts:
+            if contact.edge_contact:
+                continue
+            directions = resolve_contact_directions(model, contact, blocks, coordinates)
+            if contact.edge_mode and unified_shells(directions):
+                yield directions[0], combine_shells(directions[0]), True
+            else:
+                for direction in directions:
+                    yield direction, direction.main, False
+
+    for direction, data, unified in surfaces():
+        spec = direction.spec
         n = len(data.conn)
         # Connectivity, activity, area, half thickness, gap or signed search
         # depth, stiffness, two float3 boxes.
         total += n * (16 + 4 + 4 * fsize + 24)
+        resident, temporary = _bvh_bytes(n)
+        total += resident
+        scratch = max(scratch, temporary)
+        if spec.delete_segments_on_fail:
+            total += 8 * int((data.parent_block >= 0).sum())
+            if not spec.symmetric or (not spec.self_contact and spec.secondary_surface is None):
+                total += len(spec.slave_nodes) * 4  # initial incident element counts
         if spec.symmetric:
             # Each parent contributes all its nodes, even the opposite
             # solid vertices. Shell incidence doubles as director adjacency.
             entries = sum(block.conn.shape[1] * int(np.count_nonzero(data.parent_block == b))
                           for b, block in enumerate(blocks))
             total += 8 * (model.num_nodes + 1) + 4 * entries
+            if spec.edge_mode and np.any(data.half_thickness):
+                total += _shell_edge_bytes(data, fsize, history=unified and spec.friction_coeff > 0)
+            if unified:
+                total += 8  # minimum distance, in addition to the shared potential
+                total += 8 * n  # initial sheet label and root population, both int32
+                if fsize == 4:
+                    # Compare unrounded coordinates, half thicknesses and stiffnesses.
+                    scratch = max(scratch, 24 * model.num_nodes + 16 * n)
+                continue
             if not np.any(data.half_thickness):
                 total += 4 * n  # edge-connected solid skin labels
             total += fsize * (model.num_nodes + 2 * len(spec.slave_nodes))
@@ -204,13 +249,6 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
         elif spec.self_contact:
             # Immutable int64 offsets and int32 facet IDs. Triangle padding is absent.
             total += 8 * (model.num_nodes + 1) + 4 * int(np.count_nonzero(data.conn >= 0))
-        if spec.delete_segments_on_fail:
-            total += 8 * int((data.parent_block >= 0).sum())
-            if not spec.symmetric or (not spec.self_contact and spec.secondary_surface is None):
-                total += len(spec.slave_nodes) * 4  # initial incident element counts
-        resident, temporary = _bvh_bytes(n)
-        total += resident
-        scratch = max(scratch, temporary)
         total += len(spec.slave_nodes) * 4
         if not spec.symmetric:
             total += 8  # singular cutoff count and representative index

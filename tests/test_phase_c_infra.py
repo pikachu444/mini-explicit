@@ -57,7 +57,9 @@ def _imports_in_file(path: Path, *, runtime_only: bool = False) -> List[str]:
 
 def _imports_in_tree(tree: ast.Module, package: str, *, runtime_only: bool) -> List[str]:
     if runtime_only:
-        symbols, writes = _lexical_bindings(tree)
+        refs = _References(tree)
+        symbols, writes = refs.symbols, refs.writes
+        setters = refs.aliases({"setattr"}, direct=True)
         flags, modules = set(), set()
         modified_modules = set()
         for node in ast.walk(tree):
@@ -68,9 +70,19 @@ def _imports_in_tree(tree: ast.Module, package: str, *, runtime_only: bool) -> L
             if (isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING"
                     and not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name)):
                 modified_modules.add(symbols[node.value])
+            if (isinstance(node, ast.Call) and len(node.args) == 3
+                    and any(refs.key(fn) in setters for fn in refs.direct_targets(node.func))
+                    and isinstance(node.args[0], ast.Name)
+                    and _string_value(node.args[1], refs.strings) == "TYPE_CHECKING"):
+                modified_modules.add(symbols[node.args[0]])
+        # All aliases share typing's module dictionary. A write can also precede
+        # a from-import, so neither spelling proves the branch is unreachable.
+        if modified_modules and modified_modules & refs.aliases(modules, direct=True):
+            modules.clear()
+            flags.clear()
         # Only an unambiguous import proves that the guarded branch cannot execute.
         flags = {key for key in flags if len(writes[key]) == 1}
-        modules = {key for key in modules - modified_modules if len(writes[key]) == 1}
+        modules = {key for key in modules if len(writes[key]) == 1}
         for node in ast.walk(tree):
             if not isinstance(node, ast.If):
                 continue
@@ -191,6 +203,9 @@ def _string_values(
             if re.fullmatch(r"[^%]*%0?[0-9]{0,2}[diu][^%]*", template):
                 for number in integers(value):
                     yield template % number
+            elif re.fullmatch(r"[^%]*%s[^%]*", template):
+                for literal in parts(value):
+                    yield template.replace("%s", literal)
     elif isinstance(node, ast.JoinedStr):
         for combination in product(*(parts(part) for part in node.values)):
             yield "".join(combination)
@@ -208,11 +223,16 @@ def _string_values(
             yield from decimal(node.args[0], "")
         elif isinstance(node.func, ast.Attribute) and node.func.attr == "format":
             for template in parts(node.func.value):
-                field = re.fullmatch(r"([^{}]*)\{0?(?::([^{}]*))?\}([^{}]*)", template)
+                field = re.fullmatch(r"([^{}]*)\{0?(?:!s)?(?::([^{}]*))?\}([^{}]*)", template)
                 if field:
                     prefix, spec, suffix = field.groups()
                     for value in decimal(node.args[0], spec or ""):
                         yield prefix + value + suffix
+                    # One literal field only. Never execute a template or
+                    # follow its attribute/index lookups and padding directives.
+                    if spec in (None, "", "s"):
+                        for literal in parts(node.args[0]):
+                            yield prefix + literal + suffix
 
 
 def _string_value(node: ast.expr | None, strings: dict[ast.Name, str]) -> str | None:
@@ -225,6 +245,7 @@ _Symbol = str | tuple[ast.AST, str]
 
 def _lexical_bindings(tree: ast.Module) -> tuple[
     dict[ast.AST, _Symbol], dict[_Symbol, list[ast.expr | None]],
+    list[tuple[ast.Subscript, ast.expr]],
 ]:
     """Associate each load with writes in the nearest binding scope, including closure captures."""
     symbols: dict[ast.AST, _Symbol] = {}
@@ -396,14 +417,17 @@ def _lexical_bindings(tree: ast.Module) -> tuple[
     for target, iterable in loops:
         for item in loop_items(iterable):
             record(target, item)
-    return symbols, writes
+    return symbols, writes, indexed
 
 
 class _References:
     """Share lexical identity and member lookup across the import, dispatch and Warp checks."""
 
     def __init__(self, tree: ast.Module) -> None:
-        self.symbols, self.writes = _lexical_bindings(tree)
+        self.symbols, self.writes, indexed = _lexical_bindings(tree)
+        self.imports = {
+            key: _referenced_name(node) for node, key in self.symbols.items() if isinstance(node, ast.alias)
+        }
         self.assignments = [
             (key, value) for key, values in self.writes.items() for value in values if value is not None
         ]
@@ -418,9 +442,6 @@ class _References:
                         self.strings[node] = literal
             if len(self.strings) == before:
                 break
-        self.imports = {
-            key: _referenced_name(node) for node, key in self.symbols.items() if isinstance(node, ast.alias)
-        }
         self.captures = {
             self.symbols[pattern]: field
             for node in ast.walk(tree) if isinstance(node, ast.MatchClass)
@@ -428,7 +449,63 @@ class _References:
             if isinstance(pattern, ast.MatchAs) and pattern.name
         }
         self.getters: set[_Symbol] = {"getattr"}
+        self._index_mappings(tree, indexed)
         self.getters = self.aliases(self.getters, direct=True)
+
+    def _index_mappings(self, tree: ast.Module, indexed: list[tuple[ast.Subscript, ast.expr]]) -> None:
+        # Resolve the owner of dict before mapping copies are indexed. An
+        # unrelated module or a parameter can use the same member name.
+        constructors: set[_Symbol] = {"dict"}
+        modules: set[_Symbol] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(self.symbols[a] for a in node.names if a.name == "builtins")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "builtins":
+                constructors.update(self.symbols[a] for a in node.names if a.name == "dict")
+
+        def builtin_dict(func: ast.expr) -> bool:
+            for target in self.direct_targets(func):
+                for source in self.origins(target):
+                    if isinstance(source, ast.Name) and self.symbols[source] in constructors:
+                        return True
+                    for obj, name in self.members(source):
+                        if name == "dict" and any(
+                            isinstance(owner, ast.Name) and self.symbols[owner] in modules
+                            for owner in self.origins(obj)
+                        ):
+                            return True
+            return False
+
+        # Index by the dictionary expression itself so writes via an alias
+        # are visible through every name for that table, without crossing scopes.
+        self.entries: dict[ast.expr, list[tuple[ast.expr | None, ast.expr]]] = {
+            node: list(zip(node.keys, node.values, strict=True))
+            for node in ast.walk(tree) if isinstance(node, ast.Dict)
+        }
+        updates = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                # Both the constructor and a bound update method may be
+                # called through aliases, including a chain of assignments.
+                for func in self.origins(node.func):
+                    if builtin_dict(func):
+                        self.entries[node] = list(self._dictionary_items(node))
+                    elif isinstance(func, ast.Attribute) and func.attr == "update":
+                        updates.append((func.value, node))
+        for target, value in indexed:
+            for table in self.origins(target.value):
+                if table in self.entries:
+                    self.entries[table].append((target.slice, value))
+        for receiver, update in updates:
+            for table in self.origins(receiver):
+                if table in self.entries:
+                    self.entries[table].extend(self._dictionary_items(update))
+        # Resolve positional mappings and ** expansions after indexing all
+        # writes. Visit each literal table at most once per destination.
+        self.entries = {
+            table: list(self._mapping_entries(table, set())) if any(k is None for k, _ in items) else items
+            for table, items in self.entries.items()
+        }
 
     def origins(self, expr: ast.expr, seen: frozenset[_Symbol] = frozenset()) -> Iterator[ast.expr]:
         """Follow bound methods and other direct aliases without following cycles."""
@@ -436,6 +513,9 @@ class _References:
             key = self.symbols[expr]
             if key in seen:
                 return
+            # Imports and unbound names such as the builtin dict are terminal origins.
+            if key not in self.writes or key in self.imports:
+                yield expr
             for value in self.writes.get(key, ()):
                 if value is not None:
                     yield from self.origins(value, seen | {key})
@@ -446,6 +526,27 @@ class _References:
         for method in self.origins(func):
             if isinstance(method, ast.Attribute) and method.attr in {"get", "__getitem__"}:
                 yield method.value
+
+    @staticmethod
+    def _dictionary_items(call: ast.Call) -> Iterator[tuple[ast.expr | None, ast.expr]]:
+        """Both dict() and update() accept a positional mapping and named entries."""
+        for arg in call.args:
+            yield None, arg
+        for kw in call.keywords:
+            yield ast.Constant(kw.arg) if kw.arg is not None else None, kw.value
+
+    def _mapping_entries(
+        self, table: ast.expr, seen: set[ast.expr],
+    ) -> Iterator[tuple[ast.expr, ast.expr]]:
+        if table in seen:
+            return
+        seen.add(table)
+        for key, value in self.entries.get(table, ()):
+            if key is not None:
+                yield key, value
+            else:
+                for source in self.origins(value):
+                    yield from self._mapping_entries(source, seen)
 
     def members(self, node: ast.AST) -> Iterator[tuple[ast.expr, str]]:
         if isinstance(node, ast.Attribute):
@@ -493,9 +594,9 @@ class _References:
             choices = table.elts
             if isinstance(index, ast.Constant) and type(index.value) is int:
                 choices = choices[index.value:index.value + 1]
-        elif isinstance(table, ast.Dict):
+        elif table in self.entries:
             key = _string_value(index, self.strings)
-            choices = [value for k, value in zip(table.keys, table.values, strict=True)
+            choices = [value for k, value in self.entries[table]
                        if key is None or _string_value(k, self.strings) in (None, key)]
         else:
             return
@@ -552,16 +653,18 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     ids = identifiers(fields)
     property_ids = identifiers({"prop_type"})
     literals = refs.aliases(set(), strings=True)
-    constructors = refs.aliases({"dict"}, direct=True)
     comparisons = refs.aliases({"eq", "ne"}, direct=True)
 
     def references_id(node: ast.AST, names: set[_Symbol] = ids) -> bool:
         return refs.references(node, names)
 
     def string_keys(table: ast.expr, *, update: bool = False) -> bool:
-        if isinstance(table, ast.Dict):
-            return any(_has_string(k) or refs.references(k, literals) for k in table.keys if k)
-        if isinstance(table, ast.Call) and (update or refs.key(table.func) in constructors):
+        # The indexed entries include positional update(src) copies and
+        # keyword keys such as dict(none=cb), which have no string AST node.
+        if any(_has_string(k) or refs.references(k, literals)
+               for k, _ in refs.entries.get(table, ()) if k is not None):
+            return True
+        if isinstance(table, ast.Call) and (update or table in refs.entries):
             args = [*table.args, *(kw.value for kw in table.keywords if kw.arg is None)]
             return any(kw.arg is not None for kw in table.keywords) or any(
                 _has_string(arg) or refs.references(arg, literals) for arg in args
@@ -673,6 +776,13 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     'FIELD = "failure_type"\n{"none": fn}.get(block.__dict__[FIELD])',
     'if (kind := block.failure_type) and kind == "none": pass',
     'mapping = dict(none=fn)\nmapping.get(block.failure_type)',
+    'src = dict(none=cb)\nd = {}\nd.update(src)\nd.get(block.failure_type)',
+    'make = dict\nsrc = make(none=cb)\nd = {}\nd.update(src)\nd.get(block.failure_type)',
+    'src = dict(none=cb)\nd = {}\nput = d.update\nput(src)\nd.get(block.failure_type)',
+    'from builtins import dict as make\nsrc = make(none=cb)\nd = {}\nput = d.update\nput(src)\nd.get(block.failure_type)',
+    'import builtins as b\nmake = b.dict\nsrc = make(none=cb)\nd = {}\nput = d.update\nput(src)\nd.get(block.failure_type)',
+    'constructors = [dict]\nmake = constructors[0]\nd = make(none=cb)\nd.get(block.failure_type)',
+    'import builtins as b\nmake = getattr(b, "dict")\nsrc = make(none=cb)\nd = {}\nput = d.update\nput(src)\nd.get(block.failure_type)',
     'make = dict\ntable = make(law01_elastic=cb)\ntable.get(mat.law_type)',
     'table = {}\ntable["none"] = cb\ntable.get(block.failure_type)',
     'table = {}\nput = table\nput["none"] = fn\ntable[block.failure_type]()',
@@ -724,6 +834,9 @@ def test_id_dispatch_mutations(source: str) -> None:
     'FIELD = "label"\nclass C:\n    FIELD = "failure_type"\n'
     '    ok = [vars(block)[FIELD] == "none" for block in blocks]',
     'read = block.__dict__.get\nregistry[read("failure_type")]',
+    'from builtins import dict as make\ndef f(make):\n    d = make(none=cb)\n    d.get(block.failure_type)',
+    'import builtins as b\ndef f(b):\n    d = b.dict(none=cb)\n    d.get(block.failure_type)',
+    'from other import dict as make\nd = make(none=cb)\nd.get(block.failure_type)',
 ])
 def test_dispatch_preserves_lexical_scope(source: str) -> None:
     _check_id_dispatch(ast.parse(source), Path("solver.py"))
@@ -792,6 +905,11 @@ def test_type_checking_edges(statement: str, flag: str) -> None:
     "from typing import TYPE_CHECKING as TC\nif enabled: TC = True\nif TC:",
     "import typing as tp\ntp = settings\nif tp.TYPE_CHECKING:",
     "import typing as tp\ntp.TYPE_CHECKING = True\nif tp.TYPE_CHECKING:",
+    "import typing as t\nother = t\nother.TYPE_CHECKING = True\nif t.TYPE_CHECKING:",
+    'import typing as t\nother = t\nsetattr(other, "TYPE_CHECKING", True)\nif t.TYPE_CHECKING:',
+    'import typing as t\nput = setattr\nput(t, "TYPE_CHECKING", True)\nif t.TYPE_CHECKING:',
+    'import typing as t\nfrom builtins import setattr as put\nput(t, "TYPE_CHECKING", True)\nif t.TYPE_CHECKING:',
+    "import typing as t\nother = t\nother.TYPE_CHECKING = True\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:",
 ])
 def test_rebound_type_checking_retains_runtime_import(source: str) -> None:
     tree = ast.parse(f"{source}\n    import miniexp.solver")
@@ -825,6 +943,16 @@ def test_rebound_type_checking_retains_runtime_import(source: str) -> None:
     'from importlib import import_module as load\nitems = (load,)\nitems[0]("miniexp.solver")',
     'items = {"load": __import__}\nload = items[key]\nload("miniexp.solver")',
     'items = {"load": __import__}\nitems.get("load")("miniexp.solver")',
+    'import importlib as m\nlookup = {}\nlookup["fn"] = m.import_module\nlookup["fn"]("miniexp.solver")',
+    'import importlib as m\nlookup = dict()\nlookup["fn"] = m.import_module\nlookup["fn"]("miniexp.solver")',
+    'import importlib as m\nlookup = {}\nlookup.update(fn=m.import_module)\nlookup["fn"]("miniexp.solver")',
+    'import importlib as m\nsrc = {"fn": m.import_module}\nd = dict(src)\nd["fn"]("miniexp.solver")',
+    'import importlib as m\nsrc = {"fn": m.import_module}\nd = {}\nd.update(src)\nd["fn"]("miniexp.solver")',
+    'lookup = dict(fn=__import__)\nlookup.get("fn")("miniexp.solver")',
+    'from builtins import dict as make\nsrc = make(fn=__import__)\nd = {}\nput = d.update\nput(src)\nd["fn"]("miniexp.solver")',
+    'import builtins as b\nmodule = b\nmake = module.dict\nsrc = make(fn=__import__)\nd = dict(src)\nd.get("fn")("miniexp.solver")',
+    'lookup = dict()\nother = lookup\nother.update({"fn": __import__})\nlookup.get("fn")("miniexp.solver")',
+    'lookup = {}\nput = lookup\nKEY = "fn"\nput[KEY] = __import__\nlookup.get("fn")("miniexp.solver")',
     'items = ([__import__],)\nitems[0][0]("miniexp.solver")',
     '__import__("miniexp.solver")',
 ])
@@ -839,6 +967,11 @@ def test_dynamic_internal_import_mutations(source: str) -> None:
     'items = [[__import__], [print]]\nload, *rest = items[1]\nload("miniexp.solver")',
     'items = [print, print]\nitems[1] = __import__\nload, *rest = items\nload("miniexp.solver")',
     'items = [print]\ndef other(items): items[0] = __import__\nload, *rest = items\nload("miniexp.solver")',
+    'items = {"log": print}\nitems["fn"] = __import__\nitems["log"]("miniexp.solver")',
+    'items = dict(log=print)\nitems.update(fn=__import__)\nitems["log"]("miniexp.solver")',
+    'src = dict(fn=__import__, log=print)\nd = dict(src)\nd.update(d)\nd["log"]("miniexp.solver")',
+    'items = dict(fn=print)\ndef other(items): items.update(fn=__import__)\nitems["fn"]("miniexp.solver")',
+    'items = {"fn": print}\ndef other(items): items["fn"] = __import__\nitems["fn"]("miniexp.solver")',
     'items = [__import__, log]\n*rest, echo = items\necho("miniexp.solver")',
     'first, *rest, last = [__import__, log, __import__]\nrest[0]("miniexp.solver")',
     'items = (log, __import__)\nif enabled: items = (echo,)\nload, *rest = items\nload("miniexp.solver")',
@@ -847,6 +980,15 @@ def test_dynamic_internal_import_mutations(source: str) -> None:
 ])
 def test_dynamic_import_preserves_member_and_scope(source: str) -> None:
     assert not _imports_in_tree(ast.parse(source), "miniexp.contact", runtime_only=False)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source, imported", [
+    ('import builtins as b\ndef f(b):\n    d = b.dict(fn=__import__)\n    d["fn"]("miniexp.solver")', 'builtins'),
+    ('from builtins import dict as make\nd = make(fn=__import__, log=print)\nd["log"]("miniexp.solver")', 'builtins.dict'),
+])
+def test_builtin_dict_preserves_member_and_scope(source: str, imported: str) -> None:
+    assert _imports_in_tree(ast.parse(source), "miniexp.contact", runtime_only=False) == [imported]
 
 
 @pytest.mark.host
@@ -984,7 +1126,7 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
-        root / "model/edge_contact.py",
+        root / "model/edge_contact.py", root / "model/shell_edges.py",
         root / "solver.py", root / "_solver_kernels.py", root / "_contact_orchestrator.py",
         root / "resources.py",
     ]
@@ -1043,6 +1185,20 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
 def test_concatenated_concrete_class_name(source: str) -> None:
     with pytest.raises(AssertionError, match="ElasticMaterial"):
         _check_concrete_references(ast.parse(source), Path("solver.py"), {"ElasticMaterial"})
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("expr", [
+    '"future_{}".format("ir_77")',
+    '"future_{!s}".format("ir_77")',
+    '"future_{0:s}".format("ir_77")',
+    '"future_%s" % "ir_77"',
+])
+def test_shell_edge_shared_layer_rejects_formatted_registry_id(expr: str) -> None:
+    path = REPO_ROOT / "miniexp/model/shell_edges.py"
+    assert path in _shared_layer_paths()
+    with pytest.raises(AssertionError, match="future_ir_77"):
+        _check_concrete_references(ast.parse(f"lookup({expr})"), path, {"future_ir_77"})
 
 
 @pytest.mark.host
@@ -1466,6 +1622,8 @@ _HOST_ONLY_MODULES = {
     "miniexp/contact/edge.py",
     "miniexp/contact/surface.py",
     "miniexp/contact/symmetric.py",
+    "miniexp/contact/shell_contact.py",
+    "miniexp/contact/_shell_edges.py",
     "miniexp/solver.py",
     "miniexp/_contact_orchestrator.py",
 }
@@ -1517,9 +1675,9 @@ def _check_warp_module(tree: ast.Module, rel: str) -> bool:
                         items = [items[index]]
                     for item in items:
                         yield from selected(item, seen)
-                elif isinstance(container, ast.Dict):
+                elif container in refs.entries:
                     matched = False
-                    for k, item in zip(container.keys, container.values, strict=True):
+                    for k, item in refs.entries[container]:
                         literal = k.value if isinstance(k, ast.Constant) else _string_value(k, strings)
                         if index is None or literal is None or index == literal:
                             yield from selected(item, seen)
@@ -1623,7 +1781,10 @@ def test_warp_getattr_mutations(decorator: str) -> None:
 
 
 @pytest.mark.host
-@pytest.mark.parametrize("rel", ["miniexp/contact/penalty.py", "miniexp/contact/symmetric.py"])
+@pytest.mark.parametrize("rel", [
+    "miniexp/contact/penalty.py", "miniexp/contact/symmetric.py", "miniexp/contact/shell_contact.py",
+    "miniexp/contact/_shell_edges.py",
+])
 @pytest.mark.parametrize("assignment, decorator", [
     ("k = wp.kernel(enable_backward=False)", "k"),
     ("from functools import partial\nk = partial(wp.kernel, enable_backward=False)", "k"),
@@ -1634,6 +1795,13 @@ def test_warp_getattr_mutations(decorator: str) -> None:
     ("decorators = (wp.kernel(enable_backward=False),)\nk = decorators[0]", "k"),
     ('factories = {"k": wp.kernel}\ntable = factories', 'table["k"](enable_backward=False)'),
     ('factories = {"k": wp.kernel}', 'factories.get("k")(enable_backward=False)'),
+    ('factories = {}\nfactories["k"] = wp.kernel', 'factories["k"](enable_backward=False)'),
+    ('factories = dict()\nfactories.update(k=wp.kernel)', 'factories["k"](enable_backward=False)'),
+    ('src = {"k": wp.kernel(enable_backward=False)}\nd = dict(src)', 'd["k"]'),
+    ('src = {"k": wp.kernel(enable_backward=False)}\nd = {}\nd.update(src)', 'd.get("k")'),
+    ('from builtins import dict as make\nsrc = make(k=wp.kernel)\nd = {}\nput = d.update\nput(src)',
+     'd["k"](enable_backward=False)'),
+    ('import builtins as b\nmake = b.dict\nsrc = make(k=wp.kernel(enable_backward=False))\nd = dict(src)', 'd.get("k")'),
     ("", "[[wp.kernel]][0][0](enable_backward=False)"),
 ])
 def test_warp_configured_decorator_in_host_module(rel: str, assignment: str, decorator: str) -> None:

@@ -67,10 +67,10 @@ class Figure:
             f' stroke-linejoin="round" fill="{fill}"{pattern}/>'
         )
 
-    def legend(self, left: str, right: str) -> None:
+    def legend(self, left: str, right: str, y: int = 27) -> None:
         for x, label, color, dash in [(540, left, BLUE, ""), (678, right, ORANGE, "7 5")]:
-            self.path([(x, 27), (x + 28, 27)], color, 2.6, dash)
-            self.text(x + 35, 32, label, 13, color, bold=True)
+            self.path([(x, y), (x + 28, y)], color, 2.6, dash)
+            self.text(x + 35, y + 5, label, 13, color, bold=True)
 
     def save(self, name: str) -> None:
         path = ROOT / "docs" / "figures" / f"verify_{name}.svg"
@@ -712,8 +712,128 @@ def native_edges(results: Path | None = None) -> None:
     fig.save("m105b_native")
 
 
+def shell_crossing() -> None:
+    """Use the independent segment distances at each accepted drift endpoint."""
+    from examples.m105c_type25_edge import crossed
+    from test_m105c_benchmarks import trace
+
+    angles = (90, 45, 7)
+    cases = [crossed(angle) for angle in angles]
+    runs = [trace(case) for case in cases]
+    penetration = [100. * np.maximum(0., 1. - r.distance / c.gap)
+                   for r, c in zip(runs, cases, strict=True)]
+    fig = Figure("M10.5c   TYPE25 자유 모서리 충돌", 390,
+                 "직각, 45도, 7도로 교차한 쉘의 법선 반력과 관입률. 선분 거리는 변형한 절점 좌표에서 따로 구했다.")
+    _edge_histories(fig, runs, ("90°", "45°", "7°"), (
+        ("법선 반력 (N)", "Iedge=1", [r.normal for r in runs]),
+        ("관입률 p / g (%)", f"간격 g = {cases[0].gap*1e6:g} µm", penetration),
+    ))
+    fig.text(420, 336, "세 교차각의 이력이 겹칩니다. 아래는 각 시험의 최대 관입률입니다. 허용 한계는 30%입니다.",
+             13, MUTED, "middle")
+    for x, angle, p, color in zip((162, 420, 678), angles, penetration, (BLUE, ORANGE, TEAL), strict=True):
+        fig.text(x, 365, f"{angle}°     {p.max():.3f}%", 15, color, "middle", True)
+    fig.save("m105c_crossed")
+
+
+def shell_flange() -> None:
+    """Compare the two simultaneous contacts and a separate sliding re-impact."""
+    from examples.m105c_type25_edge import flange, oblique
+    from test_m105c_benchmarks import trace
+
+    fig = Figure("M10.5c   접힌 플랜지와 T자 접합부의 동시 접촉", 620,
+                 "위쪽 두 그래프는 한 모서리에 닿는 서로 다른 두 쉘의 반력이다. "
+                 "아래쪽 두 그래프는 별도 사선 충돌 시험에서 마찰계수에 따른 접선력과 누적 소산량을 비교한다.")
+    for y, cases, labels, panels in (
+        (86, (flange(), flange(edges=False)), ("Iedge=1", "Iedge=0"),
+         (("교차 모서리 반력 (N)", "normal", 1.), ("T자 접합부 반력 (N)", "junction", 1.))),
+        (388, (oblique(), oblique(mu=0.)), ("μ = 0.2", "μ = 0"),
+         (("접선력의 크기 (N)", "friction", 1.), ("누적 마찰 소산량 (mJ)", "dissipation", 1e3))),
+    ):
+        runs = [trace(case) for case in cases]
+        ticks = _ticks(*(r.time * 1e6 for r in runs))
+        styles = ((BLUE, ""), (ORANGE, "7 5"))
+        fig.legend(*labels, y=y - 59)
+        for x, (title, field, scale) in zip((64, 472), panels, strict=True):
+            curves = [(r.time, getattr(r, field) * scale, color, dash)
+                      for r, (color, dash) in zip(runs, styles, strict=True)]
+            chart(fig, x, y, 159, title, "", ticks, _ticks(*(c[1] for c in curves)), curves)
+    fig.path([(24, 304), (816, 304)])
+    fig.text(24, 334, "사선 충돌 후 분리와 재접촉", 18, bold=True)
+    fig.text(420, 606, "35–55 µs에 반대 방향의 삼각형 하중을 가해 두 쉘을 다시 충돌시켰습니다.", 13, MUTED, "middle")
+    fig.save("m105c_flange")
+
+
+def shell_erosion() -> None:
+    """Plot contact force against the live incidence of the monitored seam."""
+    from test_m105c_erosion import GAP, _deck as erosion_deck, simulate
+
+    with TemporaryDirectory(prefix="verify-m105c-erosion-") as temp:
+        folder = Path(temp)
+        for index, text in enumerate(erosion_deck()):
+            (folder / f"xpull_{index:04d}.rad").write_text(text, encoding="ascii")
+        run = simulate(folder)
+    first, last = np.flatnonzero(np.diff(run.parents)) + 1
+    ticks = _ticks(run.time * 1e6)
+    fig = Figure("M10.5c   쉘 파손으로 드러난 자유 모서리", 413,
+                 "왼쪽 그래프는 두 쉘이 공유하는 모서리의 부모 수, 오른쪽은 접근하는 쉘에 작용한 법선 반력이다.")
+    # State changes occur on the post-deletion force clock, without a ramp.
+    steps = np.repeat(run.time, 2)[1:]
+    counts = np.repeat(run.parents, 2)[:-1]
+    chart(fig, 64, 90, 164, "남아 있는 부모 쉘 수", "Idel=2", ticks, [0, 1, 2],
+          [(steps, counts, TEAL, "")])
+    chart(fig, 472, 90, 164, "법선 반력 (kN)", "Iedge=1", ticks, _ticks(run.force * 1e-3),
+          [(run.time, run.force * 1e-3, BLUE, "")])
+    fig.path([(24, 311), (816, 311)])
+    fig.text(227, 340, f"자유 모서리 생성   {run.time[first]*1e6:.3f} µs", 14, TEAL, "middle", True)
+    fig.text(635, 340, f"마지막 부모 삭제   {run.time[last]*1e6:.3f} µs", 14, BLUE, "middle", True)
+    fig.text(420, 368, f"마지막 부모를 삭제할 때의 거리 {run.distance[last]*1e3:.3f} mm"
+             f"   ·   접촉 간격 {GAP*1e3:g} mm   ·   이후 최대 반력 {np.abs(run.force[last:]).max():g} N",
+             13, INK, "middle")
+    fig.text(420, 395, "mini-explicit  ·  CPU 배정도  ·  매 증분의 삭제 처리 직후 상태", 13, MUTED, "middle")
+    fig.save("m105c_erosion")
+
+
+def native_shell_crossing(results: Path | None = None) -> None:
+    """Keep the absolute animation clock and report uncorrected QoI errors."""
+    from test_m105c_native import LIMITS, collect_reference, compare_reference, read_reference
+
+    with TemporaryDirectory(prefix="verify-m105c-") as temp:
+        ref = collect_reference(Path(temp) / "xpull") if results is None else read_reference(results)
+        q = compare_reference(ref, "cpu", "float64")
+    fig = Figure("M10.5c   TYPE25 동일 덱의 교차 충돌", 410,
+                 "동일한 출력 시각의 법선 반력을 비교한다. 오른쪽 표에는 시각 이동이나 배율 보정 없이 구한 상대오차와 한계를 표시한다.")
+    fig.legend("mini-explicit", "OpenCourant")
+    # Show both complete pulses on a common clock, omitting the long coast
+    # used to fit the native rebound velocity. Metrics use the entire run.
+    window = q["time"] <= 1.1 * max(q["mini_separation"], q["native_separation"])
+    t = q["time"][window]
+    mini, native = q["mini_force"][window], q["native_force"][window]
+    chart(fig, 64, 90, 175, "법선 반력 (N)", "공통 출력 시각", _ticks(t * 1e6), _ticks(mini, native),
+          [(t, mini, BLUE, ""), (t, native, ORANGE, "7 5")])
+    for x, title, anchor in ((466, "물리량", "start"), (685, "상대오차", "end"), (795, "한계", "end")):
+        fig.text(x, 74, title, 14, INK, anchor, True)
+    for j, (key, label) in enumerate((("onset", "접촉 개시"), ("separation", "분리"), ("peak", "최대 반력"),
+                                      ("impulse", "충격량"), ("velocity", "반발 속도"))):
+        y = 112 + j * 40
+        error, limit = q[key + "_error"], LIMITS[key]
+        fig.path([(466, y - 24), (795, y - 24)])
+        fig.text(466, y, label, 14)
+        fig.text(685, y, f"{error:.3%}", 14, ORANGE if error > limit else TEAL, "end", True)
+        fig.text(795, y, f"{limit:.0%}", 14, MUTED, "end")
+    fig.path([(24, 324), (816, 324)])
+    for x, key, label in ((227, "onset", "접촉 개시"), (635, "separation", "분리")):
+        fig.text(x, 353, f"{label}    {q['mini_'+key]*1e6:.3f} µs  /  {q['native_'+key]*1e6:.3f} µs",
+                 13, INK, "middle", True)
+    fig.text(420, 386, "시각은 mini-explicit과 OpenCourant 순입니다. 주황색 수치는 사전 한계를 넘은 오차입니다.",
+             13, MUTED, "middle")
+    fig.save("m105c_native")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--m105c", action="store_true", help="Only regenerate TYPE25 shell edge figures")
+    parser.add_argument("--type25-results", type=Path, metavar="TYPE25_DIR",
+                        help="Reuse the native TYPE25 impact output directory for the M10.5c figures")
     parser.add_argument("--m105b", action="store_true", help="Only regenerate the edge contact figures")
     parser.add_argument("--edge-results", type=Path, metavar="TYPE11_DIR",
                         help="Reuse the native TYPE11 impact output directory for the M10.5b figures")
@@ -731,6 +851,13 @@ if __name__ == "__main__":
         sys.exit(0)
     if not (args.m10 or args.strip):
         if not args.m105a:
+            if not (args.m105b or args.edge_results):
+                shell_crossing()
+                shell_flange()
+                shell_erosion()
+                native_shell_crossing(args.type25_results)
+                if args.m105c or args.type25_results:
+                    sys.exit(0)
             crossed_edges()
             flange_edges()
             edge_friction()

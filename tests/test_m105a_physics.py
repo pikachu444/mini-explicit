@@ -673,6 +673,61 @@ def test_offset_blocks_do_not_load_cooriented_sidewalls(
         assert force[upper, 2].sum() == pytest.approx(-4 * 128. * z, rel=_tol(config))
 
 
+def test_disjoint_sloping_hex_skins(config: SolverConfig, formulation: str) -> None:
+    # Both x and y separate the complete skins despite the inclined bottom.
+    model = _solid()
+    dx, dy = 1 / 128, 1 / 512
+    top = _square(0.) - [1., 1., 0.]
+    bot = _square(-1 / 32) + [1. + dx, 1. + dy, 0.]
+    bot[:, 2] += .5 * (bot[:, 0] - dx) - .25 * (bot[:, 1] - dy)
+    lower = model.add_nodes(np.vstack((top - [0., 0., 1.], top)))
+    upper = model.add_nodes(np.vstack((bot, bot + [0., 0., 1.])))
+    model.add_elements("hex8", 1, [lower, upper])
+    model.add_contact(_contact(formulation, self_contact=True, gap_min=0., stiffness=128., vis_n=0.))
+    solver = _probe(model, config)
+    np.testing.assert_array_equal(solver.contact_normal_force.numpy(), 0.)
+    assert solver.contact_states[0].elastic_energy.numpy().item() == 0.
+    model.output = OutputRequest(t_end=.001, dt_max=.00025)
+    result = Solver(model, config).run()
+    assert result.reached_t_end and result.status_code == STATUS_OK
+    np.testing.assert_array_equal(result.v, 0.)
+    np.testing.assert_array_equal(result.x, model.nodes)
+
+
+def test_sloping_solid_closed_path(config: SolverConfig, formulation: str) -> None:
+    model = _solid()
+    slope = 1 / 32
+    top = _square(0.)
+    top[:, 2] += slope * (1. - top[:, 1])
+    lower = model.add_nodes(np.vstack((top - [0., 0., 1.], top)))
+    upper = model.add_nodes(np.vstack((top, top - [0., 0., 1.])) * [1., 1., -1.])
+    model.add_elements("hex8", 1, [lower, upper])
+    model.add_contact(PenaltyContact(
+        surface=ContactSurfaceSpec(segments=[lower[4:], upper[:4][::-1]]),
+        symmetric=True, self_contact=True, formulation=formulation,
+        penalty_law="linear", stiffness=128., vis_n=0.,
+    ))
+    solver = _probe(model, config)
+    # Both horizontal legs cross delta = slope * p, where a normal-cone
+    # switch used to discard loaded springs. Integrate the actual reaction.
+    path = np.array([[.00120, 1 / 64], [.00120, 1 / 32], [.00025, 1 / 32], [.00025, 1 / 64]])
+    points = np.linspace(path, np.roll(path, -1, axis=0), 16, endpoint=False, axis=1).reshape(-1, 2)
+    reaction = []
+    for delta, penetration in points:
+        xyz = model.nodes.copy()
+        xyz[upper] += [delta, 0., -penetration]
+        solver.x.assign(xyz)
+        solver._launch_contacts(0, 0., 0., 0.)
+        assert solver.status_buf.numpy()[0] == STATUS_OK
+        force = solver.contact_normal_force.numpy()
+        np.testing.assert_allclose(np.cross(solver.x.numpy(), force).sum(axis=0), 0., atol=_tol(config))
+        reaction.append(force[upper].sum(axis=0)[[0, 2]])
+    assert np.min(np.asarray(reaction)[:, 1]) > 0.
+    dx = (np.roll(points, -1, axis=0) - points) * [1., -1.]
+    work = np.sum(.5 * (reaction + np.roll(reaction, -1, axis=0)) * dx)
+    assert abs(work) < _tol(config)
+
+
 def test_overhanging_group_corners_are_exterior(config: SolverConfig, formulation: str) -> None:
     model = _solid()
     _brick(model, -1., 0.)

@@ -23,6 +23,7 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /SURF/PART (also /EXT and TYPE7-only /ALL), /SURF/SEG, /SURF/GRSHEL, /GRSHEL/SHEL,
 /INTER/TYPE7, /LINE/EDGE with standalone /INTER/TYPE11, and linear surface
 contact /INTER/TYPE24 and /INTER/TYPE25 with inactive Iedge (0 or 1000).
+/INTER/TYPE25 also accepts Iedge=1 for shell free boundaries on one or two surfaces.
 Engine: /RUN/name[/number], /ANIM/DT, /TFILE, /DT, /PRINT[/integer], /END.
 """
 

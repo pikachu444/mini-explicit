@@ -21,6 +21,9 @@ from miniexp.model.contact import (
     ContactDirection, ExtractedSurface, resolve_contact_directions, secondary_stiffness,
 )
 from miniexp.precision import Precision
+from miniexp.model.shell_edges import unified_shells
+from miniexp.contact._shell_edges import ShellEdges
+from miniexp.contact.shell_contact import ShellContactHandler
 
 
 def _nodal_max(data: ExtractedSurface, values: np.ndarray, count: int) -> np.ndarray:
@@ -164,23 +167,43 @@ class _Direction:
                               surf.excluded_csr_indices, self.normals if out is None else out, status])
 
 
+def symmetric_handler(
+    model: Model, spec: PenaltyContact, blocks: Sequence[ElementBlock],
+    block_states: Sequence[tuple[Any, Any]], x: wp.array, v: wp.array, prec: Precision,
+    initial_count: np.ndarray, free_massless: np.ndarray, status: wp.array, *, bc_mask: wp.array,
+) -> SymmetricContactHandler | ShellContactHandler:
+    for field in ("vis_n", "friction_coeff"):
+        checked_contact_values(getattr(spec, field), field, prec)
+    coordinates = model.nodes
+    sides = resolve_contact_directions(model, spec, blocks, coordinates)
+    if spec.edge_mode and unified_shells(sides):
+        return ShellContactHandler(model, spec, blocks, block_states, x, v, prec, free_massless,
+                                   status, coordinates, sides[0])
+    return SymmetricContactHandler(model, spec, blocks, block_states, x, v, prec, initial_count,
+                                   free_massless, status, bc_mask, coordinates, sides)
+
+
 class SymmetricContactHandler:
     """A single interface owns both traversals and one instantaneous potential."""
 
     def __init__(
         self, model: Model, spec: PenaltyContact, blocks: Sequence[ElementBlock],
         block_states: Sequence[tuple[Any, Any]], x: wp.array, v: wp.array, prec: Precision,
-        initial_count: np.ndarray, free_massless: np.ndarray, status: wp.array, *, bc_mask: wp.array,
+        initial_count: np.ndarray, free_massless: np.ndarray, status: wp.array, bc_mask: wp.array,
+        coordinates: np.ndarray, sides: tuple[ContactDirection, ...],
     ) -> None:
         self.spec = spec
-        for field in ("vis_n", "friction_coeff"):
-            checked_contact_values(getattr(spec, field), field, prec)
-        coordinates = model.nodes
         self.directions = tuple(
             _Direction(model, direction, blocks, block_states, x, v, prec,
                        initial_count, free_massless, status, coordinates)
-            for direction in resolve_contact_directions(model, spec, blocks, coordinates)
+            for direction in sides
         )
+        # With a solid on either side there is no shell-shell pair. Retain
+        # the signed solid law and expose only the shell side's topology.
+        if spec.edge_mode:
+            self.edges = next((ShellEdges(side.main, d.surface)
+                               for side, d in zip(sides, self.directions)
+                               if np.any(side.main.half_thickness)), None)
         reference = None
         if prec.wp_float == wp.float32:
             error = np.max(np.abs(coordinates - coordinates.astype(np.float32)), axis=0)

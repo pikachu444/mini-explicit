@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M10.5b)
+## 지원 범위 및 한계 (M0–M10.5c)
 
 - [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -101,7 +101,7 @@ $env:MINIEXP_PRECISION="float32"
 - [ ] **M10** — 쉘 자기 접촉, 곡선 스트립 준정적 좌굴·제하, 사각 튜브 축압괴. 기준 튜브는 전체 반력 곡선 15% 이내이며 별도 선형 경화 조건은 검증 보류입니다.
 - **M10.5a** — TYPE24·25 선형 면 접촉과 솔리드 외피·부모 제외. [검증 범위와 한계](docs/verification.md)를 확인하세요.
 - **M10.5b** — `/LINE/EDGE`와 `/INTER/TYPE11`을 이용한 쉘 모서리 접촉 및 `Idel=2` 삭제
-- [ ] **M10.5c** — TYPE25 면 접촉과 모서리 접촉의 결합
+- **M10.5c** — TYPE25 쉘 면과 자유 모서리의 접촉, 파손 후 새로 노출되는 경계
 - [ ] **M11** — 결합 구속
 
 ### M9 절점-면 접촉
@@ -192,10 +192,34 @@ model.add_contact(EdgeContact(
 - 끝점을 공유하지 않는 모서리 쌍마다 독립적으로 힘을 계산합니다. 자기 접촉에서도 같은 쌍의 힘은 한 번만 더합니다. 증분 마찰 이력은 종속 모서리당 네 쌍까지 저장합니다.
 - `Idel=2`이면 모서리를 공유하는 부모 요소가 하나라도 삭제된 모서리와 그 모서리를 가리키는 마찰 이력을 제거합니다. 처음에 선에 속하지 않았던 내부 모서리는 새로 추가하지 않습니다.
 - 특이점 또는 `dtmin` 조건에 걸리면 종속 모서리를 영구 제거합니다. 두 모서리가 모두 종속측이 될 수 있으면 절점 번호에 따라 결과가 달라지지 않도록 둘 다 제거합니다. 실행 중 모서리가 붕괴하거나 접촉 법선을 정할 수 없으면 해석을 중단합니다.
-- TYPE24·25는 면 접촉만 지원합니다. `Iedge=0/1000` 외의 값과 `PenaltyContact(edge_contact=True)`는 `ValueError`로 거부합니다. 세 건의 독립 검토에서 끝점에 따라 반력을 전환하는 방법과 거리·간격의 비로 힘을 섞는 방법 모두 에너지 일관성을 보장하지 못한다는 결론이 나왔습니다. 이에 따라 [TYPE25 결합은 M10.5c로 미뤘습니다](docs/known_issues.md).
 - TYPE19와 솔리드 모서리 선택은 지원하지 않습니다. 한 선에 선택한 쉘 세 개 이상이 같은 모서리를 공유해도 입력을 거부합니다.
 
 [교차 충돌·플랜지·마찰 예제](examples/m105b_edge_contact.py) · [이론 매뉴얼 §17](docs/theory.md) · [시험 결과와 적용 범위](docs/verification.md)
+
+### M10.5c TYPE25 쉘 자유 경계
+
+`/INTER/TYPE25` 첫 카드의 `Iedge=1`은 쉘 면과 자유 모서리의 접촉을 함께 계산합니다. 단일 표면의 자기 접촉이나 서로소인 두 표면을 지정합니다. `Idel=2`이면 두 쉘 중 하나가 삭제될 때 공유 모서리가 자유 경계로 바뀝니다. 마지막 쉘이 삭제되면 해당 모서리의 힘과 마찰 이력이 사라집니다.
+
+```python
+from miniexp import ContactSurfaceSpec, PenaltyContact
+
+model.add_contact(PenaltyContact(
+    surface=ContactSurfaceSpec(part_ids=[2]),
+    secondary_surface=ContactSurfaceSpec(part_ids=[1]),
+    symmetric=True, formulation="interpolated_gap_linear", penalty_law="linear",
+    edge_mode=1, friction_coeff=0.2, delete_segments_on_fail=True,
+))
+```
+
+TYPE24·25에서 `Iedge=0/1000`은 기존 면 접촉을 유지합니다. TYPE24의 활성 모서리, TYPE25의 `Iedge=11/13/22`, `Iedge=1`과 절점 그룹의 조합, 기본값 이외의 모서리 각도, `PenaltyContact(edge_contact=True)`는 거부합니다. 솔리드에서는 쉘 모서리가 생기지 않습니다.
+
+두 쉘이 접촉하면 해석 시작 시 연결된 영역과 면 수로 적분 방향을 정합니다. 면 수가 적은 쪽의 각 면에서 상대 영역의 활성 면 중 최대 탄성에너지를 구합니다. 면 수가 같으면 두 방향의 에너지를 평균합니다. 멀리 떨어진 면이 삭제돼도 기존 접촉의 적분 방향과 가중치는 그대로입니다.
+
+평행한 면에서는 회전으로 생기는 거리의 반올림 오차를 감안해 같은 법선을 갖는 최근접점들의 하중을 균등하게 나눕니다. 자유 모서리 쌍이 여럿이면 최단 거리에서 만나는 모든 쌍에 점성 마찰력을 나누어 기록합니다. 절점 입력 순서와 관계없이 한 모서리에 다섯 번째 쌍이 생기면 상태 5로 중단합니다.
+
+휜 사각형은 중심을 잇는 삼각형 네 개로 계산합니다. 공유 변을 포함한 전체 표면의 이동 한계를 별도로 검사하며, 관통을 피할 수 있는 시간 증분을 표현할 수 없으면 중단합니다. 쉘과 솔리드 사이에는 기존 부호 있는 면 투영을 사용합니다. [이론 매뉴얼 §18](docs/theory.md)에서 적분 방식과 적용 한계를 설명합니다.
+
+[교차 충돌·플랜지·재접촉 예제](examples/m105c_type25_edge.py) · [네이티브와 다른 접촉 시각 및 최대력](docs/known_issues.md) · [검증 결과](docs/verification.md)
 
 ### M8 트러스·보·스프링 입력
 

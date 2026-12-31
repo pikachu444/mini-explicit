@@ -159,6 +159,8 @@ class PenaltyContact:
     Give one surface with self_contact, two disjoint surfaces, or explicit slave nodes
     against the main surface.
     For the first two selections validate() derives the complete secondary set.
+    edge_mode=1 enables shell free-boundary contact for the first two selections
+    with interpolated_gap_linear. The default 0 uses only surface contact.
     Stiffness bounds have units of force/length, gap bounds have units of length.
     """
 
@@ -188,6 +190,7 @@ class PenaltyContact:
     gap_max_main: float = math.inf
     gap_scale: float = 1.0
     edge_contact: bool = False
+    edge_mode: int = 0
 
     @property
     def requires_vertex_normals(self) -> bool:
@@ -214,6 +217,13 @@ class PenaltyContact:
             raise ValueError(f"Unsupported contact formulation={self.formulation!r} for symmetric={self.symmetric}")
         if self.edge_contact:
             raise ValueError("PenaltyContact does not support active edge_contact. Use standalone EdgeContact.")
+        if _check_int32_id(self.edge_mode, "edge_mode") not in (0, 1):
+            raise ValueError(f"Unsupported contact edge_mode={self.edge_mode}")
+        if self.edge_mode:
+            if not self.symmetric or self.formulation != "interpolated_gap_linear":
+                raise ValueError("edge_mode=1 requires symmetric interpolated_gap_linear contact")
+            if not self.self_contact and self.secondary_surface is None:
+                raise ValueError("edge_mode=1 requires self-contact or two surfaces")
         if _check_int32_id(self.stiffness_mode, "stiffness_mode") not in range(6):
             raise ValueError("Unsupported contact stiffness_mode")
         for name in ("gap_scale", "gap_max_secondary", "gap_max_main"):
@@ -254,7 +264,14 @@ class PenaltyContact:
         self.surface.validate(model)
         blocks = model.build_element_blocks()
         if self.symmetric:
-            self.slave_nodes = contact_directions(model, self, blocks)[0].slave_nodes
+            directions = resolve_contact_directions(model, self, blocks, model.nodes)
+            if self.edge_mode:
+                from miniexp.model.shell_edges import shell_edges
+
+                # Each selected surface is the main side exactly once.
+                for direction in directions:
+                    shell_edges(direction.main)
+            self.slave_nodes = directions[0].spec.slave_nodes
             return
         faces = _select_faces(blocks, self.surface, self, all_parents=True)
         if self.self_contact:

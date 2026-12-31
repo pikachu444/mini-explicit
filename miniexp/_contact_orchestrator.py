@@ -46,7 +46,7 @@ def raise_contact_error(st: int, cycle: int) -> None:
     if st == STATUS_ORPHAN_CONTACT:
         raise RuntimeError(f"Retained master contact acts on a free zero-mass node at cycle={cycle}")
     if st == STATUS_CONTACT_OVERFLOW:
-        raise RuntimeError(f"More than four simultaneous incremental friction contacts on a slave at cycle={cycle}")
+        raise RuntimeError(f"More than four simultaneous friction history entries on a node or edge at cycle={cycle}")
 
 
 @dataclass(frozen=True)
@@ -170,9 +170,9 @@ class _ContactOrchestrator:
                     initial_count, free_massless, self.status_buf,
                 )
                 if spec.symmetric:
-                    from miniexp.contact.symmetric import SymmetricContactHandler
+                    from miniexp.contact.symmetric import symmetric_handler
 
-                    state = SymmetricContactHandler(*args, bc_mask=self.bc_mask)
+                    state = symmetric_handler(*args, bc_mask=self.bc_mask)
                 elif spec.edge_contact:
                     from miniexp.contact.edge import EdgeContactHandler
 
