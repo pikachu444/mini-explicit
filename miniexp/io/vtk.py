@@ -10,13 +10,17 @@
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
 from miniexp.model.history import EnergyHistory, EnergyRecord
+
+if TYPE_CHECKING:
+    from miniexp.model import NodeHistorySample
 
 VTK_CELL_TYPES: Dict[str, int] = {
     "vertex": 1,
@@ -240,6 +244,33 @@ class VtkWriter:
             point_data=point_data,
             cell_data=cell_data,
         )
+
+    def write_node_history(
+        self,
+        samples: Sequence[NodeHistorySample],
+        fields: dict[int, set[str]],
+    ) -> Path:
+        """Write requested fields with cumulative impulse and work for each reaction.
+
+        A blank cell means the channel was not requested for this node.
+        """
+        requested = set().union(*fields.values())
+        columns = []
+        for kind in ("displacement", "velocity", "reaction", "impulse", "work"):
+            channel = "reaction" if kind in ("impulse", "work") else kind
+            for j, axis in enumerate("xyz"):
+                key = f"{channel}_{axis}"
+                if key in requested:
+                    columns.append((f"{kind}_{axis}", key, kind, j))
+        path = self.output_dir / "node_history.csv"
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["cycle", "time", "dt", "kick_dt", "node_id", *(c[0] for c in columns)])
+            for s in samples:
+                names = fields[s.node_id]
+                values = [getattr(s, kind)[j] if key in names else "" for _, key, kind, j in columns]
+                writer.writerow([s.cycle, s.time, s.dt, s.kick_dt, s.node_id, *values])
+        return path
 
     def finalize(self, history: EnergyHistory) -> tuple[Optional[Path], Optional[Path]]:
         """OutputSink adapter writing the `.pvd` series and `energy.csv`."""

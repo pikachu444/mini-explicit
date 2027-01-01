@@ -1065,7 +1065,10 @@ _CONTACT_FLAGS = {
 }
 
 
-def _check_contact_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -> None:
+_MOTION_FLAGS = {"icoor", "ascale_x", "fscale_y", "skew_id"}
+
+
+def _check_format_neutral_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -> None:
     """Radioss flags must be resolved into semantic options at the reader boundary."""
     refs = _References(tree)
     for node in ast.walk(tree):
@@ -1079,14 +1082,26 @@ def _check_contact_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -
                 continue
             # Starter dispatch omits the leading slash and the optional card ID.
             key = candidate.strip().strip("/").lower()
-            if key in _CONTACT_FLAGS or re.fullmatch(r"(?:(?:inter/)?type[0-9]+|line/edge)(?:/[0-9]+)?", key):
+            if key in _CONTACT_FLAGS or key in _MOTION_FLAGS or re.fullmatch(
+                r"(?:(?:inter/)?type[0-9]+|line/edge|impvel|impdisp|th/node)(?:/[0-9]+)?", key
+            ):
                 raise AssertionError(f"{path}:{node.lineno} Radioss flag {candidate}")
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("expr", [
+    "'/IMPDISP/9'", "'IMPVEL'", "'TH/NODE'", "getattr(m, 'Icoor')",
+    "m.Ascale_x", "m.Fscale_y", "m.skew_ID",
+])
+def test_motion_ir_rejects_reader_dispatch(expr: str) -> None:
+    with pytest.raises(AssertionError, match="Radioss flag"):
+        _check_format_neutral_ir(ast.parse(f"if m.kind == {expr}: pass"))
 
 
 @pytest.mark.host
 def test_contact_ir_format_neutral() -> None:
     for path in _shared_layer_paths():
-        _check_contact_ir(_without_docstrings(path), path)
+        _check_format_neutral_ir(_without_docstrings(path), path)
 
 
 @pytest.mark.host
@@ -1096,7 +1111,7 @@ def test_contact_ir_format_neutral() -> None:
 def test_contact_ir_keyword_mutations(keyword: str) -> None:
     for spelling in (keyword, f"/{keyword}", f"/{keyword.lower()}/17"):
         with pytest.raises(AssertionError, match="Radioss flag"):
-            _check_contact_ir(ast.parse(f"if spec.formulation == {spelling!r}: pass"))
+            _check_format_neutral_ir(ast.parse(f"if spec.formulation == {spelling!r}: pass"))
 
 
 @pytest.mark.host
@@ -1106,7 +1121,7 @@ def test_contact_ir_excludes_keyword_docstrings(tmp_path: Path) -> None:
         '"/INTER/TYPE11"\nclass C:\n    "TYPE19"\ndef resolve():\n    "/LINE/EDGE"\n    return "edge"\n',
         encoding="utf-8",
     )
-    _check_contact_ir(_without_docstrings(path), path)
+    _check_format_neutral_ir(_without_docstrings(path), path)
 
 
 @pytest.mark.host
@@ -1118,9 +1133,9 @@ def test_contact_ir_excludes_keyword_docstrings(tmp_path: Path) -> None:
 def test_contact_ir_decimal_formats(expr: str) -> None:
     source = f"for i in (7, 11): key = {expr}"
     with pytest.raises(AssertionError, match="Radioss flag"):
-        _check_contact_ir(ast.parse(source))
-    _check_contact_ir(ast.parse(source.replace("/INTER/TYPE", "panel")))
-    _check_contact_ir(ast.parse(f"def label(i): return {expr}"))
+        _check_format_neutral_ir(ast.parse(source))
+    _check_format_neutral_ir(ast.parse(source.replace("/INTER/TYPE", "panel")))
+    _check_format_neutral_ir(ast.parse(f"def label(i): return {expr}"))
 
 
 @pytest.mark.host
@@ -1165,12 +1180,12 @@ def test_contact_ir_decimal_formats(expr: str) -> None:
 ])
 def test_contact_ir_flag_mutations(source: str) -> None:
     with pytest.raises(AssertionError, match="Radioss flag"):
-        _check_contact_ir(ast.parse(source))
+        _check_format_neutral_ir(ast.parse(source))
 
 
 @pytest.mark.host
 def test_mutated_join_parts_are_not_constants() -> None:
-    _check_contact_ir(ast.parse('parts = ["Spot", "flag"]\nparts[0] = "my"\ngetattr(spec, "".join(parts))'))
+    _check_format_neutral_ir(ast.parse('parts = ["Spot", "flag"]\nparts[0] = "my"\ngetattr(spec, "".join(parts))'))
 
 
 def _shared_layer_paths() -> list[Path]:
@@ -1179,8 +1194,10 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
+        root / "model/motion.py", root / "model/history.py",
         root / "model/edge_contact.py", root / "model/shell_edges.py", root / "model/tied.py",
-        root / "solver.py", root / "_solver_kernels.py", root / "_contact_orchestrator.py",
+        root / "solver.py", root / "motion.py", root / "node_history.py",
+        root / "_solver_kernels.py", root / "_contact_orchestrator.py",
         root / "resources.py",
     ]
 
@@ -1285,6 +1302,7 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     assert (root / "model").is_dir() and not (root / "model.py").exists()
     layers = ("precision", "model", "materials", "elements", "contact", "resources", "solver", "io")
     rank = {name: i for i, name in enumerate(layers)}
+    rank["motion"] = rank["node_history"] = rank["solver"]
     rank["_solver_kernels"] = rank["solver"]
     rank["_contact_orchestrator"] = rank["solver"]
     modules = {

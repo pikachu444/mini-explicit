@@ -87,6 +87,11 @@ class Property:
     def has_rotational_dofs(self) -> bool:
         return False
 
+    @property
+    def has_deletion_limits(self) -> bool:
+        """Whether the section itself specifies a rupture criterion."""
+        return False
+
     def validate(self) -> None:
         return None
 
@@ -399,6 +404,23 @@ class SpringProperty(Property):
     delta_min: float = -1.0e30
     delta_max: float = 1.0e30
     curve_x_unit: float = 1.0  # Remove the shared length conversion from x before applying AScale.
+    # replace() must retain the converted reference when changing stiffness.
+    _default_limit: float = field(default=1.0e30, kw_only=True, repr=False)
+
+    def scale_limits(self, factor: float) -> None:
+        """Keep the finite no-rupture defaults in the same units as the limits.
+
+        hm_read_prop04.F:225-230 applies AScale1 before length conversion,
+        even for Ileng=1. Apply both factors in the same order to all three
+        values so no tolerance is needed when checking for explicit limits.
+        """
+        self.delta_min *= factor
+        self.delta_max *= factor
+        self._default_limit *= factor
+
+    @property
+    def has_deletion_limits(self) -> bool:
+        return self.delta_min != -self._default_limit or self.delta_max != self._default_limit
 
     def validate(self) -> None:
         if not all(0 < v < math.inf for v in (self.mass, self.a_scale, self.curve_x_unit)):

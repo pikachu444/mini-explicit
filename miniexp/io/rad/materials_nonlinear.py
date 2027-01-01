@@ -21,7 +21,7 @@ from miniexp.model import (
     MAX_PRONY_TERMS, Model, TabulatedFoamMaterial, ViscoelasticMaterial, _check_int32_id,
 )
 from ._material_helpers import _BLANK, _F, _I, _check_cards, _material_header
-from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
+from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints, _row_ctx
 
 if TYPE_CHECKING:
     from .starter import _RadState
@@ -280,19 +280,29 @@ def _parse_fail_johnson(st: _RadState, hdr: List[str], lines: List[str], lineno:
         raise ValueError(f"Expected /FAIL/JOHNSON/<mat_id> in {ctx}")
     mid = _parse_id(hdr[2], "mat_id", ctx)
     _check_cards(lines, 2, 3, ctx)
-    d1, d2, d3, d4, d5 = _parse_row_floats(lines[0], 5, ctx=ctx)
+    d1, d2, d3, d4, d5 = _parse_row_floats(lines[0], 5, ctx=_row_ctx(lines, 0, ctx))
     # IFAIL_SH affects shells and DADV applies to XFEM. Neither is used
     # for the one-point solids accepted here (IXFEM must be zero).
     eps0, shell, solid, eps_min, dadv, xfem = _parse_mixed_row(
-        lines[1], [_F, _I, _I, _F, _F, _BLANK, _I], ctx=ctx,
+        lines[1], [_F, _I, _I, _F, _F, _BLANK, _I], ctx=_row_ctx(lines, 1, ctx),
     )
-    failip, = _parse_row_ints(lines[2] if len(lines) > 2 else "", 1, ctx=ctx)
-    if shell not in (0, 1) or dadv:
-        raise ValueError(f"Unsupported IFAIL_SH/DADV in {ctx}")
-    if d5 or xfem or solid not in (0, 1) or failip not in (0, 1):
-        raise ValueError(f"Unsupported D5/IXFEM/IFAIL_SO/FAILIP in {ctx}")
-    if eps_min < 0 or eps0 < 0 or (d4 and not eps0):
-        raise ValueError(f"Invalid EPSF_MIN or EPSILON_DOT_0 in {ctx}")
+    failip, = _parse_row_ints(lines[2] if len(lines) > 2 else "", 1, ctx=_row_ctx(lines, 2, ctx))
+    if d5:
+        raise ValueError(f"Unsupported D5={d5} in {_row_ctx(lines, 0, ctx)}")
+    flags_ctx = _row_ctx(lines, 1, ctx)
+    for name, flag in (("IFAIL_SH", shell), ("IFAIL_SO", solid)):
+        if flag not in (0, 1):
+            raise ValueError(f"Unsupported {name}={flag} in {flags_ctx}")
+    for name, flag in (("DADV", dadv), ("IXFEM", xfem)):
+        if flag:
+            raise ValueError(f"Unsupported {name}={flag} in {flags_ctx}")
+    if eps_min < 0:
+        raise ValueError(f"Invalid EPSF_MIN={eps_min} in {flags_ctx}")
+    if eps0 < 0 or (d4 and not eps0):
+        raise ValueError(f"Invalid EPSILON_DOT_0={eps0} for D4={d4} in {flags_ctx}")
+    if failip not in (0, 1):
+        raise ValueError(f"Unsupported FAILIP={failip} in {_row_ctx(lines, 2, ctx)}")
+    st.failure_ctx[mid] = ctx
     st.fail_johnson_failip[mid] = int(failip)
     st.model.add_failure(JohnsonCookFailure(
         fail_id=mid, mat_id=mid, D1=d1, D2=d2, D3=d3, D4=d4,

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence
@@ -40,9 +41,16 @@ _CONSUMER_GPU_TOKENS = ("geforce", "gtx", "rtx")
 _DATACENTER_GPU_TOKENS = ("a100", "h100", "h200", "v100", "p100", "b100", "b200", "gh200", "tesla")
 
 
+# Five Python triples, 15 floats, sample object, attributes, ID and list slot.
+# Allow for allocator rounding and shared clock fields on 64-bit CPython.
+_NODE_ROW_BYTES = 1024
+# One synchronized EnergyRecord and its clock per frame, shared by all nodes.
+_ENERGY_RECORD_BYTES = 1024
+
+
 @dataclass(frozen=True)
 class MemoryBreakdown:
-    """Device allocations and additional host storage for concentrated loads."""
+    """Device allocations and host storage for loads, motion and nodal output."""
 
     precision: str
     nodal_bytes: int
@@ -53,6 +61,10 @@ class MemoryBreakdown:
     total_bytes: int
     host_curve_bytes: int = 0
     host_load_scratch_bytes: int = 0
+    host_motion_bytes: int = 0
+    host_history_bytes: int = 0
+    host_history_scratch_bytes: int = 0
+    history_nodes: int = 0
 
     @property
     def host_load_bytes(self) -> int:
@@ -60,8 +72,12 @@ class MemoryBreakdown:
         return self.host_curve_bytes + self.host_load_scratch_bytes
 
     @property
+    def host_bytes(self) -> int:
+        return self.host_load_bytes + self.host_motion_bytes + self.host_history_bytes + self.host_history_scratch_bytes
+
+    @property
     def cpu_total_bytes(self) -> int:
-        return self.total_bytes + self.host_load_bytes
+        return self.total_bytes + self.host_bytes
 
     @property
     def total_mb(self) -> float:
@@ -103,6 +119,7 @@ class ResourcePlan:
     usable_bytes: Optional[int]
     fell_back_to_cpu: bool = False
     advisories: List[str] = field(default_factory=list)
+    node_history_row_limit: Optional[int] = None
 
 
 def _format_bytes(n: int) -> str:
@@ -264,13 +281,43 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     return total, scratch
 
 
+def _history_frames(model: Model, energy_log_every: int, *, capped_steps: bool = False) -> int:
+    """Estimate distinct accepted output cycles including initial and final.
+
+    Time triggers skipped within one drift produce only one sample. Point
+    masses have a known step schedule. For structural models the Courant
+    limit can add cycles, so the recorder also guards every actual frame.
+    """
+    out = model.output
+    if out is None or out.t_end == 0 or out.max_cycles == 0:
+        return 1
+    end = out.t_end
+    cap = out.dt_max or out.dt_init or end
+    first = min(out.dt_init or cap, cap, end)
+    # Saturate extreme ratios above any feasible row count.
+    steps = 1 + math.ceil(min((end - first) / cap, 2**63))
+    limit = out.max_cycles
+    if capped_steps or not (model.element_meshes or model.contacts or model.ties):
+        limit = min(limit, steps) if limit is not None else steps
+    intervals = 1
+    if out.dt_history and out.dt_history > 0:
+        intervals = math.ceil(min(end / out.dt_history, 2**63))
+    if energy_log_every > 0:
+        intervals += (steps - 1) // energy_log_every
+    if limit is not None:
+        intervals = min(intervals, limit)
+    return 1 + intervals
+
+
 def estimate_model_memory(
     model: Model,
     blocks: Sequence[ElementBlock],
     precision_name: str = "float64",
     block_bytes_estimator: Optional[Callable[[ElementBlock, str], int]] = None,
+    *,
+    energy_log_every: int = 0,
 ) -> MemoryBreakdown:
-    """Estimate device-resident array bytes purely from model counts (Warp-free)."""
+    """Estimate device arrays and separate host storage without initializing Warp."""
     prec = precision_name.strip().lower()
     if prec in ("float64", "f64", "double", "fp64"):
         norm = "float64"
@@ -285,8 +332,8 @@ def estimate_model_memory(
     has_rot = any(b.has_rotational_dofs for b in blocks)
     # x0, x, v, a, f (5 * vec3) + mass, base_point_mass (2 * float64) + node_elem_count, bc_mask (2 * int32)
     nodal_bytes = n_nodes * (5 * 3 * fsize + 2 * 8 + 2 * 4)
-    if fsize == 4:
-        # Compensated accumulation of single-precision position increments.
+    if fsize == 4 or model.motions:
+        # Compensate all single-precision drifts and prescribed motion in double.
         nodal_bytes += 3 * fsize * n_nodes
     if has_rot:
         # omega, alpha, moment (3 * vec3) + rot_mass (float64)
@@ -337,6 +384,22 @@ def estimate_model_memory(
     nodal_load_bytes = 24 * n_nodes if load_entries else 0
     load_bytes = load_entries * entry_bytes + nodal_load_bytes
     host_curve_bytes = 16 * sum(int(model.curves[cid].x.size) for cid in group_sizes if cid is not None)
+    # Index, previous target velocity, reaction, impulse and work.
+    driven = sum(int(m.node_indices.size) for m in model.motions)
+    load_bytes += (4 + 4 * 8) * driven
+    # Tuple-keyed slot map, boxed indices, hash table slack and drive objects.
+    host_motion = 256 * driven + 512 * len(model.motions)
+    host_curve_bytes += 16 * sum(int(model.curves[m.curve_id].x.size) for m in model.motions)
+    host_history = history_scratch = history_nodes = 0
+    if model.node_histories:
+        # Sparse gather map, state, reaction, impulse and work per sampled node.
+        requested = {int(i) for req in model.node_histories for i in req.node_indices}
+        history_nodes = len(requested)
+        nodal_bytes += (4 * 4 + 15 * 8) * history_nodes
+        frame_bytes = _NODE_ROW_BYTES * history_nodes + _ENERGY_RECORD_BYTES
+        host_history = frame_bytes * _history_frames(model, energy_log_every)
+        # Per-node field snapshot, external ID, reference, transfer and displacement staging.
+        history_scratch = 1536 * history_nodes
     # The per-DOF bound coexists with one group's packed indices and vectors.
     host_scratch = nodal_load_bytes + max(group_sizes.values(), default=0) * entry_bytes
 
@@ -354,6 +417,10 @@ def estimate_model_memory(
         total_bytes=total,
         host_curve_bytes=host_curve_bytes,
         host_load_scratch_bytes=host_scratch,
+        host_motion_bytes=host_motion,
+        host_history_bytes=host_history,
+        host_history_scratch_bytes=history_scratch,
+        history_nodes=history_nodes,
     )
 
 
@@ -459,6 +526,7 @@ def plan_execution(
     memory_buffer_frac: float = 0.15,
     allow_cpu_fallback: bool = True,
     check_memory: bool = True,
+    energy_log_every: int = 0,
     block_bytes_estimator: Optional[Callable[[ElementBlock, str], int]] = None,
     _device_mem_override: Optional[DeviceMemoryInfo] = None,
     _host_mem_override: Optional[HostMemoryInfo] = None,
@@ -468,7 +536,8 @@ def plan_execution(
         raise ValueError(f"memory_buffer_frac must be in [0, 1), got {memory_buffer_frac}")
 
     estimate = estimate_model_memory(
-        model, blocks, precision_name=precision, block_bytes_estimator=block_bytes_estimator
+        model, blocks, precision_name=precision, block_bytes_estimator=block_bytes_estimator,
+        energy_log_every=energy_log_every,
     )
     host_mem = _host_mem_override if _host_mem_override is not None else query_host_memory()
 
@@ -497,16 +566,31 @@ def plan_execution(
     )
     if not dev_mem.is_cuda and host_usable is not None:
         usable = min(usable, host_usable) if usable is not None else host_usable
-    if check_memory and dev_mem.is_cuda and host_usable is not None and estimate.host_load_bytes > host_usable:
+    host_budget = host_usable if dev_mem.is_cuda else usable
+    host_required = estimate.host_bytes
+    consider_cpu = (dev_mem.is_cuda and req == "auto" and allow_cpu_fallback
+                    and usable is not None and estimate.total_bytes > usable)
+    cpu_arrays = estimate.total_bytes if not dev_mem.is_cuda or consider_cpu else 0
+    if (check_memory and estimate.host_history_bytes and host_budget is not None
+            and host_required + cpu_arrays > host_budget):
+        # An adaptive drift may cross many output times. If the nominal
+        # schedule does not fit, reserve the frames implied by the step cap
+        # and enforce the actual remaining row budget at every sample.
+        frames = _history_frames(model, energy_log_every)
+        capped = _history_frames(model, energy_log_every, capped_steps=True)
+        if capped < frames:
+            host_required -= (frames - capped) * (estimate.host_history_bytes // frames)
+            advisories.append("Dense nodal output may exceed RAM. Enforcing the row budget during integration.")
+    if check_memory and dev_mem.is_cuda and host_usable is not None and host_required > host_usable:
         raise MemoryError(
-            f"Insufficient host RAM for load snapshots and packing on {dev_mem.device}: "
-            f"requires {estimate.host_load_bytes} bytes but only {host_usable} are usable "
+            f"Insufficient host RAM for loads, motion and nodal history on {dev_mem.device}: "
+            f"requires {host_required} bytes but only {host_usable} are usable "
             f"after {memory_buffer_frac:.0%} buffer."
         )
-    required = estimate.total_bytes if dev_mem.is_cuda else estimate.cpu_total_bytes
+    required = estimate.total_bytes if dev_mem.is_cuda else estimate.total_bytes + host_required
     if check_memory and usable is not None and required > usable:
         if dev_mem.is_cuda:
-            if req == "auto" and allow_cpu_fallback and (host_usable is None or estimate.cpu_total_bytes <= host_usable):
+            if consider_cpu and (host_usable is None or cpu_arrays + host_required <= host_usable):
                 selected = "cpu"
                 fell_back = True
                 usable = host_usable
@@ -526,7 +610,7 @@ def plan_execution(
                 )
         else:
             raise MemoryError(
-                f"Insufficient host RAM: model requires ~{_format_bytes(estimate.cpu_total_bytes)} "
+                f"Insufficient host RAM: model requires ~{_format_bytes(required)} "
                 f"({estimate.precision}) but only {_format_bytes(usable)} is usable after "
                 f"{memory_buffer_frac:.0%} buffer (available={_format_bytes(dev_mem.free_bytes or 0)})."
             )
@@ -536,6 +620,16 @@ def plan_execution(
             f"Note: {dev_mem.name} is a consumer GPU with reduced FP64 throughput; "
             "pass precision='float32' explicitly if you want faster exploratory runs."
         )
+
+    row_limit = None
+    host_budget = usable if selected == "cpu" else host_usable
+    if check_memory and model.node_histories and host_budget is not None:
+        # Reserve all other allocations. Adaptive steps may require more rows
+        # than predicted but must not consume the user's headroom.
+        host_need = estimate.cpu_total_bytes if selected == "cpu" else estimate.host_bytes
+        available = host_budget - host_need + estimate.host_history_bytes
+        frame_bytes = _NODE_ROW_BYTES * estimate.history_nodes + _ENERGY_RECORD_BYTES
+        row_limit = (available // frame_bytes) * estimate.history_nodes
 
     return ResourcePlan(
         requested_device=device,
@@ -548,4 +642,5 @@ def plan_execution(
         usable_bytes=usable,
         fell_back_to_cpu=fell_back,
         advisories=advisories,
+        node_history_row_limit=row_limit,
     )

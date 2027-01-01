@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, List
 import warnings
 
 from miniexp.model import ShellPly, ShellProperty, SolidProperty, _check_int32_id
-from .cards import _parse_id, _parse_mixed_row, _parse_row_floats
+from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _reject_extra_rows, _row_ctx
 
 if TYPE_CHECKING:
     from .starter import _RadState
@@ -99,6 +99,8 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     prop_id = _parse_id(hdr[2], "prop_id", ctx)
     if len(lines) < 2:
         raise ValueError(f"Incomplete /PROP/SOLID card in {ctx}")
+    ctx = _row_ctx(lines, 1, ctx)
+    st.property_ctx[prop_id] = ctx
     name = lines[0].strip() or f"prop_{prop_id}"
     isolid, ismstr, *flags, dn = _parse_mixed_row(
         lines[1], [("i", 10)] * 8 + [("f", 20)], ctx=ctx,
@@ -116,9 +118,11 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
     if dn:
         raise ValueError(f"Unsupported Dn={dn} in {ctx}")
+    ctx = _row_ctx(lines, 2, st._ctx(hdr, lineno))
     qa, qb, h, lam, mu = _parse_row_floats(lines[2] if len(lines) > 2 else "", 5, ctx=ctx)
-    if min(qa, qb, h) < 0 or lam or mu or any(line.strip() for line in lines[3:]):
-        raise ValueError(f"Unsupported viscosity or extra card in {ctx}")
+    if min(qa, qb, h) < 0 or lam or mu:
+        raise ValueError(f"Unsupported viscosity Qa={qa}, Qb={qb}, h={h}, lambda={lam}, mu={mu} in {ctx}")
+    _reject_extra_rows(lines, 3, st._ctx(hdr, lineno))
     st.model.add_property(SolidProperty(
         prop_id=prop_id, name=name, hg_visc=h or 0.05, hg_stiff=0.0 if isolid == 1 else 0.15,
         q1_quad=qa or 1.5, q2_lin=qb or 0.06, isolid=int(isolid), itetra4=int(itetra4),
@@ -134,8 +138,10 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         raise ValueError(f"Incomplete /PROP/SHELL card in {ctx} (expected 4 cards)")
     kind = hdr[1].upper()
     oriented = kind not in ("TYPE1", "SHELL")
-    if not oriented and any(line.strip() for line in lines[4:]):
-        raise ValueError(f"Unexpected extra card in {ctx}")
+    if not oriented:
+        _reject_extra_rows(lines, 4, ctx)
+    ctx = _row_ctx(lines, 1, ctx)
+    st.property_ctx[prop_id] = ctx
     name = lines[0].strip() or f"prop_{prop_id}"
     if oriented:
         ishell, ismstr, ish3, idrill, p_thick_fail = _parse_mixed_row(
@@ -159,6 +165,7 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
     if p_thick_fail:
         raise ValueError(f"Unsupported P_Thick_Fail={p_thick_fail} in {ctx}")
+    ctx = _row_ctx(lines, 2, st._ctx(hdr, lineno))
     hm, hf, hr, dm, dn = _parse_row_floats(lines[2], count=5, width=20, ctx=ctx)
     if min(hm, hf, hr) < 0.0:
         raise ValueError(f"Shell hourglass coefficients must be >= 0 in {ctx}")
@@ -178,6 +185,7 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
                 UserWarning, stacklevel=2,
             )
         hm = hf = hr = float(dn or 0.015)
+    ctx = _row_ctx(lines, 3, st._ctx(hdr, lineno))
     if oriented:
         has_skew = kind in ("TYPE9", "SH_ORTH")
         n_ipts, istrain, thick, ashear, *skew, ithick, iplas = _parse_mixed_row(
@@ -224,6 +232,7 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         if value:
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
     eff_ashear = (5.0 / 6.0) if ashear == 0.0 else float(ashear)
+    ctx = st._ctx(hdr, lineno)
     reference, phi_ref, plies = None, 0.0, ()
     if oriented:
         # HM_READ_PROP10/11 use one midpoint per layer for Ipply=0/1.

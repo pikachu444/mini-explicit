@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M10.5c)
+## 지원 범위 및 한계 (M0–M12a)
 
 - [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -104,9 +104,18 @@ $env:MINIEXP_PRECISION="float32"
 - **M10.5c** — TYPE25 쉘 면과 자유 모서리의 접촉, 파손 후 새로 노출되는 경계
 - [x] **M11** — [결합 구속](docs/m11.md). 솔리드 병진 구속, 셸 회전·오프셋, `/INTER/TYPE2`의 `Spotflag=25` 페널티 결합을 구현하고 [2층 hex8 굽힘의 알려진 한계](docs/known_issues.md#M11-hex8-bending)를 수용해 종료했습니다. 2차 독립 감사의 **BLOCK** 판정 뒤 지적 사항을 수정하고 회귀 시험을 통과했습니다. 수정본에 대한 독립 재승인은 받지 않았습니다.
 
+- **M12 준비·M12a** — [입력 진단과 강제운동 검증](docs/m12.md), [10만 요소 측정](docs/m12_performance.md). 전역 병진 `/IMPVEL`·`/IMPDISP` 및 `/TH/NODE`의 변위·속도·반력 성분을 지원합니다. 강제운동과 접촉·벽·결합·파손의 조합은 거부합니다.
+
+인장 예제에서 `impvel`을 `impdisp`로 바꾸면 같은 운동을 변위로 지정합니다.
+결과 폴더의 `node_history.csv`에 절점별 반력·누적 충격량·일이 기록됩니다.
+
+```powershell
+.venv\Scripts\python.exe -m examples.run_solver examples/m12_tension/impvel/xpull_0000.rad --out output/xpull
+```
+
 ### [후속 로드맵](PLAN.md#roadmap)
 
-1. **M12 준비 → M12a → M12b** — 강제운동·반력·이력을 먼저 구현하고 `/RBODY` 압입을 검증합니다.
+1. **M12b** — `/RBODY` 강체 공구의 압입을 검증할 예정입니다.
 2. **M13 → M13.5** — 문제 규모별 CPU·CUDA 성능을 측정한 뒤 AMD Radeon 가속의 타당성을 검증합니다. Radeon 지원 여부는 아직 정해지지 않았습니다.
 3. **M14–M19** — 하중과 기존 기능 조합, 요소·재료·파손·조립체 및 실제 입력 덱의 검증 범위를 넓힙니다.
 4. **M20** — 다른 기능의 개발을 마친 뒤 마지막으로 LS-DYNA `.k` 변환과 입력을 구현합니다.

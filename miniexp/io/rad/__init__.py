@@ -16,6 +16,8 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /PROP/SHELL or /PROP/TYPE1 (Ishell 1/24, Ish3n 1/2), /PROP/SOLID or
 /PROP/TYPE14 (Isolid 1 or 24, combined FB approximates HEPH), /FUNCT,
 /CLOAD (global X/Y/Z time function with unit Ascalex and flat final interval),
+/IMPVEL and /IMPDISP (global translation), /TH/NODE (explicit D, V and
+constrained REAC components in global coordinates),
 /PROP/TYPE9 (SH_ORTH), /PROP/TYPE10 (SH_COMP), /PROP/TYPE11 (SH_SANDW),
 /MAT/LAW32 (HILL), /MAT/LAW43 (HILL_TAB), /MAT/LAW25 (COMPSH, Tsai-Wu),
 /MAT/LAW1 or /MAT/ELAST, /MAT/LAW2 or /MAT/PLAS_JOHNS, /MAT/PLAS_ZERIL,
@@ -38,7 +40,8 @@ from pathlib import Path
 from typing import Dict, Iterator, Optional
 
 from miniexp.model import Model, OutputRequest
-from .cards import _parse_mixed_row, _parse_row_floats, _parse_row_ints, _split_blocks
+from miniexp.model.motion import RequestError
+from .cards import _CardRows, _parse_mixed_row, _parse_row_floats, _parse_row_ints, _split_blocks
 from .engine import ENGINE_PARSERS, _match_engine_parser
 from .starter import STARTER_PARSERS, _RadState, _match_starter_parser, _resolve_starter
 
@@ -48,16 +51,27 @@ __all__ = [
 ]
 
 
+def _unsupported(parts: list[str], kind: str, path: Path, lineno: int) -> ValueError:
+    key = parts[0].upper()
+    if key in {"DEF_SOLID", "DEF_SHELL", "ANALY"}:
+        reason = "analysis defaults cannot be applied"
+    elif key in {"TH", "ANIM", "H3D", "TFILE", "PRINT", "THFILE"}:
+        reason = "output request cannot be honored"
+    else:
+        reason = "keyword or header options outside the supported subset"
+    return ValueError(f"{path.name}:{lineno}: Unsupported {kind} keyword '/{'/'.join(parts)}' ({reason})")
+
+
 def _read_blocks(path: Path, kind: str) -> Iterator[tuple[list[str], int, list[str]]]:
     seen_end = False
-    for header, lineno, rows in _split_blocks(path.read_text(encoding="utf-8")):
+    for header, lineno, rows in _split_blocks(path.read_text(encoding="utf-8"), source=path.name):
         if seen_end:
             raise ValueError(f"Unexpected keyword after /END in {path.name}:{lineno}: {header}")
         parts = [part.strip() for part in header[1:].split("/")]
         if not all(parts):
             raise ValueError(f"{path.name}:{lineno}: Malformed {kind} keyword '{header}'")
         seen_end = parts[0].upper() == "END"
-        yield parts, lineno, [raw for _, raw in rows]
+        yield parts, lineno, _CardRows(rows)
 
 
 def load_rad(
@@ -70,8 +84,15 @@ def load_rad(
     for parts, lineno, lines in _read_blocks(sp, "starter"):
         parser = _match_starter_parser(parts)
         if parser is None:
-            raise ValueError(f"{sp.name}:{lineno}: Unsupported starter keyword '/{'/'.join(parts)}'")
-        parser(st, parts, lines, lineno)
+            raise _unsupported(parts, "starter", sp, lineno)
+        try:
+            parser(st, parts, lines, lineno)
+        except ValueError as exc:
+            # Some errors come from format-independent model constructors.
+            ctx = st._ctx(parts, lineno)
+            if ctx in str(exc):
+                raise
+            raise ValueError(f"{ctx}: {exc}") from exc
 
     model = _resolve_starter(st)
 
@@ -82,13 +103,13 @@ def load_rad(
             ep = cand
 
     if ep is not None:
-        cfg: Dict[str, float] = {"t_end": 0.0, "cfl": 0.9, "has_run": 0.0}
+        cfg: Dict[str, float] = {}
         for parts, lineno, lines in _read_blocks(ep, "engine"):
             eparser = _match_engine_parser(parts)
             if eparser is None:
-                raise ValueError(f"{ep.name}:{lineno}: Unsupported engine keyword '/{'/'.join(parts)}'")
-            eparser(cfg, parts, lines, lineno)
-        if cfg["has_run"] == 0.0:
+                raise _unsupported(parts, "engine", ep, lineno)
+            eparser(cfg, parts, lines, f"{ep.name}:{lineno} /{'/'.join(parts)}")
+        if "t_end" not in cfg:
             raise ValueError(f"{ep.name}: Engine deck is missing required /RUN keyword")
         model.output = OutputRequest(
             t_end=cfg["t_end"],
@@ -97,5 +118,15 @@ def load_rad(
             dt_history=cfg.get("dt_history"),
         )
 
-    model.validate()
+    try:
+        model.validate()
+    except RequestError as exc:
+        if exc.request_type == "motion":
+            motion = list(st.motions.values())[exc.index]
+            ctx = motion.scale_ctx if exc.request_field == "curve" else motion.ctx
+        elif exc.request_type == "boundary condition":
+            ctx = st.bcs_raw[exc.index][-1]
+        else:
+            ctx = list(st.histories.values())[exc.index].ctx
+        raise ValueError(f"{ctx}: {exc}") from exc
     return model

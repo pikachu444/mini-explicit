@@ -26,7 +26,8 @@ from miniexp.model.entities import (
     _check_int32_id,
     _validate_node_indices,
 )
-from miniexp.model.history import EnergyHistory, EnergyRecord
+from miniexp.model.history import EnergyHistory, EnergyRecord, NodeHistorySample
+from miniexp.model.motion import NodeHistoryRequest, PrescribedMotion
 from miniexp.model.materials import (
     CompositeFailure,
     CompositeShellMaterial,
@@ -101,12 +102,15 @@ __all__ = [
     "MAX_PRONY_TERMS",
     "Material",
     "Model",
+    "NodeHistoryRequest",
+    "NodeHistorySample",
     "OutputRequest",
     "PRONY_STATE_PER_TERM",
     "Part",
     "PenaltyContact",
     "PlasticStrainFailure",
     "PointMass",
+    "PrescribedMotion",
     "Property",
     "RigidWall",
     "ShellPly",

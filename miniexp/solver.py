@@ -68,10 +68,14 @@ from miniexp.contact._tied_kernels import STATUS_TIED_NUMERICS
 from miniexp.contact.penalty_tied import PenaltyTiedState
 from miniexp.contact.tied import TiedState, check_tied_geometry
 from miniexp.elements import get_element_handler
-from miniexp.model import ConcentratedLoad, Curve, ElementBlock, EnergyHistory, Model, OutputRequest, RigidWall
+from miniexp.model import (
+    ConcentratedLoad, Curve, ElementBlock, EnergyHistory, Model, NodeHistorySample, OutputRequest, RigidWall,
+)
 from miniexp.model.history import (
     PENALTY_TIED_HISTORY_SLOTS, TIED_HISTORY_SLOTS, get_default_output_sink_factory, register_output_sink_factory,
 )
+from miniexp.motion import MotionState
+from miniexp.node_history import NodeRecorder
 from miniexp.precision import Precision, get_precision, select_device
 from miniexp.resources import ResourcePlan, plan_execution
 
@@ -104,7 +108,13 @@ class _LoadGroup:
 
 
 class OutputSink(Protocol):
-    """Output writer interface injected into `Solver.run()` (keeps solver -> io one-way)."""
+    """Output writer injected into Solver.run().
+
+    A sink may additionally implement write_node_history(samples, fields)
+    returning a Path. The solver calls it once before finalize for requested
+    nodes. Fields maps external IDs to sets of requested component names.
+    Samples remain available in RunResult regardless of sink support.
+    """
 
     def write_frame(
         self,
@@ -165,6 +175,16 @@ class RunResult:
     rwall_impulses: Dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     omega: Optional[np.ndarray] = None
     contact_deactivations: list[ContactDeactivation] = field(default_factory=list)
+    node_history: list[NodeHistorySample] = field(default_factory=list)
+    node_csv_path: Optional[Path] = None
+
+
+def _next_output_time(through: float, period: float) -> float:
+    """Coalesce all missed triggers, including periods below one clock ulp."""
+    if not math.isfinite(through):
+        return math.inf
+    remaining = period - math.fmod(through, period)
+    return max(through + remaining, math.nextafter(through, math.inf))
 
 
 class Solver(_ContactOrchestrator):
@@ -178,6 +198,8 @@ class Solver(_ContactOrchestrator):
 
         out = model.output or OutputRequest(t_end=0.0)
         self.output = out
+        self._validated_end = out.t_end
+        self._started = False
         self.num_nodes = model.num_nodes
 
         np_f = self.prec.np_float
@@ -196,6 +218,9 @@ class Solver(_ContactOrchestrator):
             )
             if bits:
                 bc_np[bc.node_indices] |= bits
+        if model.motions:
+            MotionState.mark_axes(model, bc_np)
+
         # Build element blocks BEFORE device allocation so memory pre-check is exact.
         self.element_blocks: List[ElementBlock] = model.build_element_blocks()
         block_handlers = [get_element_handler(b.elem_type) for b in self.element_blocks]
@@ -224,6 +249,7 @@ class Solver(_ContactOrchestrator):
             memory_buffer_frac=self.config.memory_buffer_frac,
             allow_cpu_fallback=self.config.allow_cpu_fallback,
             check_memory=self.config.check_memory,
+            energy_log_every=self.config.energy_log_every,
             block_bytes_estimator=_estimate_block,
         )
         self.device = select_device(self.resource_plan.selected_device)
@@ -264,6 +290,9 @@ class Solver(_ContactOrchestrator):
             np.nextafter(error, np.float32(0.), out=error, where=x0_np - error != x0_np)
             self._drift_error = wp.array(error, dtype=vec3_t, device=self.device)
             del error
+        elif model.motions:
+            # Small imposed drifts can be below one ulp even in double precision.
+            self._drift_error = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
         self.mass = wp.array(mass_np, dtype=wp.float64, device=self.device)
         self.base_point_mass = wp.array(mass_np.copy(), dtype=wp.float64, device=self.device)
         self.node_elem_count = wp.zeros(self.num_nodes, dtype=wp.int32, device=self.device)
@@ -324,6 +353,15 @@ class Solver(_ContactOrchestrator):
         initial_count = self.node_elem_count.numpy() if self.block_states or model.contacts else None
         if self.block_states and np.any((initial_count > 0) & (mass_check <= 0.0)):
             raise ValueError("Live nodes must have strictly positive assembled mass")
+        for motion in model.motions:
+            if np.any(mass_check[motion.node_indices] <= 0.0):
+                raise ValueError("Prescribed motion requires positive nodal mass")
+        self._motion = MotionState(model, self.prec, self.device) if model.motions else None
+        self._recorder = (
+            NodeRecorder(model, self.prec, self.device, self._motion,
+                         row_limit=self.resource_plan.node_history_row_limit)
+            if model.node_histories else None
+        )
         rot_check = None
         if self.has_rotational_dofs and self.rot_mass is not None:
             rot_check = self.rot_mass.numpy()
@@ -605,6 +643,8 @@ class Solver(_ContactOrchestrator):
         if int(st_arr[2]) != 0:
             if self.tied or self.penalty_tied:
                 raise RuntimeError(f"Unexpected element deletion with fixed tied mapping at cycle={cycle}")
+            if self._motion or (self._recorder and self._recorder.has_fixed_reaction):
+                raise RuntimeError(f"Unexpected element deletion invalidates reaction forces at cycle={cycle}")
             # Subtracting a deleted heavy element can erase a light neighbor.
             wp.copy(self.mass, self.base_point_mass)
             if self.has_rotational_dofs:
@@ -655,6 +695,14 @@ class Solver(_ContactOrchestrator):
 
     def run(self, output_sink: Optional[OutputSink] = None) -> RunResult:
         out = self.output
+        # The clock starts at zero but constraint impulses and sample buffers
+        # live for the lifetime of this device state. Never replay them.
+        if self._motion or self._recorder:
+            if self._started:
+                raise RuntimeError("Create a new Solver to repeat a motion or node history run")
+            if out.t_end != self._validated_end:
+                raise ValueError("t_end changed after curve validation and memory planning")
+            self._started = True
         t_end = float(out.t_end)
         cfl = float(out.cfl)
         if self.tied and self.tied.finite_offset:
@@ -702,6 +750,10 @@ class Solver(_ContactOrchestrator):
             tied=tuple(map(float, self.energy_buf.numpy()[ENERGY_TIED_START:])) if self.tied else None,
             penalty_tied=(0., 0.) if self.penalty_tied else None,
         )
+
+        recorder = self._recorder
+        if recorder:
+            recorder.record(0, 0., 0., 0., self.x, self.x0, self.v, self._drift_error)
 
         frame_idx = 0
         last_vtk_cycle = -1
@@ -761,7 +813,7 @@ class Solver(_ContactOrchestrator):
                 self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12)
 
             # 4. Check deletion before reading the single final scalar dt.
-            if self.block_states or self.contact_states or self._loads:
+            if self.block_states or self.contact_states or self._loads or self._motion:
                 st = self._check_status_or_raise(
                     cycle, t, dt_old, min(step_dt_cap, t_end - t), event=event, dt12=dt12,
                 )
@@ -784,12 +836,13 @@ class Solver(_ContactOrchestrator):
                 record_hist = False
                 if next_hist_t is not None and t >= next_hist_t - t_tol:
                     record_hist = True
-                    while next_hist_t <= t + t_tol:
-                        next_hist_t += float(out.dt_history)
+                    next_hist_t = _next_output_time(t + t_tol, float(out.dt_history))
                 elif self.config.energy_log_every > 0 and (cycle % self.config.energy_log_every == 0):
                     record_hist = True
 
                 if record_hist:
+                    if recorder:
+                        recorder.record(cycle, t, dt_old, dt12, self.x, self.x0, self.v, self._drift_error)
                     self._record_energies(history, initial_energy, cycle, t, dt_old)
 
                 if vtk_writer is not None and next_vtk_t is not None and t >= next_vtk_t - t_tol:
@@ -797,8 +850,7 @@ class Solver(_ContactOrchestrator):
                         self._write_vtk_snapshot(vtk_writer, frame_idx, t)
                         last_vtk_cycle = cycle
                         frame_idx += 1
-                    while next_vtk_t <= t + t_tol:
-                        next_vtk_t += float(out.dt_vtk)
+                    next_vtk_t = _next_output_time(t + t_tol, float(out.dt_vtk))
 
             if not math.isfinite(dt) or dt < out.dt_min_abort or dt <= 0.0:
                 status_code = STATUS_DT_COLLAPSE
@@ -828,6 +880,9 @@ class Solver(_ContactOrchestrator):
             if event is not None:
                 self._assemble_window_kick(dt_old, dt)
 
+            if recorder:
+                recorder.before_kick(self.f, float(device_half))
+
             # 5. Nodal acceleration a = f / m and fixed-DOF BCs
             wp.launch(
                 acc_kern,
@@ -845,6 +900,10 @@ class Solver(_ContactOrchestrator):
 
             # 6. Rigid walls are disjoint from the tied nodes.
             self._apply_rigid_walls(dt_half, dt)
+
+            if self._motion:
+                self._motion.apply(t, dt, dt_half, self.v, self.a, self.f, self.mass,
+                                   self.energy_buf, self.status_buf)
 
             # 7. Leapfrog integration
             wp.launch(
@@ -867,6 +926,9 @@ class Solver(_ContactOrchestrator):
                 # Dependent DOFs skipped the drift. Restore all three fields
                 # from the independent state after acceleration and BCs.
                 self.tied.restore(self.x, self.v, self.a, float(device_dt), self.status_buf, self.omega, self.alpha)
+
+            if self._motion:
+                self._motion.check_drift(self.x, self.status_buf)
 
             # 7b. Accumulate external work consistent with actual dx = dt * v_new
             if self._external_force is not None:
@@ -916,7 +978,7 @@ class Solver(_ContactOrchestrator):
             st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)
             if st != 0:
                 status_code = st
-        elif cycle > 0 and self._loads and status_code == STATUS_OK:
+        elif cycle > 0 and (self._loads or self._motion) and status_code == STATUS_OK:
             # Point masses have no final internal-force pass to check the last drift.
             status_code = self._check_status_or_raise(cycle, t)
 
@@ -936,6 +998,13 @@ class Solver(_ContactOrchestrator):
         if history.records and history.records[-1].cycle == cycle:
             history.records.pop()
         self._record_energies(history, initial_energy, cycle, t, dt_old)
+
+        if recorder:
+            recorder.record(cycle, t, dt_old, dt12, self.x, self.x0, self.v, self._drift_error)
+        node_csv_path = None
+        write_nodes = getattr(vtk_writer, "write_node_history", None)
+        if recorder and write_nodes:
+            node_csv_path = write_nodes(recorder.samples, recorder.fields)
 
         pvd_path: Optional[Path] = None
         csv_path: Optional[Path] = None
@@ -961,6 +1030,8 @@ class Solver(_ContactOrchestrator):
             x0=np.array(self._x0_host, dtype=np.float64, copy=True),
             v=np.array(self.v.numpy(), dtype=np.float64, copy=True),
             mass=np.array(self.mass.numpy(), dtype=np.float64, copy=True),
+            node_history=recorder.samples if recorder else [],
+            node_csv_path=node_csv_path,
             energy_history=history,
             vtk_pvd_path=pvd_path,
             energy_csv_path=csv_path,

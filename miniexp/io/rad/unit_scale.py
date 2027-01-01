@@ -84,8 +84,8 @@ def _apply_unit_scale(st: _RadState) -> None:
     st.inivel_raw = [
         (kind, v1 * (f_v if kind == "TRA" else f_rate),
          v2 * (f_v if kind == "TRA" else f_rate),
-         v3 * (f_v if kind == "TRA" else f_rate), gid)
-        for kind, v1, v2, v3, gid in st.inivel_raw
+         v3 * (f_v if kind == "TRA" else f_rate), gid, ctx)
+        for kind, v1, v2, v3, gid, ctx in st.inivel_raw
     ]
     for prop in st.model.properties.values():
         if isinstance(prop, ShellProperty):
@@ -111,8 +111,7 @@ def _apply_unit_scale(st: _RadState) -> None:
                 prop.k *= u.stiffness * lam
                 prop.c *= u.damping * lam
                 # The reader already applied the deck's AScale1 to each limit.
-                prop.delta_min *= f_l
-                prop.delta_max *= f_l
+                prop.scale_limits(f_l)
                 x_unit = f_l / lam
                 prop.a_scale *= x_unit
                 if prop.force_curve is not None:
@@ -127,10 +126,10 @@ def _apply_unit_scale(st: _RadState) -> None:
                                for i, k in enumerate(prop.k))
                 prop.c = tuple(c * lam * (u.damping if i < 3 else u.rot_damping)
                                for i, c in enumerate(prop.c))
-    st.added_masses = {aid: (mass * u.mass, gid) for aid, (mass, gid) in st.added_masses.items()}
+    st.added_masses = {aid: (mass * u.mass, gid, ctx) for aid, (mass, gid, ctx) in st.added_masses.items()}
     st.rwall_raw = [
-        (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid)
-        for wid, (ox, oy, oz), normal, fric, gid in st.rwall_raw
+        (wid, (ox * f_l, oy * f_l, oz * f_l), normal, fric, gid, ctx)
+        for wid, (ox, oy, oz), normal, fric, gid, ctx in st.rwall_raw
     ]
     for mat in st.model.materials.values():
         mat.rho *= f_rho

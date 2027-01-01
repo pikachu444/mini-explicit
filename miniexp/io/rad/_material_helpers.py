@@ -8,7 +8,7 @@ starter/source/materials/mat/mat034/hm_read_mat34.F.
 
 from typing import List
 
-from .cards import _parse_id, _parse_row_floats
+from .cards import _parse_id, _parse_row_floats, _reject_extra_rows, _row_ctx
 
 _F = ("f", 20)
 _I = ("i", 10)
@@ -18,8 +18,7 @@ _BLANK = ("blank", 10)
 def _check_cards(lines: List[str], minimum: int, maximum: int, ctx: str) -> None:
     if len(lines) < minimum:
         raise ValueError(f"Incomplete block in {ctx}, expected at least {minimum} cards")
-    if any(line.strip() for line in lines[maximum:]):
-        raise ValueError(f"Unexpected extra card in {ctx}")
+    _reject_extra_rows(lines, maximum, ctx)
 
 
 def _material_header(hdr: List[str], lines: List[str], ctx: str) -> tuple[int, str, float]:
@@ -27,5 +26,5 @@ def _material_header(hdr: List[str], lines: List[str], ctx: str) -> tuple[int, s
         raise ValueError(f"Expected /MAT/<law>/<mat_id> (unit IDs unsupported) in {ctx}")
     mid = _parse_id(hdr[2], "mat_id", ctx)
     name = lines[0].strip() or f"mat_{mid}"
-    rho, = _parse_row_floats(lines[1], 1, ctx=ctx)
+    rho, = _parse_row_floats(lines[1], 1, ctx=_row_ctx(lines, 1, ctx))
     return mid, name, rho

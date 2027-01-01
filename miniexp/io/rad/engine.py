@@ -11,66 +11,73 @@
 from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional
+import warnings
 
-from .cards import _parse_row_floats
+from .cards import _parse_row_floats, _row_ctx
 
-EngineParser = Callable[[Dict[str, float], List[str], List[str], int], None]
+EngineParser = Callable[[Dict[str, float], List[str], List[str], str], None]
 
 
-def _eng_run(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    if cfg["has_run"] != 0.0:
-        raise ValueError(f"Engine line {lineno}: duplicate /RUN card")
-    non_blank = [ln for ln in lines if ln.strip()]
-    if len(non_blank) != 1:
-        raise ValueError(f"Engine line {lineno}: /RUN expects exactly 1 data line (Tstop), got {len(non_blank)}")
-    t_end = _parse_row_floats(non_blank[0], count=1, width=20, ctx=f"engine:{lineno} /RUN")[0]
+def _control_row(lines: list[str], count: int, ctx: str) -> tuple[list[float], str]:
+    populated = [i for i, line in enumerate(lines) if line.strip()]
+    if len(populated) != 1:
+        if len(populated) > 1:
+            ctx = _row_ctx(lines, populated[1], ctx)
+        raise ValueError(f"{ctx}: expected exactly 1 data line, got {len(populated)}")
+    i = populated[0]
+    ctx = _row_ctx(lines, i, ctx)
+    return _parse_row_floats(lines[i], count=count, ctx=ctx), ctx
+
+
+def _eng_run(cfg: Dict[str, float], hdr: List[str], lines: List[str], ctx: str) -> None:
+    if "t_end" in cfg:
+        raise ValueError(f"{ctx}: duplicate /RUN card")
+    (t_end,), ctx = _control_row(lines, 1, ctx)
     if t_end <= 0.0:
-        raise ValueError(f"Engine line {lineno}: /RUN Tstop must be > 0, got {t_end}")
+        raise ValueError(f"{ctx}: Tstop must be > 0, got {t_end}")
     cfg["t_end"] = t_end
-    cfg["has_run"] = 1.0
 
 
-def _eng_anim_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    non_blank = [ln for ln in lines if ln.strip()]
-    if len(non_blank) != 1:
-        raise ValueError(f"Engine line {lineno}: /ANIM/DT expects exactly 1 data line, got {len(non_blank)}")
-    vals = _parse_row_floats(non_blank[0], count=2, width=20, ctx=f"engine:{lineno} /ANIM/DT")
-    if vals[0] != 0.0:
-        raise ValueError(f"Engine line {lineno}: non-zero /ANIM/DT Tstart={vals[0]} unsupported")
-    if vals[1] <= 0.0:
-        raise ValueError(f"Engine line {lineno}: /ANIM/DT Tfreq must be > 0, got {vals[1]}")
-    cfg["dt_vtk"] = vals[1]
+def _eng_anim_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], ctx: str) -> None:
+    if "dt_vtk" in cfg:
+        raise ValueError(f"{ctx}: duplicate /ANIM/DT card")
+    (start, freq), ctx = _control_row(lines, 2, ctx)
+    if start != 0.0:
+        raise ValueError(f"{ctx}: non-zero Tstart={start} unsupported")
+    if freq <= 0.0:
+        raise ValueError(f"{ctx}: Tfreq must be > 0, got {freq}")
+    cfg["dt_vtk"] = freq
 
 
-def _eng_tfile(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    non_blank = [ln for ln in lines if ln.strip()]
-    if len(non_blank) != 1:
-        raise ValueError(f"Engine line {lineno}: /TFILE expects exactly 1 data line, got {len(non_blank)}")
-    dt_h = _parse_row_floats(non_blank[0], count=1, width=20, ctx=f"engine:{lineno} /TFILE")[0]
-    if dt_h <= 0.0:
-        raise ValueError(f"Engine line {lineno}: /TFILE Tfreq must be > 0, got {dt_h}")
-    cfg["dt_history"] = dt_h
+def _eng_tfile(cfg: Dict[str, float], hdr: List[str], lines: List[str], ctx: str) -> None:
+    if "dt_history" in cfg:
+        raise ValueError(f"{ctx}: duplicate /TFILE card")
+    (freq,), ctx = _control_row(lines, 1, ctx)
+    if freq <= 0.0:
+        raise ValueError(f"{ctx}: Tfreq must be > 0, got {freq}")
+    cfg["dt_history"] = freq
 
 
-def _eng_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    non_blank = [ln for ln in lines if ln.strip()]
-    if len(non_blank) != 1:
-        raise ValueError(f"Engine line {lineno}: /DT expects exactly 1 data line, got {len(non_blank)}")
-    vals = _parse_row_floats(non_blank[0], count=2, width=20, ctx=f"engine:{lineno} /DT")
-    if not (0.0 < vals[0] <= 1.0):
-        raise ValueError(f"Engine line {lineno}: /DT scale factor must be in (0, 1], got {vals[0]}")
-    if vals[1] != 0.0:
+def _eng_dt(cfg: Dict[str, float], hdr: List[str], lines: List[str], ctx: str) -> None:
+    if "cfl" in cfg:
+        raise ValueError(f"{ctx}: duplicate /DT card")
+    (scale, minimum), ctx = _control_row(lines, 2, ctx)
+    if not (0.0 < scale <= 1.0):
+        raise ValueError(f"{ctx}: scale factor must be in (0, 1], got {scale}")
+    if minimum != 0.0:
         raise ValueError(
-            f"Engine line {lineno}: non-zero /DT Tmin={vals[1]} is not supported "
+            f"{ctx}: non-zero Tmin={minimum} is not supported "
             f"(minimum dt / mass scaling is out of scope)."
         )
-    cfg["cfl"] = vals[0]
+    cfg["cfl"] = scale
 
 
-def _eng_noop(cfg: Dict[str, float], hdr: List[str], lines: List[str], lineno: int) -> None:
-    if any(ln.strip() for ln in lines):
-        raise ValueError(f"Engine line {lineno}: /{'/'.join(hdr)} does not accept data lines")
-    return
+def _eng_noop(cfg: Dict[str, float], hdr: List[str], lines: List[str], ctx: str) -> None:
+    for i, line in enumerate(lines):
+        if line.strip():
+            raise ValueError(f"{_row_ctx(lines, i, ctx)}: does not accept data lines")
+    if hdr[0].upper() == "PRINT":
+        warnings.warn(f"{ctx}: native console print frequency is not applied", UserWarning, stacklevel=2)
 
 
 ENGINE_PARSERS: Dict[str, EngineParser] = {

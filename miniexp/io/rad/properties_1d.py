@@ -125,8 +125,8 @@ def _parse_prop_spring(st: _RadState, hdr: list[str], lines: list[str], lineno: 
     # hm_read_prop04.F:225-230 applies AScale1 after defaulting the limits.
     # r1def3.F:237-238 compares physical elongation for either Ileng.
     prop = SpringProperty(pid, name, mass=mass, k=k, c=c, ileng=int(ileng),
-                          a_scale=scale, delta_min=(lo or -1.0e30) * scale,
-                          delta_max=(hi or 1.0e30) * scale)
+                          a_scale=scale, delta_min=lo or -1.0e30, delta_max=hi or 1.0e30)
+    prop.scale_limits(scale)
     prop.validate()
     st.model.add_property(prop)
     if fid:

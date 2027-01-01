@@ -26,10 +26,11 @@ from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import Model, Part, _check_int32_id
 
 from .cards import (
-    _parse_id, _parse_int, _parse_mixed_row, _parse_node_line,
-    _parse_row_floats, _parse_row_ints, _parse_unit_triple,
+    _parse_bcs_row, _parse_id, _parse_int, _parse_mixed_row, _parse_node_line,
+    _parse_row_floats, _parse_row_ints, _parse_unit_triple, _row_ctx,
 )
 from .cload import _PendingLoad, _parse_cload
+from .motion import _PendingHistory, _PendingMotion, _parse_motion, _parse_node_history
 from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
 from .edge_contact import _PendingType11, _parse_line_edge, _parse_type11
 from .symmetric_contact import _PendingSymmetricContact, _parse_symmetric_contact
@@ -69,11 +70,16 @@ class _RadState:
     surfaces: dict[int, tuple[str, list[str], str]] = field(default_factory=dict)
     edge_lines: dict[int, tuple[list[int], str]] = field(default_factory=dict)
     interfaces: dict[int, _PendingType2 | _PendingType7 | _PendingType11 | _PendingSymmetricContact] = field(default_factory=dict)
-    added_masses: dict[int, tuple[float, int]] = field(default_factory=dict)
+    part_ctx: dict[int, str] = field(default_factory=dict)
+    property_ctx: dict[int, str] = field(default_factory=dict)
+    failure_ctx: dict[int, str] = field(default_factory=dict)
+    added_masses: dict[int, tuple[float, int, str]] = field(default_factory=dict)
     cloads: dict[int, _PendingLoad] = field(default_factory=dict)
-    bcs_raw: List[Tuple[str, str, int, int]] = field(default_factory=list)  # (tr, rot, skew_id, gid)
-    inivel_raw: List[Tuple[str, float, float, float, int]] = field(default_factory=list)  # (TRA|ROT, v1, v2, v3, gid)
-    rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int]] = field(
+    motions: dict[int, _PendingMotion] = field(default_factory=dict)
+    histories: dict[int, _PendingHistory] = field(default_factory=dict)
+    bcs_raw: List[Tuple[str, str, int, str]] = field(default_factory=list)  # (tr, rot, gid, ctx)
+    inivel_raw: List[Tuple[str, float, float, float, int, str]] = field(default_factory=list)
+    rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int, str]] = field(
         default_factory=list
     )
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
@@ -240,6 +246,8 @@ def _parse_part(st: _RadState, hdr: List[str], lines: List[str], lineno: int) ->
     if len(lines) != 2:
         raise ValueError(f"Expected two cards for /PART card in {ctx}")
     name = lines[0].strip() or f"part_{part_id}"
+    ctx = _row_ctx(lines, 1, ctx)
+    st.part_ctx[part_id] = ctx
     ids = _parse_row_ints(lines[1], count=2, width=10, ctx=ctx)
     if ids[0] <= 0 or ids[1] < 0:
         raise ValueError(f"/PART/{part_id} requires positive prop_id and nonnegative mat_id in {ctx}")
@@ -267,10 +275,8 @@ def _parse_bcs(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> 
     ctx = st._ctx(hdr, lineno)
     if len(lines) != 2:
         raise ValueError(f"Incomplete /BCS block in {ctx}")
-    tr, rot, skew_id, gid = _parse_mixed_row(
-        lines[1], [("i", 6), ("i", 4), ("i", 10), ("i", 10)], ctx=ctx,
-    )
-    tr_code, rot_code = str(tr).zfill(3), str(rot).zfill(3)
+    ctx = _row_ctx(lines, 1, ctx)
+    tr_code, rot_code, skew_id, gid = _parse_bcs_row(lines[1], ctx=ctx)
     if len(tr_code) != 3 or any(c not in "01" for c in tr_code):
         raise ValueError(f"Invalid /BCS translational DOF code {tr_code!r} in {ctx}")
     if len(rot_code) != 3 or any(c not in "01" for c in rot_code):
@@ -279,7 +285,7 @@ def _parse_bcs(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> 
         raise ValueError(f"/BCS non-zero skew_id={skew_id} is not supported yet in {ctx}")
     if gid <= 0:
         raise ValueError(f"/BCS requires positive grnod_id in {ctx}")
-    st.bcs_raw.append((tr_code, rot_code, skew_id, gid))
+    st.bcs_raw.append((tr_code, rot_code, gid, ctx))
 
 
 def _parse_inivel(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -289,18 +295,20 @@ def _parse_inivel(st: _RadState, hdr: List[str], lines: List[str], lineno: int) 
         raise ValueError(f"Unsupported /INIVEL subtype {hdr[1]!r} in {ctx} (only TRA/ROT supported)")
     if len(lines) not in (2, 3):
         raise ValueError(f"Incomplete /INIVEL block in {ctx}")
+    velocity_ctx = _row_ctx(lines, 1, ctx)
     v1, v2, v3, gid, skew_id = _parse_mixed_row(
-        lines[1], [("f", 20)] * 3 + [("i", 10)] * 2, ctx=ctx,
+        lines[1], [("f", 20)] * 3 + [("i", 10)] * 2, ctx=velocity_ctx,
     )
+    group_ctx = _row_ctx(lines, len(lines) - 1, ctx)
     if len(lines) == 3:
         if gid:
-            raise ValueError(f"Duplicate /INIVEL group ID in {ctx}")
-        gid, = _parse_row_ints(lines[2], 1, ctx=ctx)
+            raise ValueError(f"Duplicate /INIVEL group ID in {group_ctx}")
+        gid, = _parse_row_ints(lines[2], 1, ctx=group_ctx)
     if skew_id != 0:
-        raise ValueError(f"/INIVEL non-zero skew_id={skew_id} is not supported yet in {ctx}")
+        raise ValueError(f"/INIVEL non-zero skew_id={skew_id} is not supported yet in {velocity_ctx}")
     if gid <= 0:
-        raise ValueError(f"/INIVEL requires positive grnod_id in {ctx}")
-    st.inivel_raw.append((sub, v1, v2, v3, gid))
+        raise ValueError(f"/INIVEL requires positive grnod_id in {group_ctx}")
+    st.inivel_raw.append((sub, v1, v2, v3, gid, group_ctx))
 
 
 def _parse_admas_node(st: _RadState, hdr: list[str], lines: list[str], lineno: int) -> None:
@@ -311,10 +319,11 @@ def _parse_admas_node(st: _RadState, hdr: list[str], lines: list[str], lineno: i
     aid = _parse_id(hdr[2], "added mass ID", ctx)
     if aid in st.added_masses:
         raise ValueError(f"Duplicate /ADMAS ID={aid} in {ctx}")
+    ctx = _row_ctx(lines, 1, ctx)
     mass, gid = _parse_mixed_row(lines[1], [("f", 20), ("i", 10)], required=2, ctx=ctx)
     if mass <= 0 or gid <= 0:
         raise ValueError(f"Positive mass and node group ID required in {ctx}")
-    st.added_masses[aid] = mass, gid
+    st.added_masses[aid] = mass, gid, ctx
 
 
 def _parse_rwall_plane(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -322,6 +331,7 @@ def _parse_rwall_plane(st: _RadState, hdr: List[str], lines: List[str], lineno: 
     if len(lines) != 5:
         raise ValueError(f"Incomplete /RWALL/PLANE block in {ctx}")
     wall_id = _parse_id(hdr[2], "wall_id", ctx) if len(hdr) == 3 else 1
+    ctx = _row_ctx(lines, 1, ctx)
     node_id, slide, gid, gid_excl = _parse_row_ints(lines[1], 4, ctx=ctx)
     if node_id != 0:
         raise ValueError(f"Moving /RWALL/PLANE (node_id={node_id}) is not supported in {ctx}")
@@ -331,17 +341,20 @@ def _parse_rwall_plane(st: _RadState, hdr: List[str], lines: List[str], lineno: 
         raise ValueError(f"/RWALL/PLANE requires positive grnd_ID1 in {ctx}")
     if gid_excl != 0:
         raise ValueError(f"/RWALL/PLANE excluded group grnd_ID2={gid_excl} is not supported in {ctx}")
+    group_ctx = ctx
+    ctx = _row_ctx(lines, 2, st._ctx(hdr, lineno))
     c2 = _parse_row_floats(lines[2], count=3, width=20, ctx=ctx)
     if c2[2] != 0.0:
         raise ValueError(f"Unsupported /RWALL/PLANE diameter={c2[2]} in {ctx}")
     search_d, fric = c2[0], (c2[1] if slide == 2 else 0.0)
     if search_d != 0.0:
         raise ValueError(f"/RWALL/PLANE non-zero search distance d={search_d} is not supported in {ctx}")
-    m0 = _parse_row_floats(lines[3], count=3, width=20, ctx=ctx)
-    m1 = _parse_row_floats(lines[4], count=3, width=20, ctx=ctx)
+    ctx = st._ctx(hdr, lineno)
+    m0 = _parse_row_floats(lines[3], count=3, width=20, ctx=_row_ctx(lines, 3, ctx))
+    m1 = _parse_row_floats(lines[4], count=3, width=20, ctx=_row_ctx(lines, 4, ctx))
     origin = (m0[0], m0[1], m0[2])
     normal = (m1[0] - m0[0], m1[1] - m0[1], m1[2] - m0[2])
-    st.rwall_raw.append((wall_id, origin, normal, fric, gid))
+    st.rwall_raw.append((wall_id, origin, normal, fric, gid, group_ctx))
 
 
 STARTER_PARSERS: Dict[str, StarterParser] = {
@@ -374,6 +387,9 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "PROP/SH_SANDW": _parse_prop_shell,
     "FUNCT": _parse_funct,
     "CLOAD": _parse_cload,
+    "IMPVEL": _parse_motion,
+    "IMPDISP": _parse_motion,
+    "TH/NODE": _parse_node_history,
     "MAT/LAW1": _parse_mat_law1,
     "MAT/ELAST": _parse_mat_law1,
     "MAT/LAW2": _parse_mat_law2,

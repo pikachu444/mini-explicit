@@ -35,6 +35,30 @@ def get_default_output_sink_factory() -> Optional[Callable[[str], Any]]:
     return _DEFAULT_OUTPUT_SINK_FACTORY
 
 
+@dataclass(frozen=True)
+class NodeHistorySample:
+    """A global translational sample in working units for an external node ID.
+
+    Displacement is relative to the reference at time zero. Velocity is at
+    time - dt/2. Reaction acts on the model at time - dt in the last accepted
+    kick. Impulse sums reaction * kick_dt and work sums reaction * drift by
+    component. The initial reaction, impulse and work are zero. Unrequested
+    axes of these three vectors are zero placeholders. Displacement and
+    velocity include all axes.
+    """
+
+    cycle: int
+    time: float
+    dt: float
+    kick_dt: float
+    node_id: int
+    displacement: tuple[float, float, float]
+    velocity: tuple[float, float, float]
+    reaction: tuple[float, float, float]
+    impulse: tuple[float, float, float]
+    work: tuple[float, float, float]
+
+
 @dataclass
 class EnergyRecord:
     """Single time-history energy balance sample.

@@ -24,6 +24,7 @@ from miniexp.model.entities import (
     _as_checked_int32, _check_int32_id, _explicit_ids, _validate_node_indices,
 )
 from miniexp.model.material_base import Curve
+from miniexp.model.motion import NodeHistoryRequest, PrescribedMotion, validate_motion_requests
 from miniexp.model.materials import FailureModel, LAW_PLASTIC_STATE_COLS, Material, _validate_failure_state_cols
 
 
@@ -53,6 +54,8 @@ class Model:
         self.bcs: List[BoundaryCondition] = []
         self.initial_velocities: List[InitialVelocity] = []
         self.loads: List[ConcentratedLoad] = []
+        self.motions: List[PrescribedMotion] = []
+        self.node_histories: List[NodeHistoryRequest] = []
         self.rigid_walls: List[RigidWall] = []
         self.contacts: List[PenaltyContact | EdgeContact] = []
         self.ties: List[TiedContact] = []
@@ -195,6 +198,25 @@ class Model:
         """
         indices = _node_indices(node_indices, "ConcentratedLoad")
         self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz), curve_id))
+
+    def add_motion(
+        self, node_indices: Sequence[int] | np.ndarray, axis: int, curve_id: int, *,
+        kind: str, time_scale: float = 1., scale: float = 1.,
+    ) -> None:
+        """Prescribe global velocity or displacement on axis 0, 1 or 2.
+
+        time_scale multiplies curve times and scale multiplies ordinates.
+        Velocity is sampled at mid-step, displacement at the end of the drift.
+        """
+        nodes = _node_indices(node_indices, "PrescribedMotion")
+        self.motions.append(PrescribedMotion(nodes, axis, curve_id, kind, time_scale, scale))
+
+    def add_node_history(self, node_indices: Sequence[int] | np.ndarray, fields: Sequence[str]) -> None:
+        """Sample displacement_x, velocity_x, reaction_x or their y/z equivalents."""
+        nodes = _node_indices(node_indices, "NodeHistoryRequest")
+        if isinstance(fields, str) or not isinstance(fields, Sequence):
+            raise ValueError("Expected a sequence of node history field names")
+        self.node_histories.append(NodeHistoryRequest(nodes, tuple(fields)))
 
     def add_tie(self, tie: TiedContact) -> None:
         if not isinstance(tie, TiedContact):
@@ -445,6 +467,7 @@ class Model:
                 _validate_failure_state_cols(mat.law_type, n_state, fm.fail_type)
             fm.validate()
 
+        validate_motion_requests(self)
         self.contact_interface_ids()
         for contact in self.contacts:
             contact.validate(self)

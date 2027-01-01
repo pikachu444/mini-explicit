@@ -22,6 +22,9 @@ from miniexp.contact._status import contact_status, free_orphan, report_contact_
 from miniexp.elements._kernel_common import STATUS_LOAD_NUMERICS
 from miniexp.precision import Precision
 
+# bc_mask bits 0..5 hold fixed translations and rotations. Bits 6..8
+# identify translations already kicked by the prescribed-motion kernel.
+MOTION_SHIFT = 6
 
 
 @functools.lru_cache(maxsize=4)
@@ -297,10 +300,14 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
             if dependent[tid] != 0:
                 return
         mask = bc_mask[tid]
-        vi = v[tid] + dt_half * a[tid]
-        vx = vi[0]
-        vy = vi[1]
-        vz = vi[2]
+        before = v[tid]
+        vi = before + dt_half * a[tid]
+        # Do not reconstruct an imposed velocity via v + k*a. Cancellation
+        # during reversal could lose the target even with the correct a.
+        driven = mask >> MOTION_SHIFT
+        vx = before[0] if (driven & 1) != 0 else vi[0]
+        vy = before[1] if (driven & 2) != 0 else vi[1]
+        vz = before[2] if (driven & 4) != 0 else vi[2]
         if (mask & 1) != 0:
             vx = f_t(0.0)
         if (mask & 2) != 0:

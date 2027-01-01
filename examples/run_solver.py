@@ -20,7 +20,7 @@ def main() -> None:
     parser.add_argument("engine", nargs="?", default=None, help="Path to engine deck (*_0001.rad)")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda:0"])
     parser.add_argument("--precision", default=None, choices=["float64", "float32"])
-    parser.add_argument("--out", default=None, help="Output directory for .vtu/.pvd and energy.csv")
+    parser.add_argument("--out", default=None, help="Output directory for VTK, energy and requested node histories")
     parser.add_argument("--max-cycles", type=int, default=None, help="Optional maximum cycle cap")
     parser.add_argument("--memory-buffer", type=float, default=0.15, help="Memory headroom buffer fraction")
     parser.add_argument("--no-cpu-fallback", action="store_true", help="Error instead of falling back to CPU RAM")
@@ -85,6 +85,8 @@ def main() -> None:
         print(f"VTK: {res.vtk_pvd_path}", file=stream)
     if res.energy_csv_path:
         print(f"CSV: {res.energy_csv_path}", file=stream)
+    if res.node_csv_path:
+        print(f"Node history: {res.node_csv_path}", file=stream)
     if exit_code != 0:
         sys.exit(exit_code)
 

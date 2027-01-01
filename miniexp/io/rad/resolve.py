@@ -57,6 +57,10 @@ def _resolve_starter(st: _RadState) -> Model:
         pending_v.resolve(model)
     for pending_spring in st.spring_curves:
         pending_spring.resolve(model)
+    # Reject missing source functions before CLOAD creates converted curves.
+    for motion in st.motions.values():
+        if motion.curve_id not in model.curves:
+            raise ValueError(f"{motion.ctx}: undefined /FUNCT/{motion.curve_id}")
     _prepare_cloads(st)
     _apply_unit_scale(st)
 
@@ -66,7 +70,7 @@ def _resolve_starter(st: _RadState) -> Model:
         if isinstance(mat, ZerilliArmstrongMaterial) and mat.C1:
             failure = model.failures.get(mat.mat_id)
             if isinstance(failure, JohnsonCookFailure) and failure.D4:
-                _reject_zeril_filter(f"{st.source_name} /FAIL/JOHNSON/{mat.mat_id}", "D4")
+                _reject_zeril_filter(st.failure_ctx[mat.mat_id], "D4")
 
     n_ids = np.array([row[0] for row in st.nodes], dtype=np.int64)
     coords = np.array([[row[1], row[2], row[3]] for row in st.nodes], dtype=np.float64)
@@ -86,11 +90,11 @@ def _resolve_starter(st: _RadState) -> Model:
     for part in model.parts.values():
         prop = model.properties.get(part.property_id)
         if prop is None:
-            raise ValueError(f"/PART/{part.part_id} references unknown property_id={part.property_id}")
+            raise ValueError(f"{st.part_ctx[part.part_id]} references unknown property_id={part.property_id}")
         if prop.requires_material and part.material_id not in model.materials:
-            raise ValueError(f"/PART/{part.part_id} references unknown material_id={part.material_id}")
+            raise ValueError(f"{st.part_ctx[part.part_id]} references unknown material_id={part.material_id}")
         if not prop.requires_material and part.material_id is not None:
-            raise ValueError(f"/PART/{part.part_id} with {prop.prop_type} cannot use material_id={part.material_id}")
+            raise ValueError(f"{st.part_ctx[part.part_id]} with {prop.prop_type} cannot use material_id={part.material_id}")
     used_props = set()
     for pid, keyword in sorted({(pid, kw) for kw, _, rows in families for pid, _, _ in rows}):
         if pid not in model.parts:
@@ -101,9 +105,9 @@ def _resolve_starter(st: _RadState) -> Model:
             if not isinstance(prop, ShellProperty):
                 raise ValueError(f"/{keyword}/{pid} requires a shell property, got property_id={prop_id}")
             if keyword == "SHELL" and prop.ishell not in (1, 24):
-                raise ValueError(f"Unsupported Ishell={prop.ishell} for /SHELL/{pid}")
+                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Ishell={prop.ishell} for /SHELL/{pid}")
             if keyword == "SH3N" and prop.ish3n not in (1, 2):
-                raise ValueError(f"Unsupported Ish3n={prop.ish3n} for /SH3N/{pid}")
+                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Ish3n={prop.ish3n} for /SH3N/{pid}")
             mid = model.parts[pid].material_id
             mat = model.materials.get(mid)
             # starter/source/materials/mat/init_mat_keyword.F:239.
@@ -125,16 +129,16 @@ def _resolve_starter(st: _RadState) -> Model:
                 prop.dm = 0.05
             if st.fail_johnson_failip.get(mid, 0) != 0:
                 raise ValueError(
-                    f"Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /{keyword}/{pid} "
+                    f"{st.failure_ctx[mid]}: Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /{keyword}/{pid} "
                     "(only FAILIP=0 all-IP deletion is supported)"
                 )
         elif keyword in ("BRICK", "TETRA4"):
             if not isinstance(prop, SolidProperty):
                 raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
             if keyword == "BRICK" and prop.isolid not in (1, 24):
-                raise ValueError(f"Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
+                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
             if keyword == "TETRA4" and prop.itetra4 not in (0, 1000):
-                raise ValueError(f"Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
+                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
         else:
             prop.validate_for_element(keyword.lower())
         used_props.add(prop_id)
@@ -149,7 +153,7 @@ def _resolve_starter(st: _RadState) -> Model:
                 raise ValueError(f"/PROP/TYPE11/{prop_id} requires one shared LAW25 material ID")
         if prop_id not in used_props and isinstance(prop, SolidProperty):
             if prop.isolid == 0 and prop.itetra4 != 1000:
-                raise ValueError(f"Unsupported Isolid=0 for unreferenced /PROP/SOLID/{prop_id}")
+                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Isolid=0 for unreferenced /PROP/SOLID/{prop_id}")
 
     part_to_nodes: Dict[int, np.ndarray] = {}
     for keyword, family, records in families:
@@ -231,14 +235,14 @@ def _resolve_starter(st: _RadState) -> Model:
             out: List[int] = []
             for n in grnod_nodes[gid]:
                 if n not in nid_to_idx:
-                    raise ValueError(f"{st.source_name}: /GRNOD/NODE/{gid} references undefined node {n}")
+                    raise ValueError(f"{st.groups[gid][2]} references undefined node {n}")
                 out.append(nid_to_idx[n])
             return np.unique(np.asarray(out, dtype=np.int32))
         if gid in grnod_parts:
             chunks: List[np.ndarray] = []
             for p in grnod_parts[gid]:
                 if p not in part_to_nodes:
-                    raise ValueError(f"{st.source_name}: /GRNOD/PART/{gid} references empty/undefined part {p}")
+                    raise ValueError(f"{st.groups[gid][2]} references empty/undefined part {p}")
                 chunks.append(part_to_nodes[p])
             return np.unique(np.concatenate(chunks)).astype(np.int32)
         raise KeyError(f"{st.source_name}: Undefined node group ID={gid}")
@@ -252,39 +256,61 @@ def _resolve_starter(st: _RadState) -> Model:
         else:
             model.add_contact(interface.resolve(iid, surfaces, resolve_grnod, resolve_surface_nodes))
 
-    for aid, (mass, gid) in st.added_masses.items():
+    def required_nodes(gid: int, ctx: str) -> np.ndarray:
         try:
-            indices = resolve_grnod(gid)
+            return resolve_grnod(gid)
         except KeyError as exc:
-            raise ValueError(f"/ADMAS/0/{aid}: undefined node group ID={gid}") from exc
-        model.add_point_mass(indices, mass)
+            raise ValueError(f"{ctx}: undefined node group ID={gid}") from exc
 
-    for tr_code, rot_code, _skew_id, gid in st.bcs_raw:
-        nidx = resolve_grnod(gid)
+    for mass, gid, ctx in st.added_masses.values():
+        model.add_point_mass(required_nodes(gid, ctx), mass)
+
+    for tr_code, rot_code, gid, ctx in st.bcs_raw:
+        nidx = required_nodes(gid, ctx)
         model.add_bc(
             nidx,
             fix_x=tr_code[0] == "1", fix_y=tr_code[1] == "1", fix_z=tr_code[2] == "1",
             fix_rx=rot_code[0] == "1", fix_ry=rot_code[1] == "1", fix_rz=rot_code[2] == "1",
         )
 
-    for load in st.cloads.values():
+    for motion in st.motions.values():
+        nodes = required_nodes(motion.group_id, motion.ctx)
+        units = st.unit_scale
+        factor = units.velocity if motion.kind == "velocity" else units.length
         try:
-            nodes = resolve_grnod(load.group_id)
-        except KeyError as exc:
-            raise ValueError(f"{load.ctx}: undefined node group ID={load.group_id}") from exc
+            model.add_motion(
+                nodes, motion.axis, motion.curve_id, kind=motion.kind,
+                time_scale=motion.time_scale * units.time, scale=motion.scale * factor,
+            )
+        except ValueError as exc:
+            raise ValueError(f"{motion.ctx}: {exc}") from exc
+
+    for history in st.histories.values():
+        indices = []
+        for nid, ctx in history.nodes:
+            if nid not in nid_to_idx:
+                raise ValueError(f"{ctx}: undefined node {nid}")
+            indices.append(nid_to_idx[nid])
+        try:
+            model.add_node_history(indices, history.fields)
+        except ValueError as exc:
+            raise ValueError(f"{history.ctx}: {exc}") from exc
+
+    for load in st.cloads.values():
+        nodes = required_nodes(load.group_id, load.ctx)
         force = [0.0, 0.0, 0.0]
         force[load.axis] = load.magnitude
         model.add_load(nodes, *force, curve_id=load.curve_id)
 
-    for kind, v1, v2, v3, gid in st.inivel_raw:
-        nidx = resolve_grnod(gid)
+    for kind, v1, v2, v3, gid, ctx in st.inivel_raw:
+        nidx = required_nodes(gid, ctx)
         if kind == "TRA":
             model.add_inivel(nidx, vx=v1, vy=v2, vz=v3)
         else:
             model.add_inivel(nidx, wx=v1, wy=v2, wz=v3)
 
-    for wall_id, origin, normal, fric, gid in st.rwall_raw:
-        nidx = resolve_grnod(gid)
+    for wall_id, origin, normal, fric, gid, ctx in st.rwall_raw:
+        nidx = required_nodes(gid, ctx)
         model.add_rwall(origin=origin, normal=normal, friction=fric, node_indices=nidx, wall_id=wall_id)
 
     return model

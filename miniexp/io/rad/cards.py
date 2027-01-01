@@ -19,6 +19,27 @@ from typing import Container, List, Literal, Mapping, Optional, Sequence, Tuple,
 from miniexp.model import _check_int32_id
 
 
+class _CardRows(list[str]):
+    """Keep physical row numbers alongside the positional card strings."""
+
+    def __init__(self, rows: list[tuple[int, str]]) -> None:
+        super().__init__(raw for _, raw in rows)
+        self.numbers = [number for number, _ in rows]
+
+
+def _row_ctx(lines: list[str], index: int, ctx: str) -> str:
+    """Keep the header location and name even when comments separate rows."""
+    if isinstance(lines, _CardRows) and 0 <= index < len(lines):
+        return f"{ctx} (data line {lines.numbers[index]})"
+    return ctx
+
+
+def _reject_extra_rows(lines: list[str], maximum: int, ctx: str) -> None:
+    for i in range(maximum, len(lines)):
+        if lines[i].strip():
+            raise ValueError(f"Unexpected extra card in {_row_ctx(lines, i, ctx)}")
+
+
 def _parse_float(token: str, default: float = 0.0, *, ctx: str = "", allow_underflow: bool = False) -> float:
     t = token.strip()
     if not t:
@@ -187,18 +208,29 @@ def _parse_mixed_row(
     defaults: Optional[Mapping[int, float | int]] = None,
     layout: Literal["auto", "fixed", "free"] = "auto",
     omit_empty: bool = False,
+    labels: Sequence[str] = (),
 ) -> List[float | int]:
     """Compare complete interpretations with identical defaults and required fields.
 
     For variable-length object lists, omit empty slots while retaining explicit
     zeros so ID validation can distinguish a malformed reference from padding.
+    A label column returns its zero-based index in the supplied vocabulary.
     """
-    if any(kind not in ("i", "f", "blank") or width <= 0 for kind, width in specs):
+    if any(kind not in ("i", "f", "blank", "label") or width <= 0 for kind, width in specs):
         raise ValueError(f"Invalid field specification in {ctx}: {specs!r}")
     raw = line.rstrip("\r\n")
     s = raw.rstrip()
     kinds = [kind for kind, _ in specs if kind != "blank"]
     fallback = defaults or {}
+
+    def value(i: int, kind: str, token: str) -> float | int:
+        if kind == "label":
+            if token.strip() not in labels:
+                raise ValueError(f"Unsupported label {token.strip()!r} in {ctx}, expected one of {labels}")
+            return labels.index(token.strip())
+        if kind == "f":
+            return _parse_float(token, float(fallback.get(i, 0.0)), ctx=ctx)
+        return _parse_int(token, int(fallback.get(i, 0)), ctx=ctx)
 
     def parse(fields: Optional[List[str]]) -> List[float | int]:
         if fields is None:
@@ -216,8 +248,7 @@ def _parse_mixed_row(
         if any(not token.strip() for token in tokens[:required]):
             raise ValueError(f"Incomplete numeric row in {ctx}: {line!r}")
         return [
-            _parse_float(token, float(fallback.get(i, 0.0)), ctx=ctx) if kind == "f"
-            else _parse_int(token, int(fallback.get(i, 0)), ctx=ctx)
+            value(i, kind, token)
             for i, (kind, token) in enumerate(zip(kinds, tokens))
             if not omit_empty or token.strip()
         ]
@@ -270,6 +301,30 @@ def _parse_row_floats(
 
 def _parse_row_ints(line: str, count: int, width: int = 10, *, ctx: str = "") -> List[int]:
     return cast(List[int], _parse_mixed_row(line, [("i", width)] * count, ctx=ctx))
+
+
+def _parse_bcs_row(line: str, *, ctx: str) -> tuple[str, str, int, int]:
+    """Read independent XYZ switches, or two codes in a whitespace row.
+
+    OpenCourant hm_cfg_files/config/CFG/radioss51/LOADS/bcs.cfg:98 uses
+    six %1d fields. A populated positional group anchors this layout even
+    when blank switches would also yield four whitespace-separated tokens.
+    """
+    switches = [("i", 1)] * 3
+    tail = [("i", 10)] * 2
+    try:
+        values = _parse_mixed_row(
+            line, [("blank", 3), *switches, ("blank", 1), *switches, *tail],
+            layout="fixed", ctx=ctx,
+        )
+    except ValueError:
+        values = None
+    if values is not None and values[-1]:
+        tr = "".join(map(str, values[:3]))
+        rot = "".join(map(str, values[3:6]))
+        return tr, rot, int(values[6]), int(values[7])
+    tr, rot, skew, gid = _parse_mixed_row(line, [("i", 10)] * 4, layout="free", ctx=ctx, required=4)
+    return str(tr).zfill(3), str(rot).zfill(3), int(skew), int(gid)
 
 
 def _parse_ibc_row(
@@ -337,7 +392,7 @@ def _parse_id_list_lines(
     return ids
 
 
-def _split_blocks(text: str) -> List[Tuple[str, int, List[Tuple[int, str]]]]:
+def _split_blocks(text: str, *, source: str = "") -> List[Tuple[str, int, List[Tuple[int, str]]]]:
     """Split a Radioss file into (header, line_no, [(line_no, raw_line), ...]) blocks.
 
     Comment lines (`#...`) are stripped. Blank lines *inside* a block are preserved
@@ -364,7 +419,8 @@ def _split_blocks(text: str) -> List[Tuple[str, int, List[Tuple[int, str]]]]:
         elif cur_header is not None:
             cur_lines.append((lineno, raw))
         elif stripped:
-            raise ValueError(f"Line {lineno}: Unexpected orphan data before first keyword: {raw!r}")
+            location = f"{source}:{lineno}" if source else f"Line {lineno}"
+            raise ValueError(f"{location}: Unexpected orphan data before first keyword: {raw!r}")
 
     if cur_header is not None:
         while cur_lines and not cur_lines[-1][1].strip():

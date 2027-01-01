@@ -1,5 +1,34 @@
 # Known Issues & Deferred Items
 
+## M12a · imposed translation and output clocks
+
+The [tension decks](m12.md) start from rest with a prescribed speed of
+0.05 m/s. The first kick lasts half a drift. For an initially stationary
+mass m, the actuator work from this startup alone is 2mv² under the
+force-times-drift convention. The kinetic energy change is mv²/2.
+This finite difference persists under refinement of an instantaneous
+velocity jump. Use a continuous ramp for a smooth work balance.
+The same issue occurs at internal slope changes of a displacement
+curve. Run `tests/test_m12_motion.py -k discontinuous_speed` for a
+1 kg mass reversing from +1 to −1 m/s. Its kinetic energy is unchanged
+and its impulse is −2 N·s. At a grid-aligned reversal the drift work is
+2 J. Reversing at 0.4 s gives 1.04, 1.36 and 1.04 J for 16, 32 and 64
+steps per second. The continuous-velocity refinement result does not
+apply to impulsive starts or reversals.
+The measured reaction is the force on the body at the last kick.
+OpenCourant T01 REAC stores an impulse and can include the next kick.
+Compare impulses at aligned times or take differences over matching
+intervals before comparing mean forces.
+
+Only global translations are qualified. Motion and reaction requests
+reject ties, rigid walls, contact and material failure. Time windows,
+local frames, sensors, rotational motion and rigid tool motion remain
+outside this scope.
+
+The [deformable indentation reference](../examples/m12_reference/README.md)
+reproduces the pre-M12 response, including a large difference in energy
+partition from the native solver. It is a geometry reference only.
+
 ## M11 Stage C · TYPE2 Spotflag 25 operating limits
 
 The [Stage C verification contract](m11.md#c단계-페널티-결합의-검증-계약)

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING
 
-from .cards import _parse_id, _parse_mixed_row
+from .cards import _parse_id, _parse_mixed_row, _row_ctx
 
 if TYPE_CHECKING:
     from .starter import _RadState
@@ -35,21 +35,19 @@ def _parse_cload(st: _RadState, hdr: list[str], lines: list[str], lineno: int) -
     lid = _parse_id(hdr[1], "load_id", ctx)
     if lid in st.cloads:
         raise ValueError(f"Duplicate load ID in {ctx}")
-    # Preserve every column, including blank Itypfun, for the shared row parser.
-    row = lines[1]
-    tokens = row.split()
-    if len(tokens) < 2 or tokens[1] not in ("X", "Y", "Z"):
-        raise ValueError(f"Expected global /CLOAD direction X, Y or Z in {ctx}")
-    axis = "XYZ".index(tokens[1])
-    numeric = row.replace(tokens[1], "1", 1)
-    cid, direction, skew, sensor, gid, kind, sx, sy = _parse_mixed_row(
-        numeric, [("i", 10)] * 6 + [("f", 20)] * 2, ctx=ctx, required=2,
+    ctx = _row_ctx(lines, 1, ctx)
+    cid, axis, skew, sensor, gid, kind, sx, sy = _parse_mixed_row(
+        lines[1], [("i", 10), ("label", 10)] + [("i", 10)] * 4 + [("f", 20)] * 2,
+        ctx=f"{ctx} direction", required=2, labels=("X", "Y", "Z"),
     )
-    if direction != 1 or skew or sensor or kind not in (0, 1) or sx not in (0, 1):
-        raise ValueError(f"Unsupported direction, skew, sensor, Itypfun or Ascalex in {ctx}")
+    if skew or sensor or kind not in (0, 1) or sx not in (0, 1):
+        raise ValueError(
+            f"Unsupported /CLOAD options in {ctx} (direction={'XYZ'[int(axis)]}, skew={skew}, "
+            f"sensor={sensor}, Itypfun={kind}, Ascalex={sx})"
+        )
     if cid <= 0 or gid <= 0:
         raise ValueError(f"Expected positive function and node group IDs in {ctx}")
-    st.cloads[lid] = _PendingLoad(int(cid), int(gid), axis, float(sy or 1), ctx)
+    st.cloads[lid] = _PendingLoad(int(cid), int(gid), int(axis), float(sy or 1), ctx)
 
 
 def _prepare_cloads(st: _RadState) -> None:
