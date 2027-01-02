@@ -24,6 +24,7 @@ from miniexp.model import (
 )
 from .cards import _parse_id_list_lines
 from .cload import _prepare_cloads
+from .distributed_loads import _resolve_distributed_loads
 from .contact import _resolve_surfaces
 from .edge_contact import _PendingType11, _resolve_edge_lines
 from .materials import _reject_zeril_filter
@@ -58,9 +59,10 @@ def _resolve_starter(st: _RadState) -> Model:
     for pending_spring in st.spring_curves:
         pending_spring.resolve(model)
     # Reject missing source functions before CLOAD creates converted curves.
-    for motion in st.motions.values():
-        if motion.curve_id not in model.curves:
-            raise ValueError(f"{motion.ctx}: undefined /FUNCT/{motion.curve_id}")
+    for requests in (st.motions, st.gravities, st.pressures):
+        for request in requests.values():
+            if request.curve_id not in model.curves:
+                raise ValueError(f"{request.ctx}: undefined /FUNCT/{request.curve_id}")
     _prepare_cloads(st)
     _apply_unit_scale(st)
 
@@ -321,6 +323,7 @@ def _resolve_starter(st: _RadState) -> Model:
         except ValueError as exc:
             raise ValueError(f"{history.ctx}: {exc}") from exc
 
+    _resolve_distributed_loads(st, surfaces, required_nodes)
     for load in st.cloads.values():
         nodes = required_nodes(load.group_id, load.ctx)
         force = [0.0, 0.0, 0.0]

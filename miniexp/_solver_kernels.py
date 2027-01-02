@@ -6,6 +6,8 @@
 #   - engine/source/assembly/accele.F
 #   - engine/source/assembly/velocity.F
 #   - engine/source/assembly/displacement.F
+#   - engine/source/loads/general/grav/gravit.F
+#   - engine/source/loads/general/force.F90
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -53,6 +55,79 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         tid = wp.tid()
         nid = load_nodes[tid]
         wp.atomic_add(external, nid, wp.vec3d(load_forces[tid]) * wp.float64(scale))
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def add_gravity(
+        nodes: wp.array(dtype=wp.int32),
+        acceleration: wp.vec3d,
+        mass: wp.array(dtype=wp.float64),
+        external: wp.array(dtype=wp.vec3d),
+        status: wp.array(dtype=wp.int32),
+    ):
+        i = nodes[wp.tid()]
+        force = acceleration * mass[i]
+        for k in range(3):
+            if acceleration[k] != wp.float64(0.0) and mass[i] > wp.float64(0.0) and f_t(force[k]) == f_t(0.0):
+                wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+                return
+        wp.atomic_add(external, i, force)
+
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
+    def add_pressure(
+        faces: wp.array(dtype=wp.vec4i),
+        pressure: wp.float64,
+        x: wp.array(dtype=vec3_t),
+        drift_error: wp.array(dtype=vec3_t),
+        external: wp.array(dtype=wp.vec3d),
+        status: wp.array(dtype=wp.int32),
+    ):
+        face = faces[wp.tid()]
+        # Ordered diagonals give twice the current signed area vector. With
+        # n4=n3 the same expression is the oriented triangle cross product.
+        a = wp.vec3d(x[face[0]])
+        b = wp.vec3d(x[face[1]])
+        c = wp.vec3d(x[face[2]])
+        d = wp.vec3d(x[face[3]])
+        if drift_error:
+            # Both initial packing and compensated drift store rounded minus
+            # intended position. Recover the low bits before taking differences
+            # so common translation cannot flip a small face's normal.
+            a -= wp.vec3d(drift_error[face[0]])
+            b -= wp.vec3d(drift_error[face[1]])
+            c -= wp.vec3d(drift_error[face[2]])
+            d -= wp.vec3d(drift_error[face[3]])
+        normal = wp.cross(c - a, d - b)
+        triangle = face[2] == face[3]
+        scale = wp.max(wp.abs(normal))
+        if not wp.isfinite(normal) or scale == wp.float64(0.0):
+            wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+            return
+        if not triangle:
+            # A collapsed corner or fold invalidates a single face normal.
+            direction = normal / scale
+            projections = wp.vec4d(
+                wp.dot(direction, wp.cross(b - a, d - a)),
+                wp.dot(direction, wp.cross(c - b, a - b)),
+                wp.dot(direction, wp.cross(d - c, b - c)),
+                wp.dot(direction, wp.cross(a - d, c - d)),
+            )
+            if not wp.isfinite(projections) or wp.min(projections) <= wp.float64(0.0):
+                wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+                return
+        if not external:
+            # Final synchronization checks only the geometry after the last drift.
+            return
+        divisor = wp.float64(6.0) if triangle else wp.float64(8.0)
+        force = normal * pressure / divisor
+        for k in range(3):
+            if pressure != wp.float64(0.0) and normal[k] != wp.float64(0.0) and f_t(force[k]) == f_t(0.0):
+                wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
+                return
+        wp.atomic_add(external, face[0], force)
+        wp.atomic_add(external, face[1], force)
+        wp.atomic_add(external, face[2], force)
+        if not triangle:
+            wp.atomic_add(external, face[3], force)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def resolve_loads(
@@ -477,6 +552,8 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
     return {
         "zero_forces_and_dt": zero_forces_and_dt,
         "add_loads": add_loads,
+        "add_gravity": add_gravity,
+        "add_pressure": add_pressure,
         "resolve_loads": resolve_loads,
         "accumulate_load_work": accumulate_load_work,
         "limit_contact_dt": limit_contact_dt,

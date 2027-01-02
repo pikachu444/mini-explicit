@@ -397,9 +397,20 @@ def estimate_model_memory(
     load_entries = sum(group_sizes.values())
     # One vec3d resultant per node, shared by all active load groups.
     entry_bytes = 4 + 3 * fsize
-    nodal_load_bytes = 24 * n_nodes if load_entries else 0
-    load_bytes = load_entries * entry_bytes + nodal_load_bytes
+    gravity_count = sum(int(ld.node_indices.size) for ld in model.gravity_loads)
+    face_count = sum(len(ld.faces) for ld in model.pressure_loads)
+    distributed_bytes = 4 * gravity_count + 16 * face_count
+    nodal_load_bytes = 24 * n_nodes if load_entries or distributed_bytes else 0
+    load_bytes = load_entries * entry_bytes + nodal_load_bytes + distributed_bytes
     host_curve_bytes = 16 * sum(int(model.curves[cid].x.size) for cid in group_sizes if cid is not None)
+    # Each distributed load owns a working-time copy, even for shared IDs.
+    largest_curve = 0
+    for family in (model.gravity_loads, model.pressure_loads):
+        for ld in family:
+            if ld.curve_id is not None:
+                points = int(model.curves[ld.curve_id].x.size)
+                host_curve_bytes += 16 * points
+                largest_curve = max(largest_curve, points)
     # Index, previous target velocity, reaction, impulse and work.
     driven = sum(int(m.node_indices.size) for m in model.motions)
     load_bytes += (4 + 4 * 8) * driven
@@ -417,7 +428,18 @@ def estimate_model_memory(
         # Per-node field snapshot, external ID, reference, transfer and displacement staging.
         history_scratch = 1536 * history_nodes
     # The per-DOF bound coexists with one group's packed indices and vectors.
-    host_scratch = nodal_load_bytes + max(group_sizes.values(), default=0) * entry_bytes
+    host_scratch = (24 * n_nodes if load_entries else 0) + max(group_sizes.values(), default=0) * entry_bytes
+    if distributed_bytes:
+        # Validation and packing are sequential. Allow for scaled abscissae,
+        # differences, slopes and masks, or the largest face batch (indexed
+        # corner coordinates, keys, normals, corner vectors and cross scratch).
+        # Face validation gathers only its own nodes. The mesh-wide term
+        # covers the mass and boundary masks used while packing node groups.
+        largest_face_batch = max((len(ld.faces) for ld in model.pressure_loads), default=0)
+        largest_selection = max((ld.node_indices.size for ld in model.gravity_loads), default=0)
+        host_scratch = max(host_scratch, 8 * n_nodes + max(
+            48 * largest_curve, 640 * largest_face_batch, 16 * largest_selection,
+        ))
     if model.rigid_bodies:
         # Node ownership, mass readback/copy, packed arms and COM scratch,
         # principal-value checks, matrix inversion and body maps coexist.

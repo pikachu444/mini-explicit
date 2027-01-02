@@ -14,7 +14,7 @@
 
 Per-cycle sequence (OpenCourant RESOL):
   1. Zero nodal forces and reset dt_min_buf
-  2. Sum external concentrated loads in float64
+  2. Sum concentrated, gravity and follower pressure loads in float64
   3. Element internal forces, Courant dt_min, internal/hourglass energy increments, resolve nodal loads
   3a/b. Sync segment activity, assemble contact forces and limit the time step
   4. Read back scalar dt (and status flag) ONLY
@@ -107,6 +107,27 @@ class _LoadGroup:
     forces: wp.array
     curve: Optional[Curve]
     min_component: float
+
+
+@dataclass
+class _GravityGroup:
+    nodes: wp.array
+    acceleration: tuple[float, float, float]
+    curve: Optional[Curve]
+
+
+@dataclass
+class _PressureGroup:
+    faces: wp.array
+    pressure: float
+    curve: Optional[Curve]
+
+
+def _scaled_component(value: float, scale: float) -> float:
+    result = value * scale
+    if not math.isfinite(result) or (value != 0. and scale != 0. and result == 0.):
+        raise ValueError("Unrepresentable scaled gravity or pressure")
+    return result
 
 
 class OutputSink(Protocol):
@@ -397,14 +418,31 @@ class Solver(_ContactOrchestrator):
             if ld.node_indices.size:
                 groups.setdefault(ld.curve_id, []).append(ld)
         self._loads: List[_LoadGroup] = []
-        self._external_force = wp.empty(self.num_nodes, dtype=wp.vec3d, device=self.device) if groups else None
-        if groups:
+        self._gravity: list[_GravityGroup] = []
+        self._pressure: list[_PressureGroup] = []
+        self._external_force = None
+        if groups or model.gravity_loads or model.pressure_loads:
+            self._external_force = wp.empty(self.num_nodes, dtype=wp.vec3d, device=self.device)
             # Finish the mass check before allocating the larger packing buffers.
-            invalid_mass = (mass_check <= 0.0) & (bc_np != 7)
+            invalid_mass = (mass_check <= 0.0) & ((bc_np & 7) != 7)
             for ld in model.loads:
                 if np.any(invalid_mass[ld.node_indices]):
                     bad = ld.node_indices[invalid_mass[ld.node_indices]]
                     raise ValueError(f"Loaded node(s) have zero mass: {np.unique(bad)[:10].tolist()}")
+            for gravity in model.gravity_loads:
+                if np.any(invalid_mass[gravity.node_indices]):
+                    raise ValueError("Gravity requires positive mass at free nodes")
+                self._gravity.append(_GravityGroup(
+                    wp.array(gravity.node_indices, dtype=wp.int32, device=self.device),
+                    (float(gravity.ax), float(gravity.ay), float(gravity.az)), gravity.scaled_curve(model),
+                ))
+            for pressure in model.pressure_loads:
+                if np.any(invalid_mass[pressure.faces]):
+                    raise ValueError("Pressure requires positive mass at free nodes")
+                self._pressure.append(_PressureGroup(
+                    wp.array(pressure.faces, dtype=wp.vec4i, device=self.device),
+                    float(pressure.pressure), pressure.scaled_curve(model),
+                ))
             del invalid_mass
         # Atomic addition order is unspecified. Bound the absolute sum at
         # each loaded DOF, including duplicates and different time curves.
@@ -655,6 +693,27 @@ class Solver(_ContactOrchestrator):
                 device=self.device,
             )
 
+        # Evaluate at the kick clock, before contact prediction. Unlike the
+        # previous/current average in OpenCourant gravit.F, work here uses
+        # this same rounded resultant and the subsequent drift dt * v_new.
+        for gravity in self._gravity:
+            curve = gravity.curve
+            scale = 1. if curve is None else float(np.interp(t, curve.x, curve.y))
+            acceleration = wp.vec3d(*(_scaled_component(v, scale) for v in gravity.acceleration))
+            wp.launch(
+                self._kernels["add_gravity"], dim=len(gravity.nodes), device=self.device,
+                inputs=[gravity.nodes, acceleration, self.mass, self._external_force, self.status_buf],
+            )
+        for pressure in self._pressure:
+            curve = pressure.curve
+            scale = 1. if curve is None else float(np.interp(t, curve.x, curve.y))
+            value = _scaled_component(pressure.pressure, scale)
+            wp.launch(
+                self._kernels["add_pressure"], dim=len(pressure.faces), device=self.device,
+                inputs=[pressure.faces, wp.float64(value), self.x, self._drift_error,
+                        self._external_force, self.status_buf],
+            )
+
         # 3. Element block internal forces & Courant stable dt
         self._launch_internal_forces(dt_old, cfl)
         if self._external_force is not None:
@@ -728,7 +787,8 @@ class Solver(_ContactOrchestrator):
             if st == STATUS_TIED_NUMERICS:
                 raise RuntimeError(f"Invalid tied frame, unrepresentable offset or nonfinite tied state at cycle={cycle}")
             if st == STATUS_LOAD_NUMERICS:
-                raise RuntimeError(f"Nonfinite assembled force, loaded state or external work at cycle={cycle}")
+                raise RuntimeError(f"Nonfinite assembled force, invalid pressure face, load underflow, "
+                                   f"loaded state or external work at cycle={cycle}")
             raise_contact_error(st, cycle)
             if self.config.abort_on_inversion:
                 context = f"cycle={cycle}, t={t:.6e}, status={st}"
@@ -743,11 +803,11 @@ class Solver(_ContactOrchestrator):
 
     def run(self, output_sink: Optional[OutputSink] = None) -> RunResult:
         out = self.output
-        # The clock starts at zero but constraint impulses and sample buffers
-        # live for the lifetime of this device state. Never replay them.
-        if self._motion or self._recorder or self.rigid:
+        # Restarting the clock would replay load curves on a deformed mesh
+        # and reuse constraint impulses and sample buffers from an earlier run.
+        if self._motion or self._recorder or self.rigid or self._gravity or self._pressure:
             if self._started:
-                raise RuntimeError("Create a new Solver to repeat a motion or node history run")
+                raise RuntimeError("Create a new Solver to repeat this run")
             if out.t_end != self._validated_end:
                 raise ValueError("t_end changed after curve validation and memory planning")
             self._started = True
@@ -861,7 +921,7 @@ class Solver(_ContactOrchestrator):
                 self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12)
 
             # 4. Check deletion before reading the single final scalar dt.
-            if self.block_states or self.contact_states or self._loads or self._motion or self.rigid:
+            if self.block_states or self.contact_states or self._external_force is not None or self._motion or self.rigid:
                 st = self._check_status_or_raise(
                     cycle, t, dt_old, min(step_dt_cap, t_end - t), event=event, dt12=dt12,
                 )
@@ -1011,6 +1071,14 @@ class Solver(_ContactOrchestrator):
         # Final synchronization pass (M1-01 fix): evaluate element stress, state,
         # internal/hourglass energy, and inversion status for the final increment dt_old
         # at final (x, v), WITHOUT advancing coordinates or velocities again.
+        if cycle > 0 and status_code == STATUS_OK:
+            for pressure in self._pressure:
+                # No next kick will sample these faces. Keep the final applied
+                # resultant and work intact and reuse the pending status read.
+                wp.launch(
+                    self._kernels["add_pressure"], dim=len(pressure.faces), device=self.device,
+                    inputs=[pressure.faces, wp.float64(0.), self.x, self._drift_error, None, self.status_buf],
+                )
         if cycle > 0 and (self.block_states or self.contact_states) and status_code == STATUS_OK:
             wp.launch(
                 z_kern,
@@ -1035,7 +1103,7 @@ class Solver(_ContactOrchestrator):
             st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)
             if st != 0:
                 status_code = st
-        elif cycle > 0 and (self._loads or self._motion or self.rigid) and status_code == STATUS_OK:
+        elif cycle > 0 and (self._external_force is not None or self._motion or self.rigid) and status_code == STATUS_OK:
             # Point masses have no final internal-force pass to check the last drift.
             status_code = self._check_status_or_raise(cycle, t)
 

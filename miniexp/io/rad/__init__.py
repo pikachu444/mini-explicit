@@ -16,6 +16,7 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
 /PROP/SHELL or /PROP/TYPE1 (Ishell 1/24, Ish3n 1/2), /PROP/SOLID or
 /PROP/TYPE14 (Isolid 1 or 24, combined FB approximates HEPH), /FUNCT,
 /CLOAD (global X/Y/Z time function with unit Ascalex and flat final interval),
+/GRAV (global or /SKEW/FIX X/Y/Z), /PLOAD (follower pressure on /SURF/SEG),
 /IMPVEL and /IMPDISP (global translation), /TH/NODE (explicit D, V and
 constrained REAC components in global coordinates),
 /PROP/TYPE9 (SH_ORTH), /PROP/TYPE10 (SH_COMP), /PROP/TYPE11 (SH_SANDW),

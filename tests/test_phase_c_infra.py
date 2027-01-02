@@ -1066,6 +1066,7 @@ _CONTACT_FLAGS = {
 
 
 _MOTION_FLAGS = {"icoor", "ascale_x", "fscale_y", "skew_id"}
+_LOAD_FLAGS = {"ipinch", "itypfun", "ascalex", "fscaley"}
 
 
 def _check_format_neutral_ir(tree: ast.Module, path: Path = Path("model/contact.py")) -> None:
@@ -1082,10 +1083,11 @@ def _check_format_neutral_ir(tree: ast.Module, path: Path = Path("model/contact.
                 continue
             # Dispatch keys omit the leading slash and numeric ID/unit suffixes.
             key = candidate.strip().strip("/").lower()
-            if key in _CONTACT_FLAGS or key in _MOTION_FLAGS or key in {
+            if key in _CONTACT_FLAGS or key in _MOTION_FLAGS or key in _LOAD_FLAGS or key in {
                 "ispher", "ioptoff", "iexpams", "ifail", "surf_id", "grnd_id",
             } or re.fullmatch(
-                r"(?:(?:inter/)?type[0-9]+|line/edge|impvel|impdisp|th/node|rbody)(?:/[0-9]+)*", key
+                r"(?:(?:inter/)?type[0-9]+|line/edge|impvel|impdisp|th/node|rbody|"
+                r"grav|pload|skew/fix|surf/seg)(?:/[0-9]+)*", key
             ):
                 raise AssertionError(f"{path}:{node.lineno} Radioss flag {candidate}")
 
@@ -1096,6 +1098,9 @@ def _check_format_neutral_ir(tree: ast.Module, path: Path = Path("model/contact.
     "'/RBODY/42/0'", "'rbody/8/0/12'", "f'/RBODY/{number}/0'",
     "'/IMPDISP/9'", "'IMPVEL'", "'TH/NODE'", "getattr(m, 'Icoor')",
     "m.Ascale_x", "m.Fscale_y", "m.skew_ID",
+    "'/GRAV/12'", "'PLOAD'", "'skew/fix/1/0'", "f'/SURF/SEG/{number}'",
+    "m.Ipinch", "getattr(m, 'ITYPFUN')", "m.Ascalex", "getattr(m, 'Fscale' + 'y')",
+    "m.ipinch", "m.Itypfun", "getattr(m, 'ASCALEx')", "m.fScaleY",
 ])
 def test_motion_ir_rejects_reader_dispatch(expr: str) -> None:
     with pytest.raises(AssertionError, match="Radioss flag"):
@@ -1198,7 +1203,7 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
-        root / "model/motion.py", root / "model/history.py", root / "model/rigid.py",
+        root / "model/motion.py", root / "model/history.py", root / "model/rigid.py", root / "model/loads.py",
         root / "model/edge_contact.py", root / "model/shell_edges.py", root / "model/tied.py",
         root / "solver.py", root / "motion.py", root / "node_history.py",
         root / "rigid.py", root / "_rigid_kernels.py",
@@ -1698,6 +1703,7 @@ def test_warp_decorator_aliases(statement: str, decorator: str, expected: str) -
 
 # Keep host edits from invalidating the PTX cache, even for correctly configured kernels.
 _HOST_ONLY_MODULES = {
+    "miniexp/io/rad/distributed_loads.py",
     "miniexp/elements/hex8.py",
     "miniexp/elements/tet4.py",
     "miniexp/elements/shell4.py",
@@ -1892,7 +1898,7 @@ def test_unrelated_module_loader_is_not_warp() -> None:
 @pytest.mark.host
 @pytest.mark.parametrize("rel", [
     "miniexp/contact/penalty.py", "miniexp/contact/symmetric.py", "miniexp/contact/shell_contact.py",
-    "miniexp/contact/_shell_edges.py",
+    "miniexp/contact/_shell_edges.py", "miniexp/io/rad/distributed_loads.py",
 ])
 @pytest.mark.parametrize("assignment, decorator", [
     ("k = wp.kernel(enable_backward=False)", "k"),

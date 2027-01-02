@@ -28,6 +28,7 @@ from miniexp.model.entities import (
     _validate_node_indices,
 )
 from miniexp.model.history import EnergyHistory, EnergyRecord, NodeHistorySample
+from miniexp.model.loads import GravityLoad, PressureLoad
 from miniexp.model.motion import NodeHistoryRequest, PrescribedMotion
 from miniexp.model.materials import (
     CompositeFailure,
@@ -91,6 +92,7 @@ __all__ = [
     "ExtractedEdges",
     "FAILURE_STATE_COLS",
     "FailureModel",
+    "GravityLoad",
     "HillMaterial",
     "HillTabMaterial",
     "HyperelasticMaterial",
@@ -112,6 +114,7 @@ __all__ = [
     "PlasticStrainFailure",
     "PointMass",
     "PrescribedMotion",
+    "PressureLoad",
     "Property",
     "RigidBody",
     "RigidWall",

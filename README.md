@@ -39,7 +39,7 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe examples\run_solver.py examples\taylor_bar\taylor_bar_0000.rad examples\taylor_bar\taylor_bar_0001.rad --device auto --out examples\taylor_bar\output
 ```
 
-## 지원 범위 및 한계 (M0–M12a)
+## 지원 범위 및 한계
 
 - [엔지니어링 헌장](AGENTS.md) · [알려진 문제](docs/known_issues.md) · [이론 매뉴얼](docs/theory.md) · [아키텍처 가이드](docs/architecture.md) · [검증 매뉴얼](docs/verification.md) · [통합 HTML 매뉴얼](docs/manual.html)
 - **단위계 (`/BEGIN`, 상용 OpenRadioss/LS-DYNA 방식)**: 일관된 `(질량, 길이, 시간)` 단위계(`kg-m-s`, `Mg-mm-s`, `t-mm-s`, `g-mm-ms`, `kg-mm-ms` 등)를 변환 오차 없이 그대로 지원하며, `in_units != work_units`일 때 Starter 카드를 `miniexp/io/units.py`로 자동 환산합니다(Engine 카드는 `work_units` 기준). 모호하거나 미지원인 단위 토큰(`ton`, `KG` 등)은 `ValueError`로 명시 거부합니다.
@@ -77,6 +77,7 @@ $env:MINIEXP_PRECISION="float32"
   - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
 - **모듈형 `.rad` 리더 (`miniexp/io/rad/`)** — `cards.py`, `starter.py`, `properties.py`(솔리드·쉘·적층), `properties_1d.py`(트러스·보·스프링), `resolve.py`(전역 참조 해결), `unit_scale.py`(단위 환산), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `materials_shell.py`(Hill·복합재), `engine.py`로 분리했습니다. 엔진은 `/RUN`, `/ANIM/DT`, `/TFILE`, `/DT`(`Tmin=0`), `/PRINT`, `/END`만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
 - **커널/호스트 분리 (PTX 캐시 보호)** — `elements/`의 각 요소 핸들러와 `solver.py`는 호스트에서만 실행됩니다. Warp 함수와 커널은 `_bar1d_common.py` 등 공통 모듈과 `_*_kernels.py`에 두고, AST 테스트로 분리를 확인합니다.
+- **[중력과 압력](docs/m14.md)** — `/GRAV`는 전역축이나 `/SKEW/FIX`의 고정축을 따라 절점군에 가속도를 줍니다. `/PLOAD`는 `/SURF/SEG`에 지정한 삼각형·사각형의 현재 면적과 법선을 따릅니다. 절점 순서를 뒤집으면 압력의 방향도 바뀝니다. 두 하중 모두 강체벽과 함께 쓸 수 있으며 강체 `/RBODY`, 결합 구속, 요소 삭제와의 조합은 거부합니다.
 - **강체벽 (`/RWALL/PLANE`)**: 수직 충격 소산(`rwall_normal_work`), 마찰 소산(`rwall_friction_work`), 벽별 반력 충격량(`rwall_impulses`)을 `float64` `energy_buf`에 별도 기록합니다. 다중 비직교 강체벽이 동일 슬레이브 절점을 공유할 경우 순차 Gauss-Seidel 투영으로 순서 의존성이 있습니다.
 - **종료 상태 및 CLI**: `status_code`로 정상 완료(`0`), 반전/파손(`1`), `dt` 붕괴(`2`), `max_cycles` 조기 종료(`3`), 재료 비수렴(`4`, `STATUS_MATERIAL_NONCONVERGENCE`)을 구분하며 `examples/run_solver.py`는 미완료·실패 시 비영 종료코드를 반환합니다.
 
@@ -117,7 +118,7 @@ $env:MINIEXP_PRECISION="float32"
 
 1. **M12b** — `/RBODY` 강체 공구의 압입을 검증할 예정입니다.
 2. **M13 → M13.5** — 문제 규모별 CPU·CUDA 성능을 측정한 뒤 AMD Radeon 가속의 타당성을 검증합니다. Radeon 지원 여부는 아직 정해지지 않았습니다.
-3. **M14–M19** — 하중과 기존 기능 조합, 요소·재료·파손·조립체 및 실제 입력 덱의 검증 범위를 넓힙니다.
+3. **[M14](docs/m14.md)–M19** — 중력·압력과 하중 좌표계부터 기존 기능 조합, 요소·재료·파손·조립체 및 실제 입력 덱의 검증 범위를 넓힙니다.
 4. **M20** — 다른 기능의 개발을 마친 뒤 마지막으로 LS-DYNA `.k` 변환과 입력을 구현합니다.
 
 ### M9 절점-면 접촉

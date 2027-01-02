@@ -24,6 +24,7 @@ from miniexp.model.entities import (
     _as_checked_int32, _check_int32_id, _explicit_ids, _validate_node_indices,
 )
 from miniexp.model.material_base import Curve
+from miniexp.model.loads import GravityLoad, PressureLoad
 from miniexp.model.rigid import RigidBody, validate_rigid_bodies
 from miniexp.model.motion import NodeHistoryRequest, PrescribedMotion, validate_motion_requests
 from miniexp.model.materials import FailureModel, LAW_PLASTIC_STATE_COLS, Material, _validate_failure_state_cols
@@ -55,6 +56,8 @@ class Model:
         self.bcs: List[BoundaryCondition] = []
         self.initial_velocities: List[InitialVelocity] = []
         self.loads: List[ConcentratedLoad] = []
+        self.gravity_loads: List[GravityLoad] = []
+        self.pressure_loads: List[PressureLoad] = []
         self.motions: List[PrescribedMotion] = []
         self.node_histories: List[NodeHistoryRequest] = []
         self.rigid_bodies: List[RigidBody] = []
@@ -68,6 +71,28 @@ class Model:
         if not self._nodes:
             return np.zeros((0, 3), dtype=np.float64)
         return np.vstack(self._nodes)
+
+    def _gather_nodes(self, indices: np.ndarray) -> np.ndarray:
+        """Gather checked indices without materializing every coordinate before planning."""
+        if len(self._nodes) == 1:
+            return self._nodes[0][indices]
+        # Group by chunk in one sort. A mask per chunk would rescan every
+        # requested corner for every call to add_node().
+        flat = indices.ravel()
+        order = np.argsort(flat)
+        sorted_ids = flat[order].astype(np.intp, copy=False)
+        coords = np.empty((flat.size, 3), dtype=np.float64)
+        start = first = 0
+        for chunk in self._nodes:
+            if first == flat.size:
+                break
+            stop = start + len(chunk)
+            if sorted_ids[first] < stop:
+                last = int(np.searchsorted(sorted_ids, stop))
+                coords[order[first:last]] = chunk[sorted_ids[first:last] - start]
+                first = last
+            start = stop
+        return coords.reshape((*indices.shape, 3))
 
     @property
     def node_ids(self) -> np.ndarray:
@@ -204,6 +229,25 @@ class Model:
         """
         indices = _node_indices(node_indices, "ConcentratedLoad")
         self.loads.append(ConcentratedLoad(indices, float(fx), float(fy), float(fz), curve_id))
+
+    def add_gravity(
+        self, node_indices: Sequence[int] | np.ndarray,
+        ax: float = 0., ay: float = 0., az: float = 0.,
+        *, curve_id: int | None = None, time_scale: float = 1.,
+    ) -> None:
+        """Apply fixed global acceleration. time_scale multiplies curve times."""
+        self.gravity_loads.append(GravityLoad(node_indices, ax, ay, az, curve_id, time_scale))
+
+    def add_pressure(
+        self, faces: Sequence[Sequence[int]] | np.ndarray, pressure: float,
+        *, curve_id: int | None = None, time_scale: float = 1.,
+    ) -> None:
+        """Apply pressure along the current right-hand normal of ordered faces.
+
+        Use four zero-based indices per face, repeating the last index for a
+        triangle. time_scale multiplies curve times.
+        """
+        self.pressure_loads.append(PressureLoad(faces, pressure, curve_id, time_scale))
 
     def add_motion(
         self, node_indices: Sequence[int] | np.ndarray, axis: int, curve_id: int, *,
@@ -479,6 +523,18 @@ class Model:
             if n_state is not None:
                 _validate_failure_state_cols(mat.law_type, n_state, fm.fail_type)
             fm.validate()
+
+        if self.gravity_loads or self.pressure_loads:
+            if self.rigid_bodies or self.ties:
+                raise ValueError("Gravity and pressure do not support rigid bodies or ties")
+            if (self.failures or any(self._resolve_material_failure(m) is not None
+                                     for m in self.materials.values())
+                    or any(p.has_deletion_limits for p in self.properties.values())):
+                raise ValueError("Gravity and pressure do not support element deletion")
+            for gravity in self.gravity_loads:
+                gravity.validate(self)
+            for pressure in self.pressure_loads:
+                pressure.validate(self)
 
         validate_motion_requests(self)
         self.contact_interface_ids()

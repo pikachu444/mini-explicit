@@ -22,6 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
+import numpy as np
+
 from miniexp.io.units import UnitScale, resolve_unit_scale
 from miniexp.model import Model, Part, _check_int32_id
 
@@ -30,6 +32,9 @@ from .cards import (
     _parse_row_floats, _parse_row_ints, _parse_unit_triple, _row_ctx,
 )
 from .cload import _PendingLoad, _parse_cload
+from .distributed_loads import (
+    _PendingGravity, _PendingPressure, _parse_fixed_skew, _parse_grav, _parse_pload,
+)
 from .motion import _PendingHistory, _PendingMotion, _parse_motion, _parse_node_history
 from .rigid import _PendingRigidBody, _parse_rbody
 from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
@@ -76,6 +81,9 @@ class _RadState:
     failure_ctx: dict[int, str] = field(default_factory=dict)
     added_masses: dict[int, tuple[float, int, str]] = field(default_factory=dict)
     cloads: dict[int, _PendingLoad] = field(default_factory=dict)
+    skews: dict[int, np.ndarray] = field(default_factory=dict)
+    gravities: dict[int, _PendingGravity] = field(default_factory=dict)
+    pressures: dict[int, _PendingPressure] = field(default_factory=dict)
     motions: dict[int, _PendingMotion] = field(default_factory=dict)
     histories: dict[int, _PendingHistory] = field(default_factory=dict)
     rigid_bodies: dict[int, _PendingRigidBody] = field(default_factory=dict)
@@ -389,6 +397,9 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "PROP/SH_SANDW": _parse_prop_shell,
     "FUNCT": _parse_funct,
     "CLOAD": _parse_cload,
+    "SKEW/FIX": _parse_fixed_skew,
+    "GRAV": _parse_grav,
+    "PLOAD": _parse_pload,
     "IMPVEL": _parse_motion,
     "IMPDISP": _parse_motion,
     "TH/NODE": _parse_node_history,
