@@ -497,6 +497,12 @@ class SpringProperty(Property):
     def has_deletion_limits(self) -> bool:
         return self.delta_min != -self._default_limit or self.delta_max != self._default_limit
 
+    @property
+    def is_linear_tensile_attachment(self) -> bool:
+        """Undamped axial response with rupture enabled only in extension."""
+        return (self.force_curve is None and self.ileng == 0 and self.c == 0 and self.k > 0
+                and self.delta_min == -self._default_limit and 0 < self.delta_max < self._default_limit)
+
     def validate(self) -> None:
         if not all(0 < v < math.inf for v in (self.mass, self.a_scale, self.curve_x_unit)):
             raise ValueError("Spring mass, a_scale and curve_x_unit must be finite and > 0")

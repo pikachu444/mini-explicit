@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Sequence
 import numpy as np
 
 from miniexp.model._contact_compat import LEGACY_FORMULATIONS
+from miniexp.model._spring_exclusions import SpringLinks, resolve_spring_links
 from miniexp.model.entities import (
     ElementBlock, _as_checked_int32, _check_int32_id, _explicit_ids, _validate_node_indices,
 )
@@ -163,6 +164,10 @@ class PenaltyContact:
     with interpolated_gap_linear. The default 0 uses only surface contact.
     Symmetric contact always excludes tied pairs. The reference-gap law
     cannot coexist with tied contact.
+    spring_exclusion_ids lists explicit TYPE4 element IDs bridging two solid
+    TYPE25 skins. Each endpoint skips the faces touching its partner until
+    rupture. No other interface may load the same endpoint against its
+    partner's incident faces. This opt-in policy has no implicit deck setting.
     Stiffness bounds have units of force/length, gap bounds have units of length.
     """
 
@@ -194,6 +199,7 @@ class PenaltyContact:
     edge_contact: bool = False
     edge_mode: int = 0
     exclude_tied_pairs: bool | None = None
+    spring_exclusion_ids: Sequence[int] | None = None
 
     @property
     def requires_vertex_normals(self) -> bool:
@@ -213,6 +219,21 @@ class PenaltyContact:
 
     def _validate_options(self) -> None:
         _validate_contact_options(self)
+        if self.spring_exclusion_ids is not None:
+            values = self.spring_exclusion_ids
+            if np.ndim(values) != 1:
+                raise ValueError("spring_exclusion_ids must be an integer vector")
+            ids = _as_checked_int32(values, "spring_exclusion_ids")
+            if np.any(ids < 0):
+                raise ValueError("spring_exclusion_ids requires non-negative int32 IDs")
+            if not ids.size or len(np.unique(ids)) != len(ids):
+                raise ValueError("spring_exclusion_ids requires nonempty unique IDs")
+            self.spring_exclusion_ids = tuple(map(int, ids))
+            if (not self.symmetric or self.formulation != "interpolated_gap_linear"
+                    or self.secondary_surface is None or self.self_contact or self.friction_coeff
+                    or self.edge_mode or self.delete_segments_on_fail or self.stiffness_mode):
+                raise ValueError("Spring exclusions require frictionless two-surface TYPE25 "
+                                 "with stiffness_mode=0, no edge contact or segment deletion")
         if self.exclude_tied_pairs is not self.symmetric:
             raise ValueError("Only symmetric contact supports and requires exclude_tied_pairs=True")
         if self.penalty_law not in ("linear", "hyperbolic_gap"):
@@ -604,7 +625,8 @@ def _geometry(
                 volume[chunk] = _solid_volume(xyz)
                 if not np.all(np.isfinite(volume[chunk]) & (volume[chunk] > 0)):
                     raise ValueError("Contact surface requires positive signed solid volume")
-                if spec.segments is None:
+                check_winding = isinstance(contact, PenaltyContact) and contact.spring_exclusion_ids is not None
+                if spec.segments is None or check_winding:
                     # Compare centroids in local coordinates to avoid translation cancellation.
                     selected = rows[chunk]
                     size = 3 if block.elem_type == "tet4" else 4
@@ -615,6 +637,8 @@ def _geometry(
                     if not np.all(np.isfinite(orientation) & (orientation != 0)):
                         raise ValueError("Degenerate solid face has no outward normal")
                     flip = selected[orientation < 0]
+                    if spec.segments is not None and flip.size:
+                        raise ValueError("Spring exclusions require outward solid face winding on both surfaces")
                     conn[flip, :size] = conn[flip, :size][:, ::-1]
             # V/A is a local depth for swept bounds, never a solid contact gap.
             depth[rows] = volume / area[rows]
@@ -683,7 +707,7 @@ def secondary_geometry(
 
 def _validate_incidence(
     blocks: Sequence[ElementBlock], nodes: np.ndarray, num_nodes: int,
-    surface: ExtractedSurface | None, *, paired: bool, deletion: bool,
+    surface: ExtractedSurface | None, *, paired: bool, deletion: bool, links: SpringLinks | None = None,
 ) -> None:
     """Reject missing nodal producers even when the selected skin looks valid.
 
@@ -701,6 +725,8 @@ def _validate_incidence(
             continue
         incident = np.flatnonzero(selected[block.conn].any(axis=1))
         if not len(incident):
+            continue
+        if links is not None and b == links.block and np.isin(incident, links.local).all():
             continue
         if block.elem_type in ("shell4", "tri3"):
             if surface is None or not np.isin(
@@ -792,6 +818,7 @@ class ContactDirection:
     secondary: ExtractedSurface | None
     pair_exclusions: tuple[np.ndarray, np.ndarray] | None = None
     fully_excluded: bool = False
+    spring_owners: tuple[int, np.ndarray] | None = None
 
 
 def _tied_exclusions(
@@ -854,6 +881,51 @@ def contact_directions(
     return tuple(d.spec for d in resolve_contact_directions(model, spec, blocks, model.nodes))
 
 
+def _validate_spring_ownership(
+    model: Model, blocks: Sequence[ElementBlock], links: SpringLinks,
+    skins: tuple[ExtractedSurface, ExtractedSurface],
+) -> None:
+    """Keep each attachment under one contact law, also during preflight."""
+    ids = blocks[links.block].elem_ids[links.local]
+    claimed = np.zeros(len(ids), dtype=bool)
+    for other in model.contacts:
+        if other.edge_contact:
+            continue  # Shell edges cannot own a solid face.
+        if other.symmetric:
+            # Incidence validation already rejects unlisted incident springs.
+            if other.spring_exclusion_ids is not None:
+                overlap = np.isin(ids, other.spring_exclusion_ids)
+                if (claimed & overlap).any():
+                    raise ValueError("Duplicate spring exclusion across contact interfaces")
+                claimed |= overlap
+            continue
+        # A one-way interface has no spring incidence check. Match endpoints
+        # in either order, independent of facet winding or set selection.
+        attached = np.isin(links.endpoints, other.slave_nodes)
+        if attached.any():
+            partners = links.endpoints[:, ::-1][attached]
+            faces = _select_faces(blocks, other.surface, other)
+            if np.isin(faces[:, :4], partners).any():
+                raise ValueError("Additional contact overlaps a spring exclusion")
+            # A triangle can cover the opposite half of a managed quad yet
+            # omit the very corner that identifies the partner. Compare the
+            # remaining three vertices independently of cyclic order.
+            triangles = faces[faces[:, 3] < 0, :3]
+            if len(triangles):
+                for skin in skins:
+                    quads = skin.conn[skin.conn[:, 3] >= 0]
+                    attached_corner = np.isin(quads, partners)
+                    single = attached_corner.sum(axis=1) == 1
+                    opposite = quads[single][~attached_corner[single]].reshape(-1, 3)
+                    if not len(opposite):
+                        continue
+                    keys = np.sort(np.vstack((triangles, opposite)), axis=1)
+                    _, inverse = np.unique(keys, axis=0, return_inverse=True)
+                    requested, protected = np.split(inverse.ravel(), [len(triangles)])
+                    if np.isin(requested, protected).any():
+                        raise ValueError("Additional contact overlaps a spring exclusion")
+
+
 def resolve_contact_directions(
     model: Model, spec: PenaltyContact, blocks: Sequence[ElementBlock], coordinates: np.ndarray,
 ) -> tuple[ContactDirection, ...]:
@@ -871,14 +943,21 @@ def resolve_contact_directions(
         if len(spec.slave_nodes) and not np.array_equal(np.sort(spec.slave_nodes), nodes):
             raise ValueError("Explicit slave nodes disagree with the selected secondary surface")
         spec = replace(spec, slave_nodes=nodes)
+    links = None
+    if spec.spring_exclusion_ids is not None:
+        links = resolve_spring_links(model, blocks, spec.spring_exclusion_ids, main, secondary, coordinates)
+        _validate_spring_ownership(model, blocks, links, (main, secondary))
     _validate_incidence(blocks, spec.slave_nodes, model.num_nodes, secondary,
-                        paired=spec.stiffness_mode >= 2, deletion=spec.delete_segments_on_fail)
+                        paired=spec.stiffness_mode >= 2, deletion=spec.delete_segments_on_fail, links=links)
     if model.ties:
         if spec.exclude_tied_pairs is not True:
             raise ValueError("Symmetric contact with ties requires exclude_tied_pairs=True")
         mapping = model.build_tied_mapping()
 
     def filtered(direction: ContactDirection) -> ContactDirection:
+        if links is not None:
+            ptr, ids, owners = links.exclusions(direction.main, model.num_nodes)
+            return replace(direction, pair_exclusions=(ptr, ids), spring_owners=(links.block, owners))
         if not model.ties:
             return direction
         return _tied_exclusions(direction, blocks, model.num_nodes, mapping.secondary, mapping.main)
@@ -891,7 +970,7 @@ def resolve_contact_directions(
         raise ValueError("Symmetric contact requires disjoint sets, overlapping nodes are unsupported")
     _validate_incidence(blocks, main_nodes, model.num_nodes, main,
                         paired=spec.secondary_surface is not None and spec.stiffness_mode >= 2,
-                        deletion=spec.delete_segments_on_fail)
+                        deletion=spec.delete_segments_on_fail, links=links)
     if spec.secondary_surface is None:
         return (forward,)
     # Gap limits belong to traversal roles (i24sti3.F:262-265,731-766 and

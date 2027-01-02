@@ -253,6 +253,8 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
             total += 8 * (model.num_nodes + 1) + 4 * entries
             if direction.pair_exclusions is not None:
                 total += sum(a.nbytes for a in direction.pair_exclusions)
+            if direction.spring_owners is not None:
+                total += direction.spring_owners[1].nbytes  # activity aliases the element block
             if spec.edge_mode and np.any(data.half_thickness):
                 total += _shell_edge_bytes(data, fsize, history=unified and spec.friction_coeff > 0)
             if unified:

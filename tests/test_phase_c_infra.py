@@ -1117,8 +1117,8 @@ def _check_format_neutral_ir(tree: ast.Module, path: Path = Path("model/contact.
                 "ispher", "ioptoff", "iexpams", "ifail", "surf_id", "grnd_id",
             } or re.fullmatch(
                 r"(?:(?:inter/)?type[0-9]+|line/edge|impvel|impdisp|th/node|rbody|"
-                r"grav|pload|skew/fix|surf/seg)(?:/[0-9]+)*", key
-            ):
+                r"grav|pload|skew/fix|surf/seg|prop/(?:type0?4|spring)|spring/[0-9]+)(?:/[0-9]+)*", key
+            ) or candidate.strip().lower() == "/spring":
                 raise AssertionError(f"{path}:{node.lineno} Radioss flag {candidate}")
 
 
@@ -1151,6 +1151,15 @@ def test_contact_ir_keyword_mutations(keyword: str) -> None:
     for spelling in (keyword, f"/{keyword}", f"/{keyword.lower()}/17"):
         with pytest.raises(AssertionError, match="Radioss flag"):
             _check_format_neutral_ir(ast.parse(f"if spec.formulation == {spelling!r}: pass"))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("keyword", ["/PROP/TYPE4", "PROP/TYPE04/7", "/PROP/SPRING", "/SPRING/3", "/spring"])
+def test_spring_ir_rejects_reader_keys(keyword: str) -> None:
+    path = REPO_ROOT / "miniexp/model/_spring_exclusions.py"
+    with pytest.raises(AssertionError, match="Radioss flag"):
+        _check_format_neutral_ir(ast.parse(f"if block.elem_type == {keyword!r}: pass"), path)
+    _check_format_neutral_ir(ast.parse('if block.elem_type == "spring": pass'), path)
 
 
 @pytest.mark.host
@@ -1233,6 +1242,7 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
+        root / "model/_spring_exclusions.py",
         root / "model/motion.py", root / "model/history.py", root / "model/rigid.py", root / "model/loads.py",
         root / "model/edge_contact.py", root / "model/shell_edges.py", root / "model/tied.py",
         root / "solver.py", root / "motion.py", root / "node_history.py",
@@ -1312,14 +1322,15 @@ def test_formatted_concrete_class_name(source: str) -> None:
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("module", ["shell_edges.py", "_spring_exclusions.py"])
 @pytest.mark.parametrize("expr", [
     '"future_{}".format("ir_77")',
     '"future_{!s}".format("ir_77")',
     '"future_{0:s}".format("ir_77")',
     '"future_%s" % "ir_77"',
 ])
-def test_shell_edge_shared_layer_rejects_formatted_registry_id(expr: str) -> None:
-    path = REPO_ROOT / "miniexp/model/shell_edges.py"
+def test_contact_shared_layer_rejects_formatted_registry_id(module: str, expr: str) -> None:
+    path = REPO_ROOT / "miniexp/model" / module
     assert path in _shared_layer_paths()
     with pytest.raises(AssertionError, match="future_ir_77"):
         _check_concrete_references(ast.parse(f"lookup({expr})"), path, {"future_ir_77"})

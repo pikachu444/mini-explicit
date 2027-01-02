@@ -14,7 +14,7 @@ import numpy as np
 import warp as wp
 
 from miniexp.contact._surface_kernels import detach_slaves, refresh_shell_nodes, shell_vertex_normals
-from miniexp.contact._symmetric_kernels import get_symmetric_initial_kernel, get_symmetric_kernel
+from miniexp.contact._symmetric_kernels import get_symmetric_initial_kernel, get_symmetric_kernel, release_spring_pairs
 from miniexp.contact.surface import ContactFacets, ContactSurface, checked_contact_values
 from miniexp.model import ElementBlock, Model, PenaltyContact
 from miniexp.model.contact import (
@@ -102,6 +102,11 @@ class _Direction:
             ptr, ids = direction.pair_exclusions
             self.pair_ptr = wp.array(ptr, dtype=wp.int64, device=x.device)
             self.pair_ids = wp.array(ids, dtype=wp.int32, device=x.device)
+        self.spring_owners = None
+        if direction.spring_owners is not None:
+            block, owners = direction.spring_owners
+            self.spring_owners = wp.array(owners, dtype=wp.int32, device=x.device)
+            self.spring_active = block_states[block][1].active
         group = not spec.self_contact and spec.secondary_surface is None
         self.group_facets = None
         if group and other is not None:
@@ -248,6 +253,11 @@ class SymmetricContactHandler:
                 direction.surface.sync_owners()
         for direction, reverse in zip(self.directions, reversed(self.directions)):
             surf = direction.surface
+            if deleted and direction.spring_owners is not None:
+                # Refresh even outside the time window, before the post-deletion
+                # force pass and the subsequent swept stability bound.
+                wp.launch(release_spring_pairs, dim=len(direction.spring_owners), device=x.device,
+                          inputs=[direction.spring_owners, direction.spring_active, direction.pair_ids])
             if deleted and spec.delete_segments_on_fail:
                 direction.refresh(surf, secondary=False)
                 if spec.self_contact or spec.secondary_surface is not None:

@@ -26,6 +26,17 @@ _BATCH_SIZE = 16
 _Candidates = wp.types.vector(length=_BATCH_SIZE, dtype=wp.int32)
 
 
+@wp.kernel(enable_backward=False)
+def release_spring_pairs(
+    owners: wp.array(dtype=wp.int32), active: wp.array(dtype=wp.int32), faces: wp.array(dtype=wp.int32),
+):
+    # One spring per endpoint. Tombstone the whole sorted row on rupture.
+    # incident() only queries nonnegative facets, so no CSR rebuild is needed.
+    i = wp.tid()
+    if active[owners[i]] == 0:
+        faces[i] = -1
+
+
 @wp.func
 def _candidate_batch(bvh: wp.uint64, lo: wp.vec3f, hi: wp.vec3f, skip: int):
     # Warp 1.20.1 native/bvh.h:573-584 gives all CUDA queries in a
