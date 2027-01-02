@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from miniexp.model.contact import ContactSurfaceSpec, ExtractedSurface, PenaltyContact, extract_surface
 from miniexp.model.edge_contact import EdgeContact, ExtractedEdges, resolve_edges
+from miniexp.model.rigid import RigidBody
 from miniexp.model.core import Model
 from miniexp.model.tied import TiePenalty, TiedContact, TiedMapping, build_tied_mapping
 from miniexp.model.entities import (
@@ -112,6 +113,7 @@ __all__ = [
     "PointMass",
     "PrescribedMotion",
     "Property",
+    "RigidBody",
     "RigidWall",
     "ShellPly",
     "ShellProperty",

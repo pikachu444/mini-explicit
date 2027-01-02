@@ -1,5 +1,17 @@
 # Known Issues & Deferred Items
 
+## M12b · TYPE7 shared edges and vertices
+
+The [guided punch](m12b.md) supports one prescribed translation with
+the other five axes fixed. On a flat fixed surface, OpenCourant counts
+each incident segment at a shared projection. The directed TYPE7 kernel
+keeps a single owner. To reproduce, fix nodes 85–192 on the M12b slab,
+leave only node 3, 4 or 11 in group 5, and run each deck at CFL 0.1.
+The native-to-mini peak force ratios are 1.00003, 2.00006 and 4.00005.
+Local force equivalence on such boundaries remains unqualified.
+The [original free impact](../examples/m12_reference/README.md) retains
+its separate energy partition discrepancy.
+
 ## M12a · imposed translation and output clocks
 
 The [tension decks](m12.md) start from rest with a prescribed speed of
@@ -20,7 +32,7 @@ OpenCourant T01 REAC stores an impulse and can include the next kick.
 Compare impulses at aligned times or take differences over matching
 intervals before comparing mean forces.
 
-Only global translations are qualified. Motion and reaction requests
+In M12a only global translations are qualified. Motion and reaction requests
 reject ties, rigid walls, contact and material failure. Time windows,
 local frames, sensors, rotational motion and rigid tool motion remain
 outside this scope.

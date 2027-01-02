@@ -24,6 +24,7 @@ from miniexp.model.entities import (
     _as_checked_int32, _check_int32_id, _explicit_ids, _validate_node_indices,
 )
 from miniexp.model.material_base import Curve
+from miniexp.model.rigid import RigidBody, validate_rigid_bodies
 from miniexp.model.motion import NodeHistoryRequest, PrescribedMotion, validate_motion_requests
 from miniexp.model.materials import FailureModel, LAW_PLASTIC_STATE_COLS, Material, _validate_failure_state_cols
 
@@ -56,6 +57,7 @@ class Model:
         self.loads: List[ConcentratedLoad] = []
         self.motions: List[PrescribedMotion] = []
         self.node_histories: List[NodeHistoryRequest] = []
+        self.rigid_bodies: List[RigidBody] = []
         self.rigid_walls: List[RigidWall] = []
         self.contacts: List[PenaltyContact | EdgeContact] = []
         self.ties: List[TiedContact] = []
@@ -155,6 +157,10 @@ class Model:
             mesh.orientations = np.ascontiguousarray(orientations, dtype=np.float64)
             mesh.validate_orientations()
         self.element_meshes.append(mesh)
+
+    def add_rigid_body(self, body_id: int, reference: int, node_indices: Sequence[int] | np.ndarray) -> None:
+        """Bind mass-carrying nodes to a separate, massless center reference."""
+        self.rigid_bodies.append(RigidBody(body_id, reference, _node_indices(node_indices, "RigidBody")))
 
     def add_point_mass(self, node_indices: Sequence[int] | np.ndarray,
                        masses: float | Sequence[float] | np.ndarray) -> None:
@@ -320,6 +326,7 @@ class Model:
     def build_element_blocks(self) -> List[ElementBlock]:
         """Group element meshes by (elem_type, material_law_type, failure_type, block_group_key)."""
         groups: dict[tuple[str, str | None, str | None, Any], tuple[int, list[tuple[ElementMesh, Material | None]]]] = {}
+        rigid_nodes = {int(i) for body in self.rigid_bodies for i in body.node_indices}
         resolved: Dict[int, Optional[FailureModel]] = {}
         max_explicit_id = 0
         for mesh in self.element_meshes:
@@ -332,6 +339,12 @@ class Model:
                 continue
             formulation = prop.formulation_for(mesh.elem_type)
             group_key = prop.block_group_key(mesh.elem_type)
+            if rigid_nodes:
+                # Maintain the same element ownership and order for contact and output.
+                rigid = np.isin(mesh.conn[:, 0], list(rigid_nodes))
+                if rigid.any() and not rigid.all():
+                    raise ValueError("RigidBody requires separate rigid and deformable meshes")
+                group_key = (group_key, bool(rigid[0]))
             if mat is not None and mat.mat_id not in resolved:
                 resolved[mat.mat_id] = self._resolve_material_failure(mat)
             fail_obj = resolved[mat.mat_id] if mat is not None else None
@@ -472,6 +485,7 @@ class Model:
         for contact in self.contacts:
             contact.validate(self)
 
+        validate_rigid_bodies(self)
         seen_wids: set[int] = set()
         for rw in self.rigid_walls:
             if rw.wall_id in seen_wids:

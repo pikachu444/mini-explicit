@@ -22,7 +22,8 @@ constrained REAC components in global coordinates),
 /MAT/LAW32 (HILL), /MAT/LAW43 (HILL_TAB), /MAT/LAW25 (COMPSH, Tsai-Wu),
 /MAT/LAW1 or /MAT/ELAST, /MAT/LAW2 or /MAT/PLAS_JOHNS, /MAT/PLAS_ZERIL,
 /MAT/LAW36 or /MAT/PLAS_TAB (single curve), /MAT/LAW44 or /MAT/COWPER, /FAIL/JOHNSON,
-/GRNOD/NODE, /GRNOD/PART, /GRNOD/SURF, /ADMAS/0, /INIVEL, /INIVEL/TRA, /BCS, /RWALL/PLANE,
+/GRNOD/NODE, /GRNOD/PART, /GRNOD/SURF, /ADMAS/0, /RBODY (computed center and inertia),
+/INIVEL, /INIVEL/TRA, /BCS, /RWALL/PLANE,
 /SURF/PART (also /EXT and TYPE7-only /ALL), /SURF/SEG, /SURF/GRSHEL, /GRSHEL/SHEL,
 /INTER/TYPE2 (node group to /SURF/SEG, Spotflag 0 or 5 for zero-offset solids
 or shell4 pairs with optional normal offset inside an explicit search length,
@@ -126,6 +127,8 @@ def load_rad(
             ctx = motion.scale_ctx if exc.request_field == "curve" else motion.ctx
         elif exc.request_type == "boundary condition":
             ctx = st.bcs_raw[exc.index][-1]
+        elif exc.request_type == "rigid body":
+            ctx = list(st.rigid_bodies.values())[exc.index].ctx
         else:
             ctx = list(st.histories.values())[exc.index].ctx
         raise ValueError(f"{ctx}: {exc}") from exc

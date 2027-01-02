@@ -79,9 +79,12 @@ def _get_solver_kernels(prec: Precision) -> Dict[str, Any]:
         mass: wp.array(dtype=wp.float64),
         dt: f_t,
         energy_buf: wp.array(dtype=wp.float64),
-        status: wp.array(dtype=wp.int32),
+        status: wp.array(dtype=wp.int32), dependent: wp.array(dtype=wp.int32),
     ):
         nid = wp.tid()
+        if dependent and dependent[nid] != 0:
+            # The body restore kernel accounts for finite-rotation drifts.
+            return
         if not wp.isfinite(v[nid]) or not wp.isfinite(x[nid]):
             wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
             return

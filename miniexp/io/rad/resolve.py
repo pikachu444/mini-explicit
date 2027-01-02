@@ -265,7 +265,32 @@ def _resolve_starter(st: _RadState) -> Model:
     for mass, gid, ctx in st.added_masses.values():
         model.add_point_mass(required_nodes(gid, ctx), mass)
 
+    for body_id, body in st.rigid_bodies.items():
+        if body.reference_id not in nid_to_idx:
+            raise ValueError(f"{body.ctx}: undefined reference node {body.reference_id}")
+        gid = body.group_id
+        nodes = required_nodes(gid, body.ctx)
+        members = grnod_nodes.get(gid, grnod_parts.get(gid))
+        if members is None:
+            raise ValueError(f"{body.ctx}: expected /GRNOD/NODE or /GRNOD/PART for group ID={gid}")
+        if len(set(members)) != len(members):
+            raise ValueError(f"{body.ctx}: duplicate member of node group ID={gid}")
+        try:
+            model.add_rigid_body(body_id, nid_to_idx[body.reference_id], nodes)
+        except ValueError as exc:
+            raise ValueError(f"{body.ctx}: {exc}") from exc
+
+    rigid_refs = {body.reference_id for body in st.rigid_bodies.values()}
     for tr_code, rot_code, gid, ctx in st.bcs_raw:
+        # Normal group expansion removes repeated IDs before the model sees
+        # them. Preserve the same duplicate constraint check as the model API.
+        if rigid_refs and gid in grnod_nodes:
+            seen_refs: set[int] = set()
+            for nid in grnod_nodes[gid]:
+                if nid in seen_refs:
+                    raise ValueError(f"{ctx}: duplicate constraint on rigid reference {nid} in group ID={gid}")
+                if nid in rigid_refs:
+                    seen_refs.add(nid)
         nidx = required_nodes(gid, ctx)
         model.add_bc(
             nidx,

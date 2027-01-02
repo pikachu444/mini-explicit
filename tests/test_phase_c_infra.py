@@ -1080,16 +1080,20 @@ def _check_format_neutral_ir(tree: ast.Module, path: Path = Path("model/contact.
         for candidate in names:
             if not candidate:
                 continue
-            # Starter dispatch omits the leading slash and the optional card ID.
+            # Dispatch keys omit the leading slash and numeric ID/unit suffixes.
             key = candidate.strip().strip("/").lower()
-            if key in _CONTACT_FLAGS or key in _MOTION_FLAGS or re.fullmatch(
-                r"(?:(?:inter/)?type[0-9]+|line/edge|impvel|impdisp|th/node)(?:/[0-9]+)?", key
+            if key in _CONTACT_FLAGS or key in _MOTION_FLAGS or key in {
+                "ispher", "ioptoff", "iexpams", "ifail", "surf_id", "grnd_id",
+            } or re.fullmatch(
+                r"(?:(?:inter/)?type[0-9]+|line/edge|impvel|impdisp|th/node|rbody)(?:/[0-9]+)*", key
             ):
                 raise AssertionError(f"{path}:{node.lineno} Radioss flag {candidate}")
 
 
 @pytest.mark.host
 @pytest.mark.parametrize("expr", [
+    "'/RBODY/2'", "'RBODY'", "m.Ispher", "m.Ioptoff", "m.Iexpams", "m.Ifail",
+    "'/RBODY/42/0'", "'rbody/8/0/12'", "f'/RBODY/{number}/0'",
     "'/IMPDISP/9'", "'IMPVEL'", "'TH/NODE'", "getattr(m, 'Icoor')",
     "m.Ascale_x", "m.Fscale_y", "m.skew_ID",
 ])
@@ -1194,9 +1198,10 @@ def _shared_layer_paths() -> list[Path]:
         *sorted((root / "elements").rglob("*.py")),
         *sorted((root / "contact").rglob("*.py")),
         root / "model/core.py", root / "model/entities.py", root / "model/contact.py",
-        root / "model/motion.py", root / "model/history.py",
+        root / "model/motion.py", root / "model/history.py", root / "model/rigid.py",
         root / "model/edge_contact.py", root / "model/shell_edges.py", root / "model/tied.py",
         root / "solver.py", root / "motion.py", root / "node_history.py",
+        root / "rigid.py", root / "_rigid_kernels.py",
         root / "_solver_kernels.py", root / "_contact_orchestrator.py",
         root / "resources.py",
     ]
@@ -1303,6 +1308,7 @@ def test_phase_c_one_way_layering_and_warp_free_ir() -> None:
     layers = ("precision", "model", "materials", "elements", "contact", "resources", "solver", "io")
     rank = {name: i for i, name in enumerate(layers)}
     rank["motion"] = rank["node_history"] = rank["solver"]
+    rank["rigid"] = rank["_rigid_kernels"] = rank["solver"]
     rank["_solver_kernels"] = rank["solver"]
     rank["_contact_orchestrator"] = rank["solver"]
     modules = {
@@ -1709,6 +1715,7 @@ _HOST_ONLY_MODULES = {
     "miniexp/contact/shell_contact.py",
     "miniexp/contact/_shell_edges.py",
     "miniexp/solver.py",
+    "miniexp/rigid.py",
     "miniexp/_contact_orchestrator.py",
 }
 

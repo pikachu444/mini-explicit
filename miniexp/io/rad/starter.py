@@ -31,6 +31,7 @@ from .cards import (
 )
 from .cload import _PendingLoad, _parse_cload
 from .motion import _PendingHistory, _PendingMotion, _parse_motion, _parse_node_history
+from .rigid import _PendingRigidBody, _parse_rbody
 from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
 from .edge_contact import _PendingType11, _parse_line_edge, _parse_type11
 from .symmetric_contact import _PendingSymmetricContact, _parse_symmetric_contact
@@ -77,6 +78,7 @@ class _RadState:
     cloads: dict[int, _PendingLoad] = field(default_factory=dict)
     motions: dict[int, _PendingMotion] = field(default_factory=dict)
     histories: dict[int, _PendingHistory] = field(default_factory=dict)
+    rigid_bodies: dict[int, _PendingRigidBody] = field(default_factory=dict)
     bcs_raw: List[Tuple[str, str, int, str]] = field(default_factory=list)  # (tr, rot, gid, ctx)
     inivel_raw: List[Tuple[str, float, float, float, int, str]] = field(default_factory=list)
     rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int, str]] = field(
@@ -423,6 +425,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "INTER/TYPE24": _parse_symmetric_contact,
     "INTER/TYPE25": _parse_symmetric_contact,
     "ADMAS/0": _parse_admas_node,
+    "RBODY": _parse_rbody,
     "BCS": _parse_bcs,
     "INIVEL": _parse_inivel,
     "RWALL/PLANE": _parse_rwall_plane,

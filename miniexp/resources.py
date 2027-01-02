@@ -183,15 +183,16 @@ def _shell_edge_bytes(data: ExtractedSurface, fsize: int, *, history: bool) -> i
     return total
 
 
-def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> tuple[int, int]:
+def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> tuple[int, int, int]:
     """Resident contact storage, using CUDA's larger tree for either device."""
     from miniexp.model.contact import resolve_contact_directions
     from miniexp.model.shell_edges import combine_shells, unified_shells
 
+    host_packing = 0
     # Nodal stiffness, two force vectors, pre-kick velocity, shared by interfaces.
     # Stability sums and contact reactions stay double even for single-precision positions.
     total = model.num_nodes * (3 * fsize + 9 * 8) + fsize  # frozen sweep horizon
-    if model.rigid_walls:
+    if model.rigid_walls or model.rigid_bodies:
         total += model.num_nodes * 2 * 8  # wall projection displacement and speed bounds
     end = model.output.t_end if model.output else 0.0
     has_window = False
@@ -222,6 +223,12 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
 
     for direction, data, unified in surfaces():
         spec = direction.spec
+        if model.rigid_bodies:
+            # Compact node ID, moving-axis mask and packing limit for each
+            # side of a rigid interface, including unconstrained main nodes.
+            count = len(data.node_indices) + len(spec.slave_nodes)
+            total += count * 16
+            host_packing += 128 * count
         if not direction.fully_excluded:
             has_window |= 0 < spec.t_start < end or 0 < spec.t_stop < end
         n = len(data.conn)
@@ -278,7 +285,7 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
             total += len(spec.slave_nodes) * 4 * (8 + 3 * fsize)
     if has_window:
         total += model.num_nodes * 6 * 8  # split impulses at window boundaries
-    return total, scratch
+    return total, scratch, host_packing
 
 
 def _history_frames(model: Model, energy_log_every: int, *, capped_steps: bool = False) -> int:
@@ -344,7 +351,7 @@ def estimate_model_memory(
     estimator = block_bytes_estimator or _default_block_bytes
     element_bytes = sum(int(estimator(b, norm)) for b in blocks)
 
-    contact_bytes, tree_scratch = _penalty_bytes(model, blocks, fsize) if model.contacts else (0, 0)
+    contact_bytes, tree_scratch, host_packing = _penalty_bytes(model, blocks, fsize) if model.contacts else (0, 0, 0)
     mapping = model.build_tied_mapping() if model.ties else None
     history_slots = 0
     if mapping is not None and mapping.penalty_stiffness is not None:
@@ -366,6 +373,15 @@ def estimate_model_memory(
             contact_bytes += 8 * n_nodes + rows * (4 * 24 + 32)
             # Four node indices and one transported material normal per shell.
             contact_bytes += mapping.shell_cells.nbytes + len(mapping.shell_cells) * 3 * 8
+    if model.rigid_bodies:
+        bodies = len(model.rigid_bodies)
+        members = sum(b.node_indices.size for b in model.rigid_bodies)
+        # Condensed translation mass and dependent mask, member and body maps,
+        # reference arms, two IDs, mass, packing limit, ten vectors, three full tensors.
+        nodal_bytes += 12 * n_nodes + 32 * members + (8 + 16 + 10 * 24 + 3 * 72) * bodies + 4
+        if any(ld.node_indices.size for ld in model.loads):
+            nodal_bytes += bodies * 72  # orientation before the loaded drift
+        temp_init_bytes = max(temp_init_bytes, n_nodes * 3 * fsize)
     temp_init_bytes = max(temp_init_bytes, tree_scratch)
     for rw in model.rigid_walls:
         # RigidWallHandler packs each slave once to avoid concurrent writes.
@@ -402,6 +418,13 @@ def estimate_model_memory(
         history_scratch = 1536 * history_nodes
     # The per-DOF bound coexists with one group's packed indices and vectors.
     host_scratch = nodal_load_bytes + max(group_sizes.values(), default=0) * entry_bytes
+    if model.rigid_bodies:
+        # Node ownership, mass readback/copy, packed arms and COM scratch,
+        # principal-value checks, matrix inversion and body maps coexist.
+        host_scratch += 64 * n_nodes + 256 * members + 1024 * bodies + host_packing
+        # Two coordinate batches, Jacobian tensors and singular-value workspace.
+        hex_count = sum(len(b.conn) for b in blocks if b.elem_type == "hex8")
+        host_scratch += min(2048, hex_count) * 1024
 
     # Tiny scalar buffers (dt_min, energy_buf, ke_buf, mom_buf, status_buf)
     scalar_bytes = fsize + 7 * 8 + 8 + 24 + 16

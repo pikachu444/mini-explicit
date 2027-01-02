@@ -155,7 +155,7 @@ class _ContactOrchestrator:
             self._contact_kc = wp.zeros(self.num_nodes, dtype=wp.vec2d, device=self.device)
             self._contact_horizon = wp.zeros(1, dtype=self.prec.wp_float, device=self.device)
             self._wall_bounds = wp.zeros(
-                self.num_nodes if model.rigid_walls else 0, dtype=wp.vec2d, device=self.device,
+                self.num_nodes if model.rigid_walls or model.rigid_bodies else 0, dtype=wp.vec2d, device=self.device,
             )
             self.contact_normal_force = wp.zeros(self.num_nodes, dtype=wp.vec3d, device=self.device)
             self.contact_friction_force = wp.zeros_like(self.contact_normal_force)
@@ -235,6 +235,8 @@ class _ContactOrchestrator:
                             int(event is not None), self._prior_n, self._prior_t, self.contact_normal_force,
                             self.contact_friction_force, self.status_buf],
                 )
+                if self.rigid:
+                    self.rigid.bound_sweep(self._contact_v_start, self.a, self._wall_bounds)
                 if self.rwall_states:
                     self._wall_bounds.zero_()
                     for rw in self.rwall_states:

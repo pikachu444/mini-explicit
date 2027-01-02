@@ -104,7 +104,7 @@ def _check_nodes(nodes: np.ndarray, count: int) -> None:
 
 
 def _check_reaction_path(model: Model) -> None:
-    if model.ties or model.contacts or model.rigid_walls:
+    if model.ties or (model.contacts and not model.rigid_bodies) or model.rigid_walls:
         raise ValueError("motion and reaction output do not support ties, contacts or rigid walls")
     # A material can carry its own deletion criterion without a separate failure.
     if model.failures or any(model._resolve_material_failure(m) is not None for m in model.materials.values()):

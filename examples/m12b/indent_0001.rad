@@ -1,0 +1,11 @@
+# Copyright (C) 2026 mini-explicit contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+/RUN/indent/1
+  7.000000000000e-05
+/TFILE
+  1.000000000000e-09
+/ANIM/DT
+  0.000000000000e+00  5.000000000000e-06
+/DT
+  1.000000000000e-01  0.000000000000e+00
+/END

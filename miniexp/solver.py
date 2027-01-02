@@ -74,6 +74,8 @@ from miniexp.model import (
 from miniexp.model.history import (
     PENALTY_TIED_HISTORY_SLOTS, TIED_HISTORY_SLOTS, get_default_output_sink_factory, register_output_sink_factory,
 )
+from miniexp._rigid_kernels import STATUS_RIGID_NUMERICS
+from miniexp.rigid import RigidState
 from miniexp.motion import MotionState
 from miniexp.node_history import NodeRecorder
 from miniexp.precision import Precision, get_precision, select_device
@@ -228,6 +230,8 @@ class Solver(_ContactOrchestrator):
         self.has_rotational_dofs = bool(rotational_blocks)
         # A junction can rotate if any incident element supplies rotational DOFs.
         rotational_nodes = np.zeros(self.num_nodes, dtype=bool)
+        for body in model.rigid_bodies:
+            rotational_nodes[body.reference] = True
         for block in rotational_blocks:
             rotational_nodes[block.conn] = True
         if np.any(((bc_np & 56) != 0) & ~rotational_nodes):
@@ -331,6 +335,8 @@ class Solver(_ContactOrchestrator):
 
         # Initialize specialized element blocks with a single temporary float64 coordinate upload
         self.block_states: List[tuple[Any, Any]] = []
+        self._deformable_states: List[tuple[Any, Any]] = []
+        rigid_nodes = {int(i) for body in model.rigid_bodies for i in body.node_indices}
         if self.element_blocks:
             x0_f64_dev = wp.array(self._x0_host, dtype=wp.vec3d, device=self.device)
             for block, handler in zip(self.element_blocks, block_handlers):
@@ -344,6 +350,9 @@ class Solver(_ContactOrchestrator):
                     bstate, self.mass, self.node_elem_count, rot_mass_dev=self.rot_mass
                 )
                 self.block_states.append((handler, bstate))
+                # Rigid solids supply mass and contact geometry only.
+                if not rigid_nodes or block.conn[0, 0] not in rigid_nodes:
+                    self._deformable_states.append((handler, bstate))
             del x0_f64_dev
 
         # Check assembled mass once, including unloaded and constrained live nodes.
@@ -353,6 +362,20 @@ class Solver(_ContactOrchestrator):
         initial_count = self.node_elem_count.numpy() if self.block_states or model.contacts else None
         if self.block_states and np.any((initial_count > 0) & (mass_check <= 0.0)):
             raise ValueError("Live nodes must have strictly positive assembled mass")
+        self.rigid = None
+        if model.rigid_bodies:
+            # CPU Warp arrays expose a zero-copy view. Keep physical member
+            # masses and the massless reference intact in physical diagnostics.
+            mass_check = mass_check.copy()
+            self.rigid = RigidState(model, self._x0_host, mass_check, self.prec, self.device, self.element_blocks)
+            refs = [b.reference for b in model.rigid_bodies]
+            # The input location of a massless reference has no mechanical meaning.
+            self.x0 = wp.array(self._x0_host, dtype=vec3_t, device=self.device)
+            wp.copy(self.x, self.x0)
+            if self._drift_error is not None and self.prec.name == "float32":
+                error = self._drift_error.numpy()
+                error[refs] = self._x0_host[refs].astype(np_f).astype(np.float64) - self._x0_host[refs]
+                wp.copy(self._drift_error, wp.array(error, dtype=vec3_t, device=self.device))
         for motion in model.motions:
             if np.any(mass_check[motion.node_indices] <= 0.0):
                 raise ValueError("Prescribed motion requires positive nodal mass")
@@ -447,6 +470,10 @@ class Solver(_ContactOrchestrator):
             self.tied = TiedState(mapping, mass_check, self.prec, self.device, self._x0_host, rot_check)
         self.effective_mass = self.tied.effective_mass if self.tied else self.mass
         self.effective_rot_mass = self.tied.effective_rot_mass if self.tied and mapping.rotational else self.rot_mass
+        if self.rigid:
+            self.effective_mass = self.rigid.effective_mass
+            self.rigid.restore(self.x, self.v, self.a, self._drift_error, self.bc_mask, 0., 0., self.status_buf)
+            self._check_status_or_raise(0, 0.)
         if self.tied:
             self.tied.restore(self.x, self.v, self.a, 0., self.status_buf, self.omega, self.alpha)
             self._check_status_or_raise(0, 0.)
@@ -505,6 +532,9 @@ class Solver(_ContactOrchestrator):
 
     def compute_effective_linear_momentum(self) -> np.ndarray:
         """Momentum of the independent system without offset chord velocities."""
+        if self.rigid:
+            # The translation mass at the reference is an integration weight.
+            return self.compute_linear_momentum()
         return self._linear_momentum(self.effective_mass)
 
     def _linear_momentum(self, mass: wp.array) -> np.ndarray:
@@ -571,6 +601,16 @@ class Solver(_ContactOrchestrator):
             merged[k] = np.concatenate(chunks, axis=0)
         return merged
 
+    def _angular_velocity_snapshot(self) -> Optional[np.ndarray]:
+        """Use body spin on independent references alongside element rotations."""
+        if self.omega is None and self.rigid is None:
+            return None
+        result = (np.zeros((self.num_nodes, 3)) if self.omega is None
+                  else np.array(self.omega.numpy(), dtype=np.float64, copy=True))
+        if self.rigid:
+            result[self.rigid.references] = self.rigid.omega.numpy()
+        return result
+
     def _write_vtk_snapshot(self, sink: OutputSink, frame_idx: int, time: float) -> None:
         pts = np.array(self.x.numpy(), dtype=np.float64, copy=True)
         vel = np.array(self.v.numpy(), dtype=np.float64, copy=True)
@@ -581,12 +621,15 @@ class Solver(_ContactOrchestrator):
         ]
         cell_fields = self._collect_cell_fields()
 
+        point_data = {"displacement": disp, "velocity": vel}
+        if self.rigid:
+            point_data["angular_velocity"] = self._angular_velocity_snapshot()
         sink.write_frame(
             step_index=frame_idx,
             time=time,
             points=pts,
             cell_blocks=cell_blocks,
-            point_data={"displacement": disp, "velocity": vel},
+            point_data=point_data,
             cell_data=cell_fields if cell_fields else None,
         )
 
@@ -627,7 +670,7 @@ class Solver(_ContactOrchestrator):
                                     cfl, self.dt_min_buf, self.status_buf, self.mass)
 
     def _launch_internal_forces(self, dt_old: float, cfl: float) -> None:
-        for handler, bstate in self.block_states:
+        for handler, bstate in self._deformable_states:
             handler.launch_internal_forces(
                 bstate, self.x, self.v, self.f, dt_old, self.dt_min_buf,
                 self.energy_buf, self.status_buf, cfl,
@@ -677,6 +720,11 @@ class Solver(_ContactOrchestrator):
         st = int(st_arr[0])
         if st != STATUS_OK:
             self.last_status_code = st
+            if st == STATUS_RIGID_NUMERICS:
+                raise RuntimeError(
+                    f"Invalid rigid state, lost geometry or contact gap precision, "
+                    f"unconverged rotation or spin step above one radian at cycle={cycle}"
+                )
             if st == STATUS_TIED_NUMERICS:
                 raise RuntimeError(f"Invalid tied frame, unrepresentable offset or nonfinite tied state at cycle={cycle}")
             if st == STATUS_LOAD_NUMERICS:
@@ -697,7 +745,7 @@ class Solver(_ContactOrchestrator):
         out = self.output
         # The clock starts at zero but constraint impulses and sample buffers
         # live for the lifetime of this device state. Never replay them.
-        if self._motion or self._recorder:
+        if self._motion or self._recorder or self.rigid:
             if self._started:
                 raise RuntimeError("Create a new Solver to repeat a motion or node history run")
             if out.t_end != self._validated_end:
@@ -813,7 +861,7 @@ class Solver(_ContactOrchestrator):
                 self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12)
 
             # 4. Check deletion before reading the single final scalar dt.
-            if self.block_states or self.contact_states or self._loads or self._motion:
+            if self.block_states or self.contact_states or self._loads or self._motion or self.rigid:
                 st = self._check_status_or_raise(
                     cycle, t, dt_old, min(step_dt_cap, t_end - t), event=event, dt12=dt12,
                 )
@@ -880,6 +928,9 @@ class Solver(_ContactOrchestrator):
             if event is not None:
                 self._assemble_window_kick(dt_old, dt)
 
+            if self.rigid:
+                self.rigid.transfer(self.f, self.x, self.contact_normal_force if self.contact_states else None,
+                                    self.status_buf)
             if recorder:
                 recorder.before_kick(self.f, float(device_half))
 
@@ -902,7 +953,7 @@ class Solver(_ContactOrchestrator):
             self._apply_rigid_walls(dt_half, dt)
 
             if self._motion:
-                self._motion.apply(t, dt, dt_half, self.v, self.a, self.f, self.mass,
+                self._motion.apply(t, dt, dt_half, self.v, self.a, self.f, self.effective_mass,
                                    self.energy_buf, self.status_buf)
 
             # 7. Leapfrog integration
@@ -910,7 +961,8 @@ class Solver(_ContactOrchestrator):
                 lf_kern,
                 dim=self.num_nodes,
                 inputs=[self.a, self.v, self.x, self.bc_mask, f_t(dt_half), f_t(dt),
-                        self.tied.dependent if self.tied else None, self._drift_error],
+                        self.tied.dependent if self.tied else self.rigid.dependent if self.rigid else None,
+                        self._drift_error],
                 device=self.device,
             )
             if self.has_rotational_dofs:
@@ -927,6 +979,10 @@ class Solver(_ContactOrchestrator):
                 # from the independent state after acceleration and BCs.
                 self.tied.restore(self.x, self.v, self.a, float(device_dt), self.status_buf, self.omega, self.alpha)
 
+            if self.rigid:
+                self.rigid.restore(self.x, self.v, self.a, self._drift_error, self.bc_mask,
+                                   float(device_half), float(device_dt), self.status_buf,
+                                   self._external_force, self.energy_buf)
             if self._motion:
                 self._motion.check_drift(self.x, self.status_buf)
 
@@ -935,7 +991,8 @@ class Solver(_ContactOrchestrator):
                 wp.launch(
                     lw_kern,
                     dim=self.num_nodes,
-                    inputs=[self._external_force, self.v, self.x, self.mass, f_t(dt), self.energy_buf, self.status_buf],
+                    inputs=[self._external_force, self.v, self.x, self.rigid.effective_mass if self.rigid else self.mass,
+                            f_t(dt), self.energy_buf, self.status_buf, self.rigid.dependent if self.rigid else None],
                     device=self.device,
                 )
 
@@ -978,7 +1035,7 @@ class Solver(_ContactOrchestrator):
             st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)
             if st != 0:
                 status_code = st
-        elif cycle > 0 and (self._loads or self._motion) and status_code == STATUS_OK:
+        elif cycle > 0 and (self._loads or self._motion or self.rigid) and status_code == STATUS_OK:
             # Point masses have no final internal-force pass to check the last drift.
             status_code = self._check_status_or_raise(cycle, t)
 
@@ -1042,8 +1099,5 @@ class Solver(_ContactOrchestrator):
             cell_blocks=cell_blocks,
             cell_fields=cell_fields,
             rwall_impulses=rwall_impulses,
-            omega=(
-                np.array(self.omega.numpy(), dtype=np.float64, copy=True)
-                if self.omega is not None else None
-            ),
+            omega=self._angular_velocity_snapshot(),
         )
