@@ -1,5 +1,38 @@
 # Known Issues & Deferred Items
 
+## M12c · TYPE7 crossing and indentation (physical BLOCK, deferred)
+
+Run `.venv\Scripts\python.exe -m pytest tests/test_m12c_flat.py -k "unequal and owner" -v -s`.
+The test measures the observed work. With automatic stiffness on a 5+15 mm
+flat split, the undamped closed path in [M12c](m12c.md) gains 3.813792 J
+instead of zero. Reversing the traversal reverses the sign. Summing facets
+gives twice the single-plane force at a shared edge and four times at a vertex.
+This affects directed, frictionless TYPE7 with automatic stiffness. A path
+crossing unequal coplanar facets can gain or lose energy. Net indentation
+work and dissipation on the deformable slab remain unqualified.
+
+Three investigations are complete. The user authorized carrying these
+issues forward and proceeding to M13. Physical acceptance remains BLOCK.
+
+1. Compare single ownership and summation on fixed patches and the original
+   stroke. At CFL 0.05 summation changes net work by only +0.000084 J
+   out of a 0.614182 J discrepancy.
+2. Align impulse and velocity clocks and compare quad projections. The
+   centered gap is 0.612675 J. An experimental triangle fan and corrected
+   load distribution still leave 0.586453 J on the centered clock.
+3. Replay identical slab loads and vary spacing, alignment and time step.
+   The same-load gap is 0.428833 J. The remaining 0.183842 J lacks a causal
+   explanation. At 5 ns the three meshes give 1.585982, 0.703441 and
+   0.295845 J as automatic stiffness changes.
+
+Run `.venv\Scripts\python.exe -m pytest -v -s tests/ -k m12c -m "not nightly"`
+with OpenCourant available. The fan force variant was a separate diagnostic.
+Reopen when the surface potential, load transfer or element stabilization
+changes. Require conserved crossing work and single-plane force on both
+devices and precisions, distinct real corners, demonstrated spatial and
+temporal convergence, and unexplained work within 0.03 J without systematic
+bias. Retain all [original gates and protected decks](m12c.md).
+
 ## M12b · TYPE7 shared edges and vertices
 
 The [guided punch](m12b.md) supports one prescribed translation with
