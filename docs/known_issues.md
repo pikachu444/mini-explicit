@@ -1,5 +1,15 @@
 # Known Issues & Deferred Items
 
+## M13.5 · Windows Radeon qualification deferred to M19
+
+Run `Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion`,
+`vulkaninfo --summary` and `.venv\Scripts\python.exe -c "import warp as wp; wp.init(); print(wp.get_devices())"`.
+The Windows host had no Radeon device. The Warp compatibility check and
+the reduced Vulkan probes on the RTX 3060 Laptop left Radeon accuracy,
+dynamic contact and peak device memory unverified. Keep Warp CPU and NVIDIA
+CUDA as the supported paths. On target hardware, follow the [M13.5 tests
+and adoption criteria](m13_5.md) before claiming Radeon support.
+
 ## M12c · TYPE7 crossing and indentation (physical BLOCK, deferred)
 
 Run `.venv\Scripts\python.exe -m pytest tests/test_m12c_flat.py -k "unequal and owner" -v -s`.
