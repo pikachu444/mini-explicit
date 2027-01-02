@@ -33,7 +33,7 @@ import numpy as np
 import warp as wp
 
 from miniexp.materials._hill import make_hill_spec, pack_elastic
-from miniexp.materials.base import MaterialLawSpec
+from miniexp.materials.base import MaterialLawSpec, plane_stress_membrane_speed
 from miniexp.model import HillTabMaterial
 from miniexp.precision import Precision
 
@@ -139,4 +139,6 @@ def make_law43_spec(prec: Precision) -> MaterialLawSpec:
             knot = k1
         return y0 + frac * (y1 - y0), h0 + frac * (h1 - h0), knot
 
-    return make_hill_spec(prec, "law43_hill_tab", Law43Params, pack, flow, pack_block)
+    # engine/source/materials/mat/mat043/sigeps43c.F:176 sets SSP before Dm.
+    return make_hill_spec(prec, "law43_hill_tab", Law43Params, pack, flow, pack_block,
+                          membrane_speed=plane_stress_membrane_speed)

@@ -148,8 +148,8 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
             lines[1], [_I] * 4 + [("blank", 20), _F], ctx=ctx,
         )
         ipinch = 0
-        if ishell == 24:
-            raise ValueError(f"Unsupported QEPH Ishell=24 for oriented shells in {ctx}")
+        if ishell == 24 and kind not in ("TYPE9", "SH_ORTH"):
+            raise ValueError(f"Unsupported QEPH Ishell=24 for layered shells in {ctx}")
     else:
         ishell, ismstr, ish3, idrill, ipinch, p_thick_fail = _parse_mixed_row(
             lines[1], [_I] * 5 + [_BLANK, _F], ctx=ctx,
@@ -173,10 +173,13 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     if (dm and not (oriented and dm == 0.05)) or dn < 0.0 or (dn and eff_ishell != 24):
         raise ValueError(f"Unsupported shell damping Dm={dm}, Dn={dn} in {ctx}")
     if eff_ishell == 24:
-        # starter/source/properties/shell/hm_read_prop01.F:303-312 stores
+        # starter/source/properties/shell/hm_read_prop01.F:303-312 and
+        # starter/source/properties/shell/hm_read_prop09.F:381-389 store
         # GEO(171)=23. After printing the input Dm, the group initializer
         # (starter/source/elements/shell/coque/set_elgroup_param.F:73-116)
-        # sets independent membrane viscosity for this TYPE1 section.
+        # sets independent membrane viscosity for TYPE1 and TYPE9.
+        if dm:
+            raise ValueError(f"Unsupported explicit QEPH Dm={dm} in {ctx}")
         dm = 0.015
         # HM_READ_PROP01 moves Dn into GEO(13), read as AMU by CNCOEF3.
         if any(h not in (0.0, 0.01) for h in (hm, hf, hr)):
@@ -222,13 +225,13 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
             UserWarning,
             stacklevel=2,
         )
+    # Keep raw options until the material on the part has been resolved.
+    st.shell_flags[prop_id] = (int(ithick), int(iplas))
     if oriented:
-        # LAW32 interprets these defaults differently. Retain the raw values
-        # until the material on the part has been resolved.
-        st.oriented_flags[prop_id] = (int(ithick), int(iplas))
         if ithick == 2:  # Explicitly constant thickness.
             ithick = 0
-    for key, value in (("Ithick", ithick), ("Ipos", ipos)):
+    variable_thickness = not oriented and ithick == 1
+    for key, value in (("Ithick", 0 if variable_thickness else ithick), ("Ipos", ipos)):
         if value:
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
     eff_ashear = (5.0 / 6.0) if ashear == 0.0 else float(ashear)
@@ -248,5 +251,5 @@ def _parse_prop_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         ish3n=int(ish3 or 2), iplas=int(iplas or 1), ashear=eff_ashear,
         hm=float(hm or 0.01), hf=float(hf or 0.01), hr=float(hr or 0.01),
         oriented=oriented, reference=reference, phi_ref=phi_ref, plies=plies, dm=dm,
-        type1_integration=not oriented,
+        type1_integration=not oriented, variable_thickness=variable_thickness,
     ))

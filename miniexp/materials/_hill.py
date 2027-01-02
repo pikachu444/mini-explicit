@@ -110,7 +110,8 @@ def _boundary(lo: wp.float64, hi: wp.float64, z: wp.vec3d, w: wp.vec3d,
 
 
 def make_hill_spec(prec: Precision, name: str, Params: Any, pack: Any,
-                   flow: Any, pack_block: Any = None) -> MaterialLawSpec:
+                   flow: Any, pack_block: Any = None, *, membrane_speed: Any = None,
+                   elastic_stabilization: bool = False) -> MaterialLawSpec:
     """Flow returns the stress, tangent and next strain knot (-1 if none)."""
     f_t, m_t = prec.wp_float, prec.wp_mat33
     tabulated = pack_block is not None
@@ -287,8 +288,14 @@ def make_hill_spec(prec: Precision, name: str, Params: Any, pack: Any,
         y, h, k = flow(wp.float64(state[ip, 0]), wp.float64(state[ip, 2]), p, data, meta)
         return f_t(h)
 
+    @wp.func
+    def qeph_poisson(p: Params) -> f_t:
+        return p.nu
+
     return MaterialLawSpec(
         law_type=name, n_state=3, n_plastic_state=3, is_plane_stress=True,
+        qeph_poisson=qeph_poisson, qeph_elastic_stabilization=elastic_stabilization,
+        membrane_speed=membrane_speed,
         param_struct=Params, pack_params=pack, pack_block_params=pack_block,
         update_stress=update_stress, sound_speed=sound_speed, tangent_shear=tangent_shear,
         yield_stress=yield_stress, hardening_modulus=hardening_modulus,

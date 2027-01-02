@@ -20,7 +20,8 @@ import numpy as np
 
 from miniexp.model import (
     CompositeShellMaterial, HillMaterial, HillTabMaterial, JohnsonCookFailure,
-    Model, ShellProperty, SolidProperty, ZerilliArmstrongMaterial, extract_surface,
+    HyperelasticMaterial, Model, ShellProperty, SolidProperty, ViscoelasticMaterial,
+    ZerilliArmstrongMaterial, extract_surface,
 )
 from .cards import _parse_id_list_lines
 from .cload import _prepare_cloads
@@ -112,14 +113,20 @@ def _resolve_starter(st: _RadState) -> Model:
                 raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Ish3n={prop.ish3n} for /SH3N/{pid}")
             mid = model.parts[pid].material_id
             mat = model.materials.get(mid)
+            if mid in seen_visc:
+                raise ValueError(f"/VISC/PRONY is unsupported on /{keyword}/{pid}")
+            if isinstance(mat, (ViscoelasticMaterial, HyperelasticMaterial)) and st.shell_flags[prop_id][1] != 1:
+                raise ValueError(f"{mat.law_type} requires explicit Iplas=1 on property {prop_id}")
             # starter/source/materials/mat/init_mat_keyword.F:239.
             if isinstance(mat, (HillMaterial, HillTabMaterial)) and not prop.oriented:
                 raise ValueError(f"Hill material {mid} requires /PROP/TYPE9 or TYPE10")
             # starter/source/elements/shell/coque/cgrtails.F:826-840 and
             # starter/source/elements/sh3n/coque3n/c3grtails.F:783-795.
             # LAW32 defaults to evolving thickness and radial projection.
-            if isinstance(mat, HillMaterial) and st.oriented_flags[prop_id] != (2, 1):
+            if isinstance(mat, HillMaterial) and st.shell_flags[prop_id] != (2, 1):
                 raise ValueError(f"LAW32 requires constant Ithick=2 and iterative Iplas=1 on property {prop_id}")
+            if isinstance(mat, HillTabMaterial) and prop.ishell == 24 and st.shell_flags[prop_id] != (0, 1):
+                raise ValueError(f"LAW43 QEPH requires Ithick=0 and Iplas=1 on property {prop_id}")
             # engine/source/materials/mat_share/mulawc.F90:1198-1234
             # dispatches TYPE9 to a separate non-layered LAW25 formulation.
             if isinstance(mat, CompositeShellMaterial):

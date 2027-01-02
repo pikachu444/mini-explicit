@@ -177,6 +177,8 @@ def _apply_unit_scale(st: _RadState) -> None:
         elif isinstance(mat, (TabulatedPlasticMaterial, HillTabMaterial)):
             mat.E *= f_sig
             mat.curves = [(r * f_rate, x, y * f_sig) for r, x, y in mat.curves]
+            if isinstance(mat, TabulatedPlasticMaterial):
+                mat.rate_cutoff = _scaled_contact(mat.rate_cutoff, f_rate, "LAW36 F_cut", mat.name)
         elif isinstance(mat, TabulatedFoamMaterial):
             mat.E0 *= f_sig
             mat.E_max *= f_sig
@@ -187,16 +189,20 @@ def _apply_unit_scale(st: _RadState) -> None:
                 ux, uy = mat.unload_curve
                 mat.unload_curve = (ux, uy * f_sig)
         elif isinstance(mat, HyperelasticMaterial):
-            mat.ogden_terms = [(mu * f_sig, al) for mu, al in mat.ogden_terms]
-            if mat.sigma_cut > 0.0:
-                mat.sigma_cut *= f_sig
+            mat.ogden_terms = [(_scaled_contact(mu, f_sig, "LAW42 mu", mat.name), al)
+                               for mu, al in mat.ogden_terms]
+            mat.sigma_cut = _scaled_contact(mat.sigma_cut, f_sig, "LAW42 sigma_cut", mat.name)
             if mat.bulk_modulus is not None:
-                mat.bulk_modulus *= f_sig
+                mat.bulk_modulus = _scaled_contact(mat.bulk_modulus, f_sig, "LAW42 K", mat.name)
         elif isinstance(mat, ViscoelasticMaterial):
-            mat.K_inf *= f_sig
-            mat.G_inf *= f_sig
-            mat.prony_shear = [(g * f_sig, b * f_rate) for g, b in mat.prony_shear]
-            mat.prony_bulk = [(k * f_sig, b * f_rate) for k, b in mat.prony_bulk]
+            mat.K_inf = _scaled_contact(mat.K_inf, f_sig, "LAW34 K_inf", mat.name)
+            mat.G_inf = _scaled_contact(mat.G_inf, f_sig, "LAW34 G_inf", mat.name)
+            mat.prony_shear = [(_scaled_contact(g, f_sig, "Prony G", mat.name),
+                                _scaled_contact(b, f_rate, "Prony beta", mat.name))
+                               for g, b in mat.prony_shear]
+            mat.prony_bulk = [(_scaled_contact(k, f_sig, "Prony K", mat.name),
+                               _scaled_contact(b, f_rate, "Prony beta", mat.name))
+                              for k, b in mat.prony_bulk]
     for fm in st.model.failures.values():
         if isinstance(fm, JohnsonCookFailure):
             fm.eps0_dot *= f_rate

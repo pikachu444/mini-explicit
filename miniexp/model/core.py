@@ -452,6 +452,12 @@ class Model:
 
         for prop in self.properties.values():
             prop.validate()
+            # Contact gaps and tied offsets currently use immutable reference
+            # thickness. Do not mix them with a changing section.
+            if getattr(prop, "variable_thickness", False) and (
+                self.contacts or self.ties or self.rigid_bodies or self.rigid_walls
+            ):
+                raise ValueError("Ithick=1 is unsupported with contact, ties or rigid bodies")
 
         @cache
         def get_nodes() -> np.ndarray:

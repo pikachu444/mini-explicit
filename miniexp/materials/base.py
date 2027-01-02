@@ -8,14 +8,24 @@
 """Material law specification container and helpers."""
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
+import numpy as np
 import warp as wp
 
 from miniexp.model.material_base import FailureModel
 from miniexp.precision import Precision
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
+
+
+def check_parameter_range(values: Sequence[float], prec: Precision, label: str) -> None:
+    """A nonzero modulus or decay rate must not silently switch off on upload."""
+    source = np.asarray(values, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        packed = source.astype(prec.np_float)
+    if not np.isfinite(packed).all() or np.any((source != 0) & (packed == 0)):
+        raise ValueError(f"{label} parameters not representable in {prec.name}")
 
 
 @wp.func
@@ -137,6 +147,8 @@ class MaterialLawSpec:
     yield_stress: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t
     hardening_modulus: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t
     is_plane_stress: bool = False  # Shell-only. The update directly enforces sigma_zz = 0.
+    qeph_poisson: Any = None  # Isotropic in-plane elasticity independent of the shell CFL bound.
+    qeph_elastic_stabilization: bool = False  # Disable plastic HG limiting even when the section yields.
     has_membrane_viscosity: bool = False
     membrane_speed: Any = None  # @wp.func(params, shell_prop) -> SSP for Dm, independent of CFL
     elastic_transverse_shear: bool = False  # TYPE1 updates xz, yz outside the in-plane return.
@@ -151,6 +163,24 @@ class MaterialLawSpec:
     beam_work_factor: Any = None  # Optional @wp.func(params, material_rate) multiplying plastic work / yield
     # Directional scalar FB stiffness assumes a linear elastic shear response.
     directional_hourglass: bool = False
+    # Single-fiber BT. The material reserves this unused column for t/t0 - 1.
+    bt_thickness_index: Optional[int] = None
+    bt_update: Any = None  # Alternate corotated trial with the full dispatch signature.
+    bt_wave_state: Any = None  # Current (speed, density) for the Courant bound and viscosity.
+    bt_default_dm: float = 0.0
+
+    def __post_init__(self) -> None:
+        index = self.bt_thickness_index
+        if index is not None:
+            if type(index) is not int or not 0 <= index < self.n_state:
+                raise ValueError("BT thickness index must name a material state column")
+            if self.is_plane_stress or self.type1_rate_update is not None:
+                raise ValueError("BT thickness requires the three-dimensional secant trial")
+        if not np.isfinite(self.bt_default_dm) or self.bt_default_dm < 0:
+            raise ValueError("BT default Dm must be finite and nonnegative")
+        if self.bt_default_dm and (not self.has_membrane_viscosity
+                                   or (self.bt_wave_state is None and self.membrane_speed is None)):
+            raise ValueError("BT default Dm requires membrane viscosity and a wave speed")
 
 
 @dataclass(frozen=True)

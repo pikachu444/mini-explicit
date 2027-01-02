@@ -19,7 +19,7 @@
 
 OpenCourant resolves the supported LAW2, PLAS_ZERIL and LAW44 VP flags
 to total strain rate. Single-curve LAW36 supplies deviatoric rate to
-failure models. Multi-rate LAW36 needs native filtering unavailable here.
+failure models. Multi-rate solid LAW36 filters this rate before yield and failure.
 
 For PLAS_ZERIL with C1 != 0 we reject rate-sensitive strength or failure.
 Native ISRATE=1 freezes EPSD at zero cutoff despite VP=2. See
@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List
 
+from miniexp.io.units import parse_unit_factor
 from miniexp.model import (
     CowperSymondsMaterial, ElasticMaterial, JohnsonCookMaterial, Model,
     TabulatedPlasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
@@ -105,16 +106,23 @@ class _PendingLaw36:
     """Curve definitions can occur after the material that references them."""
 
     material: TabulatedPlasticMaterial
-    curve_id: int
-    scale: float
-    rate: float
+    entries: list[tuple[int, float, float]]
     ctx: str
 
     def resolve(self, model: Model) -> None:
-        if self.curve_id not in model.curves:
-            raise KeyError(f"{self.ctx}: Undefined curve ID={self.curve_id}")
-        curve = model.curves[self.curve_id]
-        self.material.curves.append((self.rate, curve.x.copy(), curve.y * (self.scale or 1.0)))
+        if len(self.entries) > 1 and not self.material.rate_cutoff:
+            # Resolve after /BEGIN, in input units before Starter conversion.
+            self.material.rate_cutoff = 10000.0 * parse_unit_factor(model.source_units[2], "time", ctx=self.ctx)
+        for curve_id, scale, rate in self.entries:
+            if curve_id not in model.curves:
+                raise KeyError(f"{self.ctx}: Undefined curve ID={curve_id}")
+            curve = model.curves[curve_id]
+            stress = curve.y * (scale or 1.0)
+            self.material.curves.append((rate, curve.x.copy(), stress))
+        # hm_read_mat36.F:199-209 repeats the first curve below its rate.
+        if len(self.entries) > 1 and self.entries[0][2] > 0:
+            _, strain, stress = self.material.curves[0]
+            self.material.curves.insert(0, (0.0, strain.copy(), stress.copy()))
         model.add_material(self.material)
 
 
@@ -133,32 +141,37 @@ def _parse_mat_law36(st: _RadState, hdr: List[str], lines: List[str], lineno: in
     )
     if not 1 <= count <= 100:
         raise ValueError(f"N_funct must be in [1, 100] in {ctx}")
-    if count > 1:
-        raise ValueError(
-            f"{ctx}: Multi-rate LAW36 requires unsupported OpenCourant 10 kHz strain-rate "
-            "filtering. Use Python TabulatedPlasticMaterial for unfiltered multi-rate curves."
-        )
-    if smooth or hard or cut or eps_f or vp:
+    if hard or eps_f or vp or cut < 0 or smooth not in (0, 1) or (count == 1 and (smooth or cut)):
         raise ValueError(f"Unsupported F_smooth/C_hard/F_cut/Eps_f/VP in {ctx}")
     # Fscale applies to the optional pressure function only.
     idp, _, ide, einf, ce = _parse_mixed_row(lines[4], [_I, _F, _I, _F, _F], ctx=ctx)
     if idp or ide or einf or ce:
         raise ValueError(f"Unsupported fct_IDp/Fct_IDE/EInf/CE in {ctx}")
 
-    _check_cards(lines, 8, 8, ctx)
-    curve_id, = _parse_row_ints(lines[5], 1, ctx=ctx)
-    scale, = _parse_row_floats(lines[6], 1, ctx=ctx)
-    rate, = _parse_row_floats(lines[7], 1, ctx=ctx)
-    _check_int32_id(curve_id, "curve_id", ctx)
-    if curve_id <= 0:
-        raise ValueError(f"Expected positive curve IDs in {ctx}")
+    rows = (count + 4) // 5
+    _check_cards(lines, 5 + 3 * rows, 5 + 3 * rows, ctx)
+    entries = []
+    for j in range(rows):
+        size = min(5, count - 5 * j)
+        ids = _parse_row_ints(lines[5 + j], size, ctx=ctx)
+        scales = _parse_row_floats(lines[5 + rows + j], size, ctx=ctx)
+        rates = _parse_row_floats(lines[5 + 2 * rows + j], size, ctx=ctx)
+        for curve_id, scale, rate in zip(ids, scales, rates):
+            _check_int32_id(curve_id, "curve_id", ctx)
+            if curve_id <= 0:
+                raise ValueError(f"Expected positive curve IDs in {ctx}")
+            if count > 1 and scale < 0:
+                raise ValueError(f"{ctx}: Expected nonnegative LAW36 scales")
+            if rate < 0 or (entries and rate <= entries[-1][2]):
+                raise ValueError(f"{ctx}: Expected nonnegative strictly increasing LAW36 rates")
+            entries.append((curve_id, scale, rate))
     material = TabulatedPlasticMaterial(
         mat_id=mid, name=name, rho=rho, E=E, nu=nu, eps_max=eps_max,
         # engine/source/materials/mat_share/mulaw.F90:1143-1147 sets IDEV=1
         # for LAW36, including static curves with rate-sensitive failure.
-        rate_mode="deviatoric",
+        rate_mode="deviatoric", rate_cutoff=cut,
     )
-    st.law36_raw.append(_PendingLaw36(material, curve_id, scale, rate, ctx))
+    st.law36_raw.append(_PendingLaw36(material, entries, ctx))
 
 
 def _parse_mat_law44(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:

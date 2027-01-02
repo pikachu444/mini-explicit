@@ -63,7 +63,8 @@ def make_membrane_viscosity(prec, mat_spec, *, rotate_stress=False):
     MatParams = mat_spec.param_struct
     PropParams = _get_prop_struct(prec, mat_spec.is_plane_stress)
     membrane_speed = mat_spec.membrane_speed
-    if membrane_speed is None:
+    evolving = mat_spec.bt_wave_state is not None
+    if not evolving and membrane_speed is None:
         raise ValueError(f"Membrane viscosity Dm is unsupported for {mat_spec.law_type}")
 
     @wp.func
@@ -79,11 +80,16 @@ def make_membrane_viscosity(prec, mat_spec, *, rotate_stress=False):
         e: wp.int32, viscous: wp.array(dtype=vec3_t), rate: Result, res: Result,
         area: f_t, dt: f_t, mat: MatParams, prop: PropParams,
         old_to_mid: mat33_t, mid_to_cur: mat33_t,
+        wave: vec3_t = vec3_t(),
     ) -> tuple[Result, wp.float64]:
         if dt <= f_t(0.0) or prop.dm == f_t(0.0):
             return res, wp.float64(0.0)
-        ssp = membrane_speed(mat, prop)
-        dm, rho, thk = prop.dm, mat.rho, prop.thickness
+        if wp.static(evolving):
+            ssp, rho, thk = wave[0], wave[1], wave[2]
+        else:
+            ssp = membrane_speed(mat, prop)
+            rho, thk = mat.rho, prop.thickness
+        dm = prop.dm
         # ONEP414 in common_source/modules/constant_mod.F is exactly 1.414.
         scale = f_t(1.414) * dm * ssp * wp.sqrt(area) * rho
         old = viscous[e]
@@ -107,7 +113,7 @@ def make_membrane_viscosity(prec, mat_spec, *, rotate_stress=False):
 
 
 def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_stress=False,
-                 type1_integration=False):
+                 type1_integration=False, thickness_index=None):
     """Return an integrator with outcomes 0 rollback, 1 active, 2 accepted deletion."""
     f_t, mat33_t, vec3_t = prec.wp_float, prec.wp_mat33, prec.wp_vec3
     MatParams, FailParams = mat_spec.param_struct, fail_spec.param_struct
@@ -122,7 +128,7 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
     mat_g, fail_check = mat_spec.tangent_shear, fail_spec.check_failure
     progressive = fail_spec.progressive_shell_rupture
     in_plane_failure = fail_spec.shell_in_plane_stress
-    physical_hg = hg_cols == 12
+    physical_hg = hg_cols == 12 and not mat_spec.qeph_elastic_stabilization
     plastic_hg = physical_hg and mat_spec.n_plastic_state > 0
     flow_stress = mat_spec.yield_stress
     has_flow = physical_hg and flow_stress is not None
@@ -135,7 +141,7 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
     use_section_rate = rate_update is not None
     gauss_pt = make_gauss_pt(prec)
     eval_plane_stress_ip = None if oriented else make_plane_stress_evaluator(
-        mat_spec, call_mat_update, prec, rate_update=rate_update,
+        mat_spec, call_mat_update, prec, rate_update=rate_update, thickness_index=thickness_index,
     )
 
     @wp.func
@@ -214,7 +220,11 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
         d_exx, d_eyy, d_gxy = rate[0], rate[1], rate[2]
         d_kxx, d_kyy, d_kxy = rate[3], rate[4], rate[5]
         d_gxz, d_gyz = rate[6], rate[7]
-        thk, n_ipts = prop_p.thickness, prop_p.n_ipts
+        n_ipts = prop_p.n_ipts
+        if wp.static(thickness_index is not None):
+            thk = prop_p.thickness * (f_t(1.0) + state[e * max_ipts, thickness_index])
+        else:
+            thk = prop_p.thickness
         section_rate = f_t(0.0)
         if wp.static(use_section_rate):
             # CZFORC3:579-588 integrates the squared rate through thickness.
@@ -267,6 +277,7 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
                 moment_wt = thk * thk * wm
             elif wp.static(oriented):
                 z_k, wt_k = prop_p.points[k, 0], prop_p.points[k, 1]
+                wt_gl = wt_k / thk
                 moment_wt = wt_k * z_k
             else:
                 zeta, wt_gl = gauss_pt(n_ipts, k)
@@ -325,6 +336,10 @@ def make_section(mat_spec, call_mat_update, fail_spec, prec, hg_cols, *, rotate_
                         sig_new[2, 1] = ty
                         if not wp.isfinite(sig_new):
                             ok_ip = wp.int32(0)
+                if wp.static(thickness_index is not None):
+                    updated = prop_p.thickness * (f_t(1.0) + state[ip, thickness_index])
+                    if not wp.isfinite(updated) or updated <= f_t(0.0):
+                        ok_ip = wp.int32(0)
                 if ok_ip == 0:
                     for prev in range(k + 1):
                         idx = e * max_ipts + prev

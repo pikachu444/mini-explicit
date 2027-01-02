@@ -193,7 +193,7 @@ class ElementBlock:
         if not any(mat.is_plane_stress for mat in self.materials.values()):
             history = 3 * len(self.conn) if self.has_section_viscosity else 0
             return (8 * len(self.properties) + history) * fsize  # seven scalars and padded int32
-        vectors = 2 if any(mat.has_membrane_viscosity for mat in self.materials.values()) else 1
+        vectors = 2 if self.has_section_viscosity else 1
         # Oriented properties store 7 scalars, a vector, 18x4 quadrature and two int32.
         return vectors * 3 * len(self.conn) * fsize + (82 * fsize + 8) * len(self.properties)
 

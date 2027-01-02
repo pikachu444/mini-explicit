@@ -94,7 +94,7 @@ class _RadState:
     )
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
     law43_raw: List[_PendingLaw43] = field(default_factory=list)
-    oriented_flags: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # raw Ithick, Iplas
+    shell_flags: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # raw Ithick, Iplas
     law70_raw: List[_PendingLaw70] = field(default_factory=list)
     visc_prony_raw: List[_PendingViscProny] = field(default_factory=list)
     fail_johnson_failip: Dict[int, int] = field(default_factory=dict)

@@ -29,8 +29,9 @@ def integration_points(section: ShellProperty) -> int:
         if section.type1_integration:
             raise ValueError("TYPE1 integration is incompatible with oriented shell sections")
         section.unit_reference()
-        if not math.isfinite(section.phi_ref) or section.dm not in (0.0, 0.05):
-            raise ValueError("Shell phi_ref must be finite and Dm must be 0 or 0.05")
+        damping = .015 if section.ishell == 24 else .05
+        if not math.isfinite(section.phi_ref) or section.dm not in (0.0, damping):
+            raise ValueError(f"Shell phi_ref must be finite and Dm must be 0 or {damping}")
     if isinstance(section.n_ipts, bool) or not isinstance(section.n_ipts, Integral):
         raise ValueError("Shell n_ipts must be an integer")
     if section.plies:

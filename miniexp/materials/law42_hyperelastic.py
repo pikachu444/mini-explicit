@@ -1,5 +1,7 @@
 # Copyright (C) 2026 mini-explicit contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# OpenCourant engine/source/materials/mat/mat042/sigeps42c.F
+# OpenCourant starter/source/elements/shell/coque/set_elgroup_param.F
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - engine/source/materials/mat/mat042/sigeps42.F
@@ -55,6 +57,12 @@ State variables (n_state = 12, zero-initialized = undeformed intact state):
   state[ip, 10]   = cutoff_flag (0.0 intact, 1.0 tension cutoff latched)
   state[ip, 11]   = p_eff (effective bulk modulus P = P_FAC * K; 0 -> K)
 
+  BT single-point Neo-Hookean only (another layout in the same 12 columns):
+  [0:3] = corotated logarithmic strains xx, yy, xy (tensor shear),
+  [7] = t/t0 - 1, [8] = log(lambda3), [9] = GTMAX (Pa), [11] = J - 1.
+  Cauchy stress is mu*dev(exp(2*eps)/J^(2/3))/J + K*(J-1)*I.
+  The section solves sigma_zz=0 in the logarithmic thickness increment.
+
 Parameters (consistent mass-length-time units, e.g. SI):
   | Name         | Description                                       | SI Unit |
   |--------------|---------------------------------------------------|---------|
@@ -76,7 +84,7 @@ import warp as wp
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 from miniexp.materials._jacobi import make_jacobi_eig3
-from miniexp.materials.base import MaterialLawSpec, midpoint_work
+from miniexp.materials.base import MaterialLawSpec, check_parameter_range, midpoint_work
 from miniexp.model import HyperelasticMaterial, MAX_OGDEN_TERMS
 from miniexp.precision import Precision
 
@@ -98,6 +106,77 @@ def make_law42_spec(prec: Precision) -> MaterialLawSpec:
         iform: wp.int32
         term_off: wp.int32
         n_terms: wp.int32
+
+    @wp.func
+    def exp_minus_one(x: wp.float64) -> wp.float64:
+        # Keep the thickness residual resolvable near an unloaded state.
+        if wp.abs(x) < wp.float64(1.e-4):
+            return x * (wp.float64(1.) + x * (wp.float64(.5) + x * (
+                wp.float64(1.)/wp.float64(6.) + x/wp.float64(24.))))
+        return wp.exp(x) - wp.float64(1.)
+
+    @wp.func
+    def bt_update(
+        sigma: m_t, D: m_t, L: m_t, Q: m_t, dt: f_t, p: Law42Params,
+        state: wp.array2d(dtype=f_t), ip: wp.int32,
+        aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
+    ) -> tuple[m_t, f_t, wp.int32]:
+        # SIGEPS42C:167–229, 295–322. Ismstr=2 uses integrated logarithmic
+        # strains. An in-plane spectral decomposition leaves shear transverse
+        # to the membrane elastic. Work in double before storing each trial.
+        h = wp.float64(dt)
+        x = wp.float64(state[ip, 0]) + h * wp.float64(D[0, 0])
+        y = wp.float64(state[ip, 1]) + h * wp.float64(D[1, 1])
+        xy = wp.float64(state[ip, 2]) + h * wp.float64(D[0, 1])
+        z = wp.float64(state[ip, 8]) + h * wp.float64(D[2, 2])
+        third = wp.float64(1.) / wp.float64(3.)
+        half = wp.float64(.5)
+        log_j = x + y + z
+        j = wp.exp(log_j)
+        if not (wp.isfinite(j) and j > wp.float64(0.) and wp.exp(z) > wp.float64(0.)):
+            return sigma, f_t(0.), wp.int32(0)
+        a = half * (x + y)
+        d = half * (x - y)
+        r = wp.sqrt(d*d + xy*xy)
+        shift = third * log_j
+        b1 = exp_minus_one(wp.float64(2.) * (a + r - shift))
+        b2 = exp_minus_one(wp.float64(2.) * (a - r - shift))
+        b3 = exp_minus_one(wp.float64(2.) * (z - shift))
+        mean = third * (b1 + b2 + b3)
+        mu = half * wp.float64(p.GMAX)
+        scale = mu / j
+        pressure = wp.float64(p.K) * exp_minus_one(log_j)
+        mid = scale * (half * (b1+b2) - mean) + pressure
+        split = wp.float64(0.)
+        if r > wp.float64(0.):
+            split = half * scale * (b1 - b2) / r
+        tx = sigma[0, 2] + p.GMAX * dt * D[0, 2]
+        ty = sigma[1, 2] + p.GMAX * dt * D[1, 2]
+        sig = m_t(f_t(mid + split*d), f_t(split*xy), tx,
+                  f_t(split*xy), f_t(mid - split*d), ty,
+                  tx, ty, f_t(scale*(b3 - mean) + pressure))
+        gt = f_t(mu * (wp.float64(2.) + wp.max(b1, wp.max(b2, b3)) + mean))
+        work = f_t(midpoint_work(sigma, sig, D, dt))
+        jm1 = f_t(exp_minus_one(log_j))
+        if not (wp.isfinite(sig) and wp.isfinite(gt) and wp.isfinite(work)
+                and wp.isfinite(jm1) and jm1 > f_t(-1.)):
+            return sigma, f_t(0.), wp.int32(0)
+        state[ip, 0] = f_t(x)
+        state[ip, 1] = f_t(y)
+        state[ip, 2] = f_t(xy)
+        state[ip, 8] = f_t(z)
+        state[ip, 9] = gt
+        state[ip, 11] = jm1
+        return sig, work, wp.int32(1)
+
+    @wp.func
+    def bt_wave_state(p: Law42Params, state: wp.array2d(dtype=f_t), ip: wp.int32) -> tuple[f_t, f_t]:
+        # SIGEPS42C:321–327 uses reference density for the Courant bound,
+        # but sends the current density to MULAWC for membrane damping.
+        ratio = p.GMAX / p.K
+        nu = (f_t(3.) - ratio) / (f_t(6.) + ratio)
+        gt = wp.max(p.GMAX, state[ip, 9])
+        return wp.sqrt(gt / ((f_t(1.) - nu) * p.rho)), p.rho / (f_t(1.) + state[ip, 11])
 
     @wp.func
     def update_stress(
@@ -318,6 +397,8 @@ def make_law42_spec(prec: Precision) -> MaterialLawSpec:
                 raise ValueError(f"HyperelasticMaterial mat {mat.mat_id} bulk_modulus must be > 0, got {K}")
         else:
             K = gmax * (1.0 + float(mat.nu)) / (3.0 * (1.0 - 2.0 * float(mat.nu)))
+        check_parameter_range([mat.rho, K, gmax, mat.sigma_cut, *(x for pair in terms for x in pair)],
+                              prec, "LAW42")
         return gmax, K, terms
 
     def pack_params(mat: HyperelasticMaterial) -> Any:
@@ -367,4 +448,7 @@ def make_law42_spec(prec: Precision) -> MaterialLawSpec:
         pack_block_params=pack_block_params,
         needs_kinematics=True,
         needs_state_sound_speed=True,
+        bt_thickness_index=7, bt_update=bt_update, bt_wave_state=bt_wave_state,
+        # SET_ELGROUP_PARAM:98–103 for BT without an explicit Dm.
+        has_membrane_viscosity=True, bt_default_dm=.03,
     )

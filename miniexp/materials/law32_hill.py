@@ -31,7 +31,7 @@ import numpy as np
 import warp as wp
 
 from miniexp.materials._hill import make_hill_spec, pack_elastic
-from miniexp.materials.base import MaterialLawSpec
+from miniexp.materials.base import MaterialLawSpec, uniaxial_membrane_speed
 from miniexp.model import HillMaterial
 from miniexp.precision import Precision
 
@@ -79,4 +79,8 @@ def make_law32_spec(prec: Precision) -> MaterialLawSpec:
             h = wp.float64(0.0)
         return y, h, wp.float64(-1.0)
 
-    return make_hill_spec(prec, "law32_hill", Law32Params, pack, flow)
+    # engine/source/elements/shell/coquez/czforc3.F:383 initializes SIGY to EP30.
+    # engine/source/materials/mat_share/mulawc.F90:1189-1197 leaves it unchanged,
+    # bypassing the limiter in engine/source/elements/shell/coquez/czfintn.F:300.
+    return make_hill_spec(prec, "law32_hill", Law32Params, pack, flow,
+                          membrane_speed=uniaxial_membrane_speed, elastic_stabilization=True)

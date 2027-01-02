@@ -232,7 +232,8 @@ def make_gauss_pt(prec: Precision):
     return gauss_pt
 
 
-def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision, *, rate_update=None):
+def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision, *, rate_update=None,
+                                thickness_index=None):
     f_t, mat33_t = prec.wp_float, prec.wp_mat33
     MatParams = mat_spec.param_struct
     n_state = mat_spec.n_state
@@ -258,7 +259,16 @@ def make_plane_stress_evaluator(mat_spec, call_mat_update, prec: Precision, *, r
         if wp.static(use_section_rate):
             return rate_update(sig, D, dt, mat, state, ip, af, ai, section_rate)
         else:
-            return call_mat_update(sig, D, mat33_t(), wp.identity(n=3, dtype=f_t), dt, mat, state, ip, af, ai)
+            result, work, ok = call_mat_update(
+                sig, D, mat33_t(), wp.identity(n=3, dtype=f_t), dt, mat, state, ip, af, ai,
+            )
+            if wp.static(thickness_index is not None):
+                # OpenCourant engine/source/materials/mat/mat034/sigeps34c.F:119.
+                # Single-layer t_new=t_old*(1+dt*Dzz). The trial history
+                # rolls back with all other state before each secant retry.
+                old = state[ip, thickness_index]
+                state[ip, thickness_index] = old + (f_t(1.0) + old) * (D[2, 2] * dt)
+            return result, work, ok
 
     @wp.func
     def eval_plane_stress_ip(

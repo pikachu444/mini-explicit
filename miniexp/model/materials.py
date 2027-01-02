@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import ClassVar, Dict, List, Mapping, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -73,7 +73,7 @@ def line_parameter_bytes(law: str, failure: Optional[str], count: int, fsize: in
     """Aligned parameter structs, double density, and dummy arrays for laws without tables."""
     slots = {
         "law01_elastic": 7, "law02_johnson_cook": 15, "law02_zerilli_armstrong": 18,
-        "law34_viscoelastic": 31, "law36_plas_tab": 13 if fsize == 4 else 11,
+        "law34_viscoelastic": 31, "law36_plas_tab": 14 if fsize == 4 else 12,
         "law44_cowper_symonds": 15,
     }
     fail = {"none": 4, "fail_plastic_strain": fsize, "fail_johnson_cook": 6 * fsize}
@@ -189,9 +189,31 @@ class TabulatedPlasticMaterial(_RatePlasticMaterial):
     log_rate_interp: bool = False
     eps_max: float = 0.0
     rate_mode: str = "plastic"
+    # Frequency in inverse model time. Zero preserves unfiltered Python tables.
+    rate_cutoff: float = 0.0
 
     def __post_init__(self) -> None:
         self.law_type = "law36_plas_tab"
+
+    def validate(self) -> None:
+        super().validate()
+        if not math.isfinite(self.rate_cutoff) or self.rate_cutoff < 0:
+            raise ValueError("LAW36 cutoff must be finite and nonnegative")
+        if self.rate_cutoff and (self.rate_mode != "deviatoric" or len(self.curves) < 2 or self.log_rate_interp):
+            raise ValueError("Filtered LAW36 requires linear deviatoric multi-rate curves")
+        if self.rate_cutoff:
+            previous = -1.0
+            for rate, _, stress in self.curves:
+                if not math.isfinite(rate) or rate < 0 or rate <= previous:
+                    raise ValueError("Filtered LAW36 rates must remain finite and strictly increasing")
+                if not np.isfinite(stress).all() or np.any(np.asarray(stress) <= 0):
+                    raise ValueError("Filtered LAW36 requires positive finite yield stresses")
+                previous = rate
+
+    def validate_section(self, elem_type: str, prop: Any) -> None:
+        super().validate_section(elem_type, prop)
+        if self.rate_cutoff and elem_type not in ("hex8", "tet4"):
+            raise ValueError(f"Filtered LAW36 requires solid elements, got {elem_type}")
 
     def _strain_limit(self, explicit: Optional[FailureModel]) -> float:
         limit = super()._strain_limit(explicit)
@@ -270,6 +292,7 @@ class ViscoelasticMaterial(Material):
     """Boltzmann / multi-term Prony series viscoelastic material (OpenCourant LAW34 / /VISC/PRONY)."""
 
     supports_truss: ClassVar[bool] = True
+    supports_variable_thickness: ClassVar[bool] = True
 
     K_inf: float = 0.0
     G_inf: float = 0.0
@@ -278,6 +301,15 @@ class ViscoelasticMaterial(Material):
 
     def __post_init__(self) -> None:
         self.law_type = "law34_viscoelastic"
+
+    def validate_section(self, elem_type: str, prop: Any) -> None:
+        super().validate_section(elem_type, prop)
+        if elem_type in ("shell4", "tri3"):
+            if (elem_type != "shell4" or prop.ishell != 1 or not prop.type1_integration
+                    or prop.ismstr != 2 or prop.n_ipts != (1 if prop.variable_thickness else 3)
+                    or len(self.prony_shear) != 1 or self.prony_bulk or self.G_inf <= 0
+                    or not all(math.isfinite(x) and x > 0 for x in self.prony_shear[0])):
+                raise ValueError("LAW34 requires single-branch BT shell4 TYPE1 with Ismstr=2 and N=1 (variable) or 3 (fixed)")
 
     def contact_bulk_modulus(self) -> float:
         """Instantaneous tangent used for contact and wave propagation."""
@@ -366,6 +398,8 @@ class TabulatedFoamMaterial(Material):
 class HyperelasticMaterial(Material):
     """Compressible hyperelastic Ogden/Mooney-Rivlin/Neo-Hookean (OpenCourant LAW42 / /MAT/OGDEN)."""
 
+    supports_variable_thickness: ClassVar[bool] = True
+    has_membrane_viscosity: ClassVar[bool] = True
     nu: float = 0.495
     ogden_terms: List[Tuple[float, float]] = field(default_factory=list)
     iform: int = 1
@@ -374,6 +408,15 @@ class HyperelasticMaterial(Material):
 
     def __post_init__(self) -> None:
         self.law_type = "law42_hyperelastic"
+
+    def validate_section(self, elem_type: str, prop: Any) -> None:
+        super().validate_section(elem_type, prop)
+        if elem_type in ("shell4", "tri3"):
+            if (elem_type != "shell4" or not prop.variable_thickness or prop.ismstr != 2
+                    or self.iform != 1 or self.sigma_cut or self.bulk_modulus is not None
+                    or len(self.ogden_terms) != 1 or self.ogden_terms[0][1] != 2.0):
+                raise ValueError("LAW42 shell4 requires an Ithick=1 BT membrane and a single "
+                                 "Neo-Hookean term (alpha=2, Iform=1, no cutoff or bulk override)")
 
     def contact_young_modulus(self) -> float:
         """OpenCourant starter/source/materials/mat/mat042/law42_upd.F."""

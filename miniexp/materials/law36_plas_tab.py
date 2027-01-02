@@ -3,6 +3,9 @@
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - engine/source/materials/mat/mat036/sigeps36.F
+#   - engine/source/materials/mat_share/mulaw.F90
+#   - engine/source/materials/mat_share/mstrain_rate.F
+#   - starter/source/materials/mat/hm_read_mat.F90
 #   - engine/source/tools/curve/vinter.F
 #   - hm_cfg_files/config/CFG/radioss2017/MAT/matl36_plas_tab.cfg
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
@@ -15,6 +18,8 @@ Governing equations:
   s_eq = sqrt(3/2 * dev(sigma_trial) : dev(sigma_trial))
   sigma_y(ep, mat_rate) interpolated from tabulated (ep, sigma) curves at
   increasing strain rates (linear or logarithmic rate interpolation).
+  For filtered solids r = alpha * sqrt(2/3 dev(D):dev(D)) + (1-alpha)*r_old,
+  alpha = min(1, 2*pi*rate_cutoff*dt). An omitted Python filter uses alpha=1.
   First admissible root along increasing plastic strain:
     f(d_ep) = s_eq - 3G * d_ep - sigma_y(ep + d_ep, mat_rate) = 0
 
@@ -26,6 +31,7 @@ State variables (n_state = 3):
 Parameters:
   | Name            | Description                                   | Unit   |
   |-----------------|-----------------------------------------------|--------|
+  | rate_cutoff     | Filter cutoff, 0 disables                     | Hz     |
   | rate_mode       | total, plastic or deviatoric                  | -      |
   | rho             | Mass density                                  | kg/m^3 |
   | E               | Young's modulus                               | Pa     |
@@ -63,6 +69,7 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
     @wp.struct
     class Law36Params:
         rate_mode: wp.int32
+        angular_cutoff: f_t
         rho: f_t
         E: f_t
         nu: f_t
@@ -176,7 +183,15 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
         return f_t(sy), f_t(h), f_t(dr)
 
     first_interval = make_first_interval(prec, Law36Params, eval_curve_64, raw_yield_64, eval_yield)
-    update_stress = make_j2_update(prec, Law36Params, eval_yield, first_interval)
+
+    @wp.func
+    def filter_rate(rate: f_t, old: f_t, dt: f_t, p: Law36Params) -> f_t:
+        # mulaw.F90:1061 and mstrain_rate.F:87. Only the converged return
+        # mapping commits state[2], even on unloading.
+        alpha = wp.where(p.angular_cutoff == f_t(0.0), f_t(1.0), wp.min(f_t(1.0), p.angular_cutoff * dt))
+        return alpha * rate + (f_t(1.0) - alpha) * old
+
+    update_stress = make_j2_update(prec, Law36Params, eval_yield, first_interval, filter_rate=filter_rate)
 
     @wp.func
     def sound_speed(params: Law36Params) -> f_t:
@@ -189,6 +204,14 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
         ip: wp.int32,
     ) -> f_t:
         return params.G
+
+    def checked_cast(values: Any, field: str) -> np.ndarray:
+        """Preserve nonzero inputs, including a positive first rate or strain knot."""
+        with np.errstate(over="ignore", under="ignore"):
+            packed = np.asarray(values, dtype=prec.np_float)
+        if not np.isfinite(packed).all() or np.any((packed == 0) & (np.asarray(values) != 0)):
+            raise ValueError(f"LAW36 {field} outside device precision {prec.name}")
+        return packed
 
     def _validate_and_elastic(mat: TabulatedPlasticMaterial) -> tuple[float, float, float, float]:
         if not math.isfinite(mat.rho) or mat.rho <= 0.0:
@@ -208,7 +231,16 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
     def pack_params(mat: TabulatedPlasticMaterial) -> Law36Params:
         K, G, lam, c_dil = _validate_and_elastic(mat)
         p = Law36Params()
+        mat.validate()
         p.rate_mode = _rate_mode_code(mat.rate_mode)
+        omega = math.tau * mat.rate_cutoff
+        # Return mapping uses the stored shear modulus in 3G. A finite
+        # modulus alone does not ensure a representable plastic denominator.
+        checked_cast((mat.rho, mat.E, mat.nu, K, G, lam, c_dil, omega), "material parameters")
+        if not -1.0 < prec.np_float(mat.nu) < 0.5 or min(K, G, c_dil) <= 0.0:
+            raise ValueError(f"LAW36 invalid elastic constants in {prec.name}")
+        checked_cast(3.0 * float(prec.np_float(G)), "3G")
+        p.angular_cutoff = omega
         p.rho = float(mat.rho)
         p.E = float(mat.E)
         p.nu = float(mat.nu)
@@ -232,9 +264,8 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
             p = pack_params(mat)
             # Validate the values as represented by the device. Neighboring
             # float64 points or rates can coincide after float32 conversion.
-            with np.errstate(over="ignore"):
-                rates = np.asarray([c[0] for c in mat.curves], dtype=prec_arg.np_float)
-            if not np.all(np.isfinite(rates)) or np.any(rates < 0):
+            rates = checked_cast([c[0] for c in mat.curves], "strain rates")
+            if np.any(rates < 0):
                 raise ValueError(f"LAW36 mat {mat.mat_id} strain rates must be finite and >= 0")
             if mat.log_rate_interp and len(rates) > 1 and np.any(rates <= 0):
                 raise ValueError(f"LAW36 mat {mat.mat_id} log rate interpolation requires rates > 0")
@@ -247,19 +278,18 @@ def make_law36_spec(prec: Precision) -> MaterialLawSpec:
             aux_f_list.extend(rates)
 
             for rate, eps_arr, sig_arr in mat.curves:
-                with np.errstate(over="ignore"):
-                    xa = np.asarray(eps_arr, dtype=prec_arg.np_float)
-                    ya = np.asarray(sig_arr, dtype=prec_arg.np_float)
+                xa = checked_cast(eps_arr, "plastic strains")
+                ya = checked_cast(sig_arr, "yield stresses")
                 if xa.ndim != 1 or ya.ndim != 1 or xa.shape != ya.shape or xa.size < 2:
                     raise ValueError(
                         f"LAW36 mat {mat.mat_id} curve (rate={rate}) requires matching 1D arrays >= 2 pts"
                     )
-                if not (np.all(np.isfinite(xa)) and np.all(np.isfinite(ya))):
-                    raise ValueError(f"LAW36 mat {mat.mat_id} curve values must be finite")
                 if xa[0] < 0.0 or np.any(np.diff(xa) <= 0.0):
                     raise ValueError(
                         f"LAW36 mat {mat.mat_id} plastic strain abscissa must start >= 0 and strictly increase"
                     )
+                if mat.rate_cutoff and np.any(ya <= 0.0):
+                    raise ValueError(f"Filtered LAW36 mat {mat.mat_id} lost a positive yield stress")
                 if ya[0] <= 0.0 or np.any(ya < 0.0):
                     raise ValueError(f"LAW36 mat {mat.mat_id} yield stresses must be >= 0 and start > 0")
                 pts_off = len(aux_f_list)

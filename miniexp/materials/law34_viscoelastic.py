@@ -3,6 +3,7 @@
 #
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - engine/source/materials/mat/mat034/sigeps34.F
+#   - engine/source/materials/mat/mat034/sigeps34c.F
 #   - starter/source/materials/mat/mat034/hm_read_mat34.F
 #   - starter/source/materials/time_step/dt34law.F
 #   - engine/source/materials/visc/visc_prony.F
@@ -45,6 +46,8 @@ State variables (n_state = 42 = MAX_PRONY_TERMS(6) * 7):
   For branch k in [0, 5] with offset off = 7 * k:
     state[ip, off + 0..5] = h_k (xx, yy, zz, xy, yz, zx) deviatoric overstress
     state[ip, off + 6]    = q_k volumetric overstress
+  Single-branch BT with Ithick=1 reserves otherwise unused state[ip, 7]
+  for t/t0 - 1. The BT frame convects the branch, so local Q is identity.
 
 Parameters (consistent mass-length-time units, e.g. SI):
   | Name        | Description                                  | SI Unit  |
@@ -64,7 +67,7 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.materials.base import MaterialLawSpec, midpoint_work
+from miniexp.materials.base import MaterialLawSpec, check_parameter_range, midpoint_work
 from miniexp.model import MAX_PRONY_TERMS, PRONY_STATE_PER_TERM, ViscoelasticMaterial
 from miniexp.precision import Precision
 
@@ -312,13 +315,16 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
         if not (math.isfinite(K0) and K0 > 0.0):
             raise ValueError(f"ViscoelasticMaterial instantaneous K0 must be > 0, got {K0}")
 
+        speed = math.sqrt((K0 + (4.0 / 3.0) * G0) / float(mat.rho))
+        check_parameter_range([mat.rho, mat.K_inf, mat.G_inf, K0, G0, speed,
+                               *g_list, *b_list, *k_list, *bk_list], prec, "LAW34")
         p = Law34Params()
         p.rho = float(mat.rho)
         p.K_inf = float(mat.K_inf)
         p.G_inf = float(mat.G_inf)
         p.K0 = K0
         p.G0 = G0
-        p.c_dil = math.sqrt((K0 + (4.0 / 3.0) * G0) / float(mat.rho))
+        p.c_dil = speed
         p.n_terms = max(len(mat.prony_shear), len(mat.prony_bulk))
         p.G_k = vec6_t(*g_list)
         p.beta_k = vec6_t(*b_list)
@@ -337,4 +343,5 @@ def make_law34_spec(prec: Precision) -> MaterialLawSpec:
         young_modulus=young_modulus,
         uniaxial_update=uniaxial_update,
         needs_kinematics=True,
+        bt_thickness_index=7,
     )

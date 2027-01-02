@@ -75,9 +75,11 @@ def _build_shell4_qeph_kernels(
     mat33_t = prec.wp_mat33
 
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
-    if mat_spec.is_plane_stress:
-        # CZFINTN needs the orthotropic stiffness matrix and damaged-ply
-        # factors. Scalar E, J2 flow stress and H/(H+E) do not supply these.
+    oriented = mat_spec.is_plane_stress
+    poisson = mat_spec.qeph_poisson
+    if oriented and poisson is None:
+        # CNCOEFORT in cncoef3.F:600-652 routes isotropic elasticity to
+        # CZFINTN1. Orthotropic elasticity requires a separate matrix path.
         raise ValueError(f"Ishell=24 QEPH lacks anisotropic stabilization for {law_type!r}")
     if mat_spec.needs_kinematics:
         raise ValueError(
@@ -90,14 +92,14 @@ def _build_shell4_qeph_kernels(
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
-    PropParams = _get_prop_struct(prec, False)
+    PropParams = _get_prop_struct(prec, oriented)
     Result = wp.types.vector(length=8, dtype=f_t)
     integrate = make_section(
         mat_spec, call_mat_update, fail_spec, prec, 12, type1_integration=type1_integration,
     )
     add_viscosity = make_membrane_viscosity(prec, mat_spec) if section_viscosity else None
     local_frame, _shape, init_shell4_geom, shell4_reassemble_active_mass = (
-        make_quad_geometry(prec, 12.0)
+        make_quad_geometry(prec, 12.0, oriented)
     )
 
     Nodes = wp.types.matrix(shape=(4, 3), dtype=f_t)
@@ -279,11 +281,15 @@ def _build_shell4_qeph_kernels(
 
     @wp.func
     def stabilize(
-        r: Nodes, area: f_t, prop: PropParams, rho: f_t, c: f_t, g: f_t, fac: vec3_t,
+        r: Nodes, area: f_t, prop: PropParams, mat: MatParams, c: f_t, g: f_t, fac: vec3_t,
         res: Result, hg: Modes, dt: f_t, state: wp.array2d(dtype=f_t), e: wp.int32,
     ) -> tuple[Glass, Modes, wp.float64, wp.float64]:
-        lam2g = rho * c * c
-        nu = wp.clamp((lam2g - f_t(2.0)*g) / (f_t(2.0)*(lam2g - g)), f_t(-0.999), f_t(0.499))
+        rho = mat.rho
+        if wp.static(poisson is not None):
+            nu = poisson(mat)
+        else:
+            lam2g = rho * c * c
+            nu = wp.clamp((lam2g - f_t(2.0)*g) / (f_t(2.0)*(lam2g - g)), f_t(-0.999), f_t(0.499))
         a11 = f_t(2.0)*g / (f_t(1.0) - nu)
         a12 = nu * a11
         gs = g * prop.ashear if prop.n_ipts > 1 else f_t(0.0)
@@ -325,7 +331,7 @@ def _build_shell4_qeph_kernels(
             visc[4+i] = cvs*(x*x+y*y)*hg[4+i]
 
         delta = dt * ds
-        if wp.static(mat_spec.n_plastic_state > 0):
+        if wp.static(mat_spec.n_plastic_state > 0 and not mat_spec.qeph_elastic_stabilization):
             fm, fb = loading_factors(res, fac, old + delta, t, a11, q0, hg)
             for j in range(2):
                 delta[6*j] *= fm
@@ -404,10 +410,14 @@ def _build_shell4_qeph_kernels(
         sm = wp.sqrt(am)
         u, w = project(rm / sm, vel * wp.transpose(mid), rot * wp.transpose(mid), sm)
         rate, hg = rates(rm, am, u, w)
+        axis = vec3_t()
+        if wp.static(oriented):
+            # Convect the original projected axis with the bisector frame.
+            axis = orientation[e]
         res, work, fac, ok = integrate(
             e, elem_ids, rate, am, dt_old, max_ipts, prop, mat, fail,
             aux_f, aux_i, active, stress, state, fail_state, hg_state, status_buf,
-            wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
+            wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t), axis,
         )
         if ok == 2:
             add_deletion_work(work, energy_buf, status_buf, elem_ids[e])
@@ -424,7 +434,7 @@ def _build_shell4_qeph_kernels(
         c = call_sound_speed(mat, state, e * max_ipts)
         g = mat_g(mat, state, e * max_ipts)
         glass, visc, physical, loss = stabilize(
-            rm, am, prop, mat.rho, c, g, fac, res, hg, dt_old, hg_state, e,
+            rm, am, prop, mat, c, g, fac, res, hg, dt_old, hg_state, e,
         )
         q = generalized(r, prop, glass) + visc
         fl, ml = dual(r, area, res, q)

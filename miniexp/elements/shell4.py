@@ -113,6 +113,8 @@ class _ShellHandler:
             max_ipts = max(max_ipts, ps.n_ipts)
             for name in _SHELL_PROP_FLOAT_FIELDS:
                 raw = getattr(pr, name)
+                if name == "dm" and not raw:
+                    raw = mat_spec.bt_default_dm
                 with np.errstate(over="ignore", under="ignore"):
                     val = prec.np_float(raw)
                 if not math.isfinite(val) or val < 0.0 or (raw != 0.0 and val == 0.0):
@@ -299,6 +301,13 @@ class _ShellHandler:
             fs = np.asarray(b.fail_state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
             fields["damage"] = np.max(fs[:, :, 0], axis=1)
         mat_spec = b.kernels["mat_spec"]
+        # Field merging zero-fills absent arrays. Every shell, including
+        # triangles and fixed sections, must therefore supply its thickness.
+        thickness = np.array([b.block.properties[int(pid)].thickness for pid in b.block.prop_ids],
+                             dtype=np.float64)
+        if next(iter(b.block.properties.values())).variable_thickness:
+            thickness *= 1.0 + b.state.numpy()[:, mat_spec.bt_thickness_index].astype(np.float64)
+        fields["thickness"] = thickness
         if mat_spec.extract_shell_cell_fields is not None:
             st = np.asarray(b.state.numpy(), dtype=np.float64).reshape(b.n_elem, b.max_ipts, -1)
             mat_spec.extract_shell_cell_fields(st, b, fields)
@@ -314,8 +323,12 @@ class Shell4Handler(_ShellHandler):
     @staticmethod
     def _kernels(block: ElementBlock, prec: Precision) -> Dict[str, Any]:
         if block.formulation == 1:
+            flags = {p.variable_thickness for p in block.properties.values()}
+            if len(flags) != 1:
+                raise ValueError("Mixed shell thickness rules in one block")
             return _build_shell4_kernels(
                 block.law_type, block.failure_type, prec, type1_integration=block.type1_integration,
+                variable_thickness=flags.pop(),
             )
         if block.formulation == 24:
             from ._shell4_qeph_kernels import _build_shell4_qeph_kernels

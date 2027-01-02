@@ -11,7 +11,7 @@ from dataclasses import replace
 from graphlib import TopologicalSorter
 import importlib.util
 import inspect
-from itertools import product
+from itertools import islice, product
 import os
 from pathlib import Path
 import re
@@ -222,6 +222,30 @@ def _string_values(
             yield from decimal(node.value, spec)
         if spec == "" and node.conversion in (-1, ord("s")):
             yield from parts(node.value)
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+          and node.func.attr == "format" and 2 <= len(node.args) <= 64 and not node.keywords):
+        # Fold plain positional fields only. Do not execute a format string,
+        # resolve arbitrary attributes, or expand dynamic argument sequences.
+        # Bound both the alternatives per binding and the Cartesian product.
+        candidates = [tuple(islice(parts(arg), 64)) for arg in node.args]
+        for template in islice(parts(node.func.value), 64):
+            if len(template) > 4096:
+                continue
+            chunks = re.split(r"\{([0-9]{0,2})\}", template)
+            fields = chunks[1::2]
+            if not 2 <= len(fields) <= 64 or any("{" in s or "}" in s for s in chunks[::2]):
+                continue
+            if all(fields):
+                indices = [int(field) for field in fields]
+            elif not any(fields):
+                indices = list(range(len(fields)))
+            else:
+                continue
+            if max(indices) >= len(candidates):
+                continue
+            for values in islice(product(*candidates), 64):
+                if len(template) + sum(len(values[i]) for i in indices) <= 4096:
+                    yield "".join(s + values[i] for s, i in zip(chunks[:-1:2], indices, strict=True)) + chunks[-1]
     elif isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
         if isinstance(node.func, ast.Name) and refs is not None and refs.key(node.func) == "str":
             yield from decimal(node.args[0], "")
@@ -747,9 +771,12 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
                 key = node.args[1]
                 if references_id(key) or _string_value(key, strings) in fields:
                     raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
-            if (isinstance(node.func, ast.Attribute) and node.func.attr in {"startswith", "endswith"}
-                    and references_id(node)):
-                raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
+            for origin in refs.origins(node.func):
+                for method in refs.direct_targets(origin):
+                    if (isinstance(method, ast.Attribute)
+                            and method.attr in {"startswith", "endswith", "find", "rfind"}
+                            and (references_id(method.value) or references_id(node))):
+                        raise AssertionError(f"{path}:{node.lineno} {ast.unparse(node)}")
         if isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
         elif isinstance(node, ast.Call) and refs.key(node.func) in comparisons and len(node.args) == 2:
@@ -848,6 +875,9 @@ def _check_id_dispatch(tree: ast.Module, path: Path) -> None:
     'if str.startswith(p.prop_type, "beam"): pass',
     'kind = p.prop_type\nif str.endswith(kind, "beam"): pass',
     'if mat.law_type.startswith("law"): pass',
+    'if m.law_type.find("law36") >= 0: pass',
+    'find = m.law_type.find; find("law36") >= 0',
+    'kind = m.fail_type\nif str.rfind(kind, "fail") != -1: pass',
     'name = block.failure_type\nif name.startswith("fail_"): pass',
     'match block.law_type:\n    case "law99_future": pass',
     'if mat.law_type == "future_plastic": pass',
@@ -1266,6 +1296,19 @@ def test_shared_layers_no_concrete_material_or_failure_coupling() -> None:
 def test_concatenated_concrete_class_name(source: str) -> None:
     with pytest.raises(AssertionError, match="ElasticMaterial"):
         _check_concrete_references(ast.parse(source), Path("solver.py"), {"ElasticMaterial"})
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("source", [
+    'getattr(m, "{}{}".format("Hyperelastic", "Material"))',
+    'getattr(m, "{0}{1}".format("Hyperelastic", "Material"))',
+    'for prefix in ("Hyperelastic",): getattr(m, "{}{}".format(prefix, "Material"))',
+    'for prefix in ("Other", "Hyperelastic"): getattr(m, "{1}{0}".format("Material", prefix))',
+])
+def test_formatted_concrete_class_name(source: str) -> None:
+    tree = ast.parse(source)
+    with pytest.raises(AssertionError, match="HyperelasticMaterial"):
+        _check_concrete_references(tree, Path("solver.py"), {"HyperelasticMaterial"})
 
 
 @pytest.mark.host
@@ -2361,6 +2404,7 @@ def test_state_col_tables_match_registries(precision: str) -> None:
         spec = specs[law_type]
         assert cls.is_plane_stress == spec.is_plane_stress, cls.__name__
         assert cls.has_membrane_viscosity == spec.has_membrane_viscosity, cls.__name__
+        assert cls.supports_variable_thickness == (spec.bt_thickness_index is not None), cls.__name__
         if cls.supports_truss or cls.supports_beam:
             assert spec.young_modulus is not None
         if cls.supports_truss:

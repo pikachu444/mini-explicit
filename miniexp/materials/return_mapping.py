@@ -27,11 +27,13 @@ from miniexp.precision import Precision
 
 
 def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval: Any = None,
-                   *, uniaxial: bool = False, use_section_rate: bool = False) -> Any:
+                   *, uniaxial: bool = False, use_section_rate: bool = False,
+                   filter_rate: Any = None) -> Any:
     """Specialize the update at law construction time in the cached law factory."""
     f_t = prec.wp_float
     m_t = prec.wp_mat33
     segmented = first_interval is not None
+    filtered = filter_rate is not None
     min_shrink = 1e-32 if prec.name == "float64" else 1e-16
     nr_tol = 1e-10 if prec.name == "float64" else 1e-5
     bracket_tol = 1e-14 if prec.name == "float64" else 1e-6
@@ -81,6 +83,9 @@ def make_j2_update(prec: Precision, Params: Any, eval_yield: Any, first_interval
         elif params.rate_mode == 2:
             dev = D - (trD * third) * eye
             fixed_rate = wp.sqrt((f_t(2.0) * third) * wp.ddot(dev, dev))
+
+        if wp.static(filtered):
+            fixed_rate = filter_rate(fixed_rate, state[ip, 2], dt, params)
 
         ep_old = state[ip, 0]
         sy0, _h0, _dr0 = eval_yield(ep_old, fixed_rate, params, aux_f, aux_i)

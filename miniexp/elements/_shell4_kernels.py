@@ -191,20 +191,26 @@ def make_quad_geometry(prec: Precision, inertia_divisor: float, oriented: bool =
 @functools.lru_cache(maxsize=32)
 def _build_shell4_kernels(
     law_type: str, failure_type: Optional[str], prec: Precision,
-    *, type1_integration: bool = False,
+    *, type1_integration: bool = False, variable_thickness: bool = False,
 ) -> Dict[str, Any]:
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
     mat33_t = prec.wp_mat33
 
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
-    if mat_spec.needs_kinematics:
+    thickness_index = mat_spec.bt_thickness_index
+    if variable_thickness and (thickness_index is None or not type1_integration):
+        raise ValueError("Ithick=1 needs a compatible TYPE1 membrane law")
+    if mat_spec.needs_kinematics and thickness_index is None:
         raise ValueError(
             f"shell4 currently requires laws with needs_kinematics=False; "
             f"{law_type!r} is not yet supported on shell4"
         )
     MatParams = mat_spec.param_struct
     mat_g = mat_spec.tangent_shear
+    wave_state = mat_spec.bt_wave_state
+    if mat_spec.bt_update is not None:
+        call_mat_update = mat_spec.bt_update
 
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
@@ -213,6 +219,7 @@ def _build_shell4_kernels(
     Result = wp.types.vector(length=8, dtype=f_t)
     integrate = make_section(
         mat_spec, call_mat_update, fail_spec, prec, 5, type1_integration=type1_integration,
+        thickness_index=thickness_index if variable_thickness else None,
     )
     has_dm = mat_spec.has_membrane_viscosity
     add_viscosity = make_membrane_viscosity(prec, mat_spec) if has_dm else None
@@ -264,7 +271,12 @@ def _build_shell4_kernels(
         fail_p = fail_params_arr[elem_mat_idx[e]]
         prop_p = prop_params_arr[elem_prop_idx[e]]
         a0 = f_t(area0[e])
-        thk = prop_p.thickness
+        if wp.static(variable_thickness):
+            # OpenCourant engine/source/elements/shell/coque/ccoef3.F:71–87.
+            # Use the committed thickness for the entire step. Mass stays referential.
+            thk = prop_p.thickness * (f_t(1.0) + state[e * max_ipts, thickness_index])
+        else:
+            thk = prop_p.thickness
         n_ipts = prop_p.n_ipts
 
         # 1. Convected local frame & geometry at current x (for force scatter, HG, and dt)
@@ -358,10 +370,16 @@ def _build_shell4_kernels(
                 viscous[e] = vec3_t()
         if ok != 1:
             return
+        wave = vec3_t()
+        if wp.static(wave_state is not None):
+            c_sound, density = wave_state(mat_p, state, e * max_ipts)
+            wave = vec3_t(c_sound, density, thk)
+        else:
+            c_sound = call_sound_speed(mat_p, state, e * max_ipts)
         if wp.static(has_dm):
             res, visc_work = add_viscosity(
                 e, viscous, rate, res, area, dt_old, mat_p, prop_p,
-                wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t),
+                wp.identity(n=3, dtype=f_t), wp.identity(n=3, dtype=f_t), wave,
             )
             dE_int += visc_work
         n_xx, n_yy, n_xy = res[0], res[1], res[2]
@@ -395,7 +413,8 @@ def _build_shell4_kernels(
 
         # 6. Orthogonal Belytschko-Tsay viscous + stiffness hourglass control
         rho_cur = mat_p.rho * (a0 / area)
-        c_sound = call_sound_speed(mat_p, state, e * max_ipts)
+        if wp.static(variable_thickness):
+            rho_cur *= prop_p.thickness / thk
         g_eff = mat_g(mat_p, state, e * max_ipts)
         dE_hg = wp.float64(0.0)
         xh = -xl1 + xl2 - xl3

@@ -23,11 +23,13 @@ class Material:
     law_type: str = field(init=False)
 
     is_plane_stress: ClassVar[bool] = False
+    supports_oriented_qeph: ClassVar[bool] = False
     has_membrane_viscosity: ClassVar[bool] = False
     requires_layered_shell: ClassVar[bool] = False
     supports_truss: ClassVar[bool] = False
     supports_beam: ClassVar[bool] = False
     supports_rate_dependent_failure: ClassVar[bool] = True
+    supports_variable_thickness: ClassVar[bool] = False
 
     def contact_bulk_modulus(self) -> float:
         """Solid contact modulus in pressure units (OpenCourant PM(32))."""
@@ -62,6 +64,10 @@ class Material:
         if elem_type == "beam" and not self.supports_beam:
             raise ValueError(f"{self.law_type} does not support beam elements")
         shell = getattr(prop, "prop_type", None) == "shell"
+        if elem_type in ("shell4", "tri3") and not shell:
+            raise ValueError(f"{type(prop).__name__} does not support {elem_type}, expected ShellProperty")
+        if shell and prop.variable_thickness and not self.supports_variable_thickness:
+            raise ValueError(f"Ithick=1 is unsupported for {self.law_type}")
         if not self.is_plane_stress:
             if shell and prop.has_orientation:
                 raise ValueError("Oriented shells require a plane-stress material")
@@ -73,11 +79,12 @@ class Material:
             # TYPE1 bending work requires both stresses in the element frame.
             raise ValueError(f"TYPE1 integration is incompatible with plane-stress law {self.law_type}")
         if elem_type == "shell4" and prop.ishell == 24:
-            # QEPH limits hourglass forces with a von Mises surface and scalar E.
-            raise ValueError(f"Anisotropic QEPH (Ishell=24) unsupported for {self.law_type}")
+            if prop.plies or not self.supports_oriented_qeph:
+                raise ValueError(f"Anisotropic QEPH (Ishell=24) unsupported for {self.law_type}")
         if self.requires_layered_shell and not prop.plies:
             raise ValueError(f"{self.law_type} requires a layered shell with at least one ply")
-        if not self.has_membrane_viscosity and prop.dm:
+        if prop.dm and not (self.has_membrane_viscosity or
+                            (self.supports_oriented_qeph and prop.ishell == 24)):
             raise ValueError(f"Membrane viscosity Dm is unsupported for {self.law_type}")
         if any(ply.material_id not in (None, self.mat_id) for ply in prop.plies):
             raise ValueError("Each ply material_id must match the part material")

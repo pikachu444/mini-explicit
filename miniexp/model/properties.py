@@ -245,6 +245,7 @@ class ShellProperty(Property):
     oriented: bool = False
     dm: float = 0.0
     type1_integration: bool = False
+    variable_thickness: bool = False
 
     def contact_surface_topology(self, elem_type: str) -> tuple[tuple[int, ...], ...]:
         self.validate_for_element(elem_type)
@@ -303,8 +304,8 @@ class ShellProperty(Property):
         shell_hourglass_columns(elem_type, formulation)
         return int(formulation)
 
-    def block_group_key(self, elem_type: str) -> tuple[int, bool]:
-        return self.formulation_for(elem_type), self.type1_integration
+    def block_group_key(self, elem_type: str) -> tuple[int, bool, bool]:
+        return self.formulation_for(elem_type), self.type1_integration, self.variable_thickness
 
     def estimate_block_bytes(self, block: Any, fsize: int) -> int:
         hg = shell_hourglass_columns(block.elem_type, block.formulation)
@@ -318,6 +319,10 @@ class ShellProperty(Property):
                 + block.shell_property_bytes(fsize) + corners)
 
     def integration_points(self) -> int:
+        if not isinstance(self.variable_thickness, bool):
+            raise ValueError("Shell variable_thickness must be a bool")
+        if self.variable_thickness and (not self.type1_integration or self.ishell != 1 or self.n_ipts != 1):
+            raise ValueError("Ithick=1 requires a TYPE1 BT membrane with one point")
         if self.ishell == 24 and self.dm not in (0., .015):
             raise ValueError("QEPH membrane viscosity Dm must be 0 or 0.015")
         if not all(isinstance(ply, ShellPly) for ply in self.plies):

@@ -1229,8 +1229,9 @@ def test_m3_rad_zeril_filter(tmp_path: Path) -> None:
 def test_m3_rad_multirate_filter(tmp_path: Path) -> None:
     rows = ["2e11 0.3", "2 0", "0", "7 8", "1 1", "0 10"]
     cards = _material_cards("LAW36", rows) + "\n/FUNCT/8\ndynamic\n0 2e8\n0.1 3e8"
-    with pytest.raises(ValueError, match="10 kHz.*TabulatedPlasticMaterial"):
-        _read_cards(tmp_path, cards)
+    mat = _read_cards(tmp_path, cards).materials[1]
+    assert mat.rate_cutoff == 10000 and mat.rate_mode == "deviatoric"
+    assert [rate for rate, _, _ in mat.curves] == [0, 10]
 
 
 @pytest.mark.host

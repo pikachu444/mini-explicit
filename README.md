@@ -48,8 +48,9 @@ $env:MINIEXP_PRECISION="float32"
   - `LAW1` (`/MAT/LAW1`, `/MAT/ELAST`): 등방성 선형 탄성
   - `LAW2` (`/MAT/LAW2`, `/MAT/PLAS_JOHNS`): Johnson-Cook 탄소성 (`ICC=1/2`, `sigma_max`, `rate_mode`)
   - `PLAS_ZERIL` (`/MAT/PLAS_ZERIL`): 등온 BCC Zerilli-Armstrong (`.rad`에서는 필터링 제약으로 `C1*C4=0`만 허용, Python API에서 비필터 다중 조합 가능)
-  - `LAW36` (`/MAT/LAW36`, `/MAT/PLAS_TAB`): 구간 선형 테이블 탄소성 (`.rad`는 단일 커브, Python API는 다중 변형률 속도 커브 및 선형/로그 보간 지원; ⚠️ 인위적 극단 입력(`synthetic adversarial`) 케이스 `R6-H02`/`R6-H03`/`R6-M01`은 `float64`에서도 재현 가능 — [docs/known_issues.md](docs/known_issues.md) 참조, 검증된 표준 덱 범위에서만 사용 권장)
+  - `LAW36` (`/MAT/LAW36`, `/MAT/PLAS_TAB`)은 구간 선형 테이블 탄소성을 지원합니다. HEX8·TET4의 `.rad` 입력은 단일 곡선 또는 [속도별 2–100개 곡선](docs/m15_law36.md)을 받습니다. 다중 곡선은 선형 속도 보간과 편차 변형률 속도 필터(기본 10 kHz)를 사용합니다. Python API는 기본적으로 필터 없이 선형·로그 보간을 지원합니다. 극단적인 입력에서는 `float64`에서도 [R6-H02·H03·M01](docs/known_issues.md)이 재현될 수 있습니다.
   - `LAW44` (`/MAT/LAW44`, `/MAT/COWPER`): Cowper-Symonds 속도 의존 탄소성
+  - [BT 셸의 점탄성·고무](docs/m15_bt.md)는 TYPE1, Ishell=1, Ismstr=2, 명시 Iplas=1에서 지원합니다. 변동 두께 막(Ithick=1, N=1)은 LAW34 단일 전단 이완항 또는 LAW42 단일 Neo-Hookean 항(α=2, Iform=1)을 사용합니다. 고정 두께(Ithick=0, N=3)는 LAW34만 지원합니다. 변동 두께와 접촉·타이·강체를 함께 사용할 수 없습니다.
   - `LAW34` / `/VISC/PRONY` (`/MAT/LAW34`, `/MAT/BOLTZMAN`, `/VISC/PRONY`): Boltzmann 및 최대 6항 전단+체적 Prony 점탄성 (정확 지수 적분기 + 정밀도별 `phi1` Taylor 가드)
   - `LAW70` (`/MAT/LAW70`, `/MAT/FOAM_TAB`): 테이블형 압축성 폼 (`iflag=0..4` 제하·이력, lock-up, `E` 진화)
   - `LAW42` (`/MAT/LAW42`, `/MAT/OGDEN`): Ogden / Mooney-Rivlin / Neo-Hookean 초탄성 고무 (중간시점 Cayley $\mathbf{F}$, 3×3 대칭 Jacobi 고유분해, `P_FAC`, 동적 `GTMAX` 음속)
