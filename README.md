@@ -3,6 +3,8 @@
 Python + NVIDIA Warp 기반의 경량 범용 explicit FEM 솔버입니다.  
 입력 파일(`.rad`, [제한된 LS-DYNA `.k`](docs/m20.md))이나 범용 `Model` API로 격자·물성·요소·접촉을 바꿔 실행할 수 있습니다.
 
+[전체 로드맵 상태표](docs/roadmap_status.md) · [단계별 검증 결과](docs/project_status.md) · [미해결 문제와 재현 방법](docs/known_issues.md) · [설계 결정](docs/decisions.md)
+
 ## 라이선스 및 출처 (AGPL v3)
 
 이 프로젝트는 **OpenCourant** ([OpenCourant/OpenCourant](https://github.com/OpenCourant/OpenCourant), OpenRadioss 커뮤니티 포크, 참조 리비전 `b86362f3e70a24fd6bc0d7b0cfdfaf8dd810d592`)의 명시적 유한요소 알고리즘과 정식화를 참조·재작성한 **GNU AGPL v3 파생 저작물**입니다.
@@ -121,12 +123,12 @@ $env:MINIEXP_PRECISION="float32"
 .venv\Scripts\python.exe -m examples.run_solver examples/m12_tension/impvel/xpull_0000.rad --out output/xpull
 ```
 
-### [후속 로드맵](PLAN.md#roadmap)
+### [M20까지의 개발 현황](docs/roadmap_status.md)
 
-1. **M12b** — `/RBODY` 강체 공구의 압입을 검증할 예정입니다.
-2. **M13 → M13.5** — 문제 규모별 CPU·CUDA 성능을 측정한 뒤 AMD Radeon 가속의 타당성을 검증합니다. Radeon 지원 여부는 아직 정해지지 않았습니다.
-3. **[M14](docs/m14.md)–M19** — 중력·압력과 하중 좌표계부터 기존 기능 조합, 요소·재료·파손·조립체 및 실제 입력 덱의 검증 범위를 넓힙니다.
-4. **[M20](docs/m20.md)** — LS-DYNA 쉼표 형식의 일부 카드를 공통 모델로 직접 읽습니다. 검증 범위는 [개발 현황](docs/project_status.md)을 참조하세요.
+[계획](PLAN.md#roadmap)에 따른 M20까지의 작업을 마쳤습니다. 릴리스 검증은 남아 있습니다.
+[M19 원본 입력 조사](docs/m19_inventory.md)에서 검사한 Starter 81개는 모두 모델 생성 전에 거부됐습니다.
+[M20](docs/m20.md)은 지원하는 쉼표 형식의 `.k`와 대응 `.rad`의 결과를 같은 솔버에서 비교했습니다.
+상용 LS-DYNA 솔버와의 수치 대조는 수행하지 않았습니다.
 
 ### LS-DYNA 입력 예시
 
