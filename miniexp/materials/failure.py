@@ -4,6 +4,7 @@
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - engine/source/materials/mat/mat025/mat25_tsaiwu_c.F90
 #   - engine/source/materials/mat/mat025/sigeps25c.F
+#   - engine/source/materials/mat/mat028/sigeps28.F
 #   - engine/source/materials/fail/johnson_cook/fail_johnson.F
 #   - engine/source/materials/mat_share/mulaw.F90
 #   - engine/source/materials/mat_share/mmain.F90
@@ -19,6 +20,7 @@ closure capture so there is zero runtime branching inside element kernels.
 
 Supported failure models:
   - `none`: no failure check (`n_fail_state = 0`)
+  - `fail_honeycomb`: component strain rupture (`n_fail_state = 1`, binary)
   - `fail_composite`: LAW25 rupture latch or directional damage cap (`n_fail_state = 1`)
   - `fail_plastic_strain`: deletes element when `eps_p >= eps_p_max` (`n_fail_state = 1`: damage)
   - `fail_johnson_cook`: OpenCourant `/FAIL/JOHNSON` cumulative damage (`n_fail_state = 1`: damage)
@@ -33,9 +35,10 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 import warp as wp
 
-from miniexp.materials.base import FailureLawSpec
+from miniexp.materials.base import FailureLawSpec, check_parameter_range
 from miniexp.model import (
-    CompositeFailure, CompositeShellMaterial, FailureModel, JohnsonCookFailure, PlasticStrainFailure,
+    CompositeFailure, CompositeShellMaterial, FailureModel, HoneycombFailure,
+    JohnsonCookFailure, PlasticStrainFailure,
 )
 from miniexp.precision import Precision
 
@@ -284,9 +287,49 @@ def make_composite_failure_spec(prec: Precision) -> FailureLawSpec:
     )
 
 
+@functools.lru_cache(maxsize=4)
+def make_honeycomb_failure_spec(prec: Precision) -> FailureLawSpec:
+    """Strict tensile and tensor shear limits (sigeps28.F:210–216)."""
+    f_t, v_t, m_t = prec.wp_float, prec.wp_vec3, prec.wp_mat33
+
+    @wp.struct
+    class HoneycombFailParams:
+        normal: v_t
+        shear: v_t
+
+    @wp.func
+    def check_failure(
+        sigma: m_t, state: wp.array2d(dtype=f_t), fail_state: wp.array2d(dtype=f_t),
+        ip: wp.int32, dt: f_t, fp: HoneycombFailParams,
+    ) -> wp.int32:
+        if dt > f_t(0.0):
+            for i in range(3):
+                if ((fp.normal[i] > f_t(0.0) and state[ip, i] > fp.normal[i])
+                        or (fp.shear[i] > f_t(0.0)
+                            and f_t(0.5) * wp.abs(state[ip, i + 3]) > fp.shear[i])):
+                    fail_state[ip, 0] = f_t(1.0)
+        return wp.int32(fail_state[ip, 0])
+
+    def pack_params(fail: HoneycombFailure) -> HoneycombFailParams:
+        if not isinstance(fail, HoneycombFailure):
+            raise ValueError("HoneycombFailure parameter object is required")
+        fail.validate()
+        check_parameter_range(fail.limits, prec, "HoneycombFailure")
+        p = HoneycombFailParams()
+        p.normal = v_t(*fail.limits[:3])
+        p.shear = v_t(*fail.limits[3:])
+        return p
+
+    return FailureLawSpec(
+        fail_type="fail_honeycomb", n_fail_state=1, param_struct=HoneycombFailParams,
+        pack_params=pack_params, check_failure=check_failure,
+    )
+
+
 FAILURE_FACTORIES: Dict[str, Callable[[Precision], FailureLawSpec]] = {
     "none": make_no_failure_spec,
     "fail_composite": make_composite_failure_spec,
+    "fail_honeycomb": make_honeycomb_failure_spec,
     "fail_plastic_strain": make_plastic_strain_failure_spec,
     "fail_johnson_cook": make_johnson_cook_failure_spec,
 }

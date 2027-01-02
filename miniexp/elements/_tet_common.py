@@ -21,6 +21,7 @@ from miniexp.elements._common import (
     pack_scalar_properties,
     run_block_init_geom,
     upload_block_indices,
+    validate_solid_sections,
 )
 from miniexp.elements._tet_kernel_common import merge_tet_forces
 from miniexp.model import ElementBlock
@@ -78,6 +79,7 @@ class TetHandler:
         conn, elem_ids = upload_block_indices(block, self.elem_type, len(nodes), device)
         if block.orientations is not None:
             raise ValueError(f"{self.elem_type} does not support per-element orientations")
+        validate_solid_sections(block, nodes)
         kernels = self.build_kernels(block.law_type, block.failure_type, prec)
         mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
         elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density = (

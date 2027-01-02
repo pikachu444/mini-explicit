@@ -4,6 +4,7 @@
 # Reference: OpenCourant (https://github.com/OpenCourant/OpenCourant)
 #   - starter/source/materials/mat/mat002/hm_read_mat02_jc.F90
 #   - starter/source/materials/mat/mat002/hm_read_mat02_zerilli.F90
+#   - starter/source/materials/mat/mat028/hm_read_mat28.F
 #   - starter/source/materials/mat/mat036/hm_read_mat36.F
 #   - hm_cfg_files/config/CFG/radioss2017/MAT/matl36_plas_tab.cfg
 #   - hm_cfg_files/config/CFG/radioss2025/MAT/matl2_plas_johns.cfg
@@ -34,11 +35,11 @@ from typing import TYPE_CHECKING, List
 
 from miniexp.io.units import parse_unit_factor
 from miniexp.model import (
-    CowperSymondsMaterial, ElasticMaterial, JohnsonCookMaterial, Model,
+    CowperSymondsMaterial, ElasticMaterial, HoneycombFailure, HoneycombMaterial, JohnsonCookMaterial, Model,
     TabulatedPlasticMaterial, ZerilliArmstrongMaterial, _check_int32_id,
 )
 from ._material_helpers import _BLANK, _F, _I, _check_cards, _material_header
-from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints
+from .cards import _parse_id, _parse_mixed_row, _parse_row_floats, _parse_row_ints, _row_ctx
 from .materials_nonlinear import (
     _PendingLaw70,
     _PendingViscProny,
@@ -99,6 +100,57 @@ def _parse_mat_law2(st: _RadState, hdr: List[str], lines: List[str], lineno: int
         mat_id=mid, name=name, rho=rho, E=E, nu=nu, A=A, B=B, n=n or 1.0,
         eps_max=eps_max, sigma_max=sig_max, C=C, eps0_dot=eps0 or 1.0, rate_mode="total", icc=int(icc or 1),
     ))
+
+
+@dataclass
+class _PendingLaw28:
+    material: HoneycombMaterial
+    curve_id: int
+    scale: float
+    ctx: str
+
+    def resolve(self, model: Model) -> None:
+        if self.curve_id not in model.curves:
+            raise KeyError(f"{self.ctx}: Undefined curve ID={self.curve_id}")
+        y = model.curves[self.curve_id].y
+        if y[0] <= 0 or not (y == y[0]).all():
+            raise ValueError(f"{self.ctx}: LAW28 requires a positive constant /FUNCT/{self.curve_id}")
+        self.material.cap = self.scale * float(y[0])
+
+
+def _parse_mat_law28(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    """hm_read_mat28.F:110-180. FScale has pressure units and strain limits are dimensionless."""
+    ctx = st._ctx(hdr, lineno)
+    _check_cards(lines, 8, 8, ctx)
+    if len(hdr) != 3:
+        raise ValueError(f"Expected /MAT/LAW28/<mat_id> in {ctx}")
+    mid = _parse_id(hdr[2], "mat_id", ctx)
+    rho, ref = _parse_row_floats(lines[1], 2, ctx=_row_ctx(lines, 1, ctx))
+    normal = _parse_row_floats(lines[2], 3, ctx=_row_ctx(lines, 2, ctx))
+    shear = _parse_row_floats(lines[3], 3, ctx=_row_ctx(lines, 3, ctx))
+    E = normal[0]
+    if ref or E <= 0 or normal != [E] * 3 or shear != [E / 2] * 3:
+        raise ValueError(f"LAW28 requires default reference density, equal E>0 and G=E/2 in {ctx}")
+    ids, scales, limits = [], [], []
+    for row in (4, 6):
+        a, b, c, flag, *factors = _parse_mixed_row(
+            lines[row], [_I] * 4 + [_F] * 3, required=4, ctx=_row_ctx(lines, row, ctx),
+        )
+        if flag != 1:
+            raise ValueError(f"LAW28 requires Iflag=1 in {_row_ctx(lines, row, ctx)}")
+        ids.extend((a, b, c))
+        scales.extend(factor or 1.0 for factor in factors)
+        limits.extend(_parse_row_floats(lines[row+1], 3, ctx=_row_ctx(lines, row+1, ctx)))
+    if len(set(ids)) != 1 or ids[0] <= 0 or len(set(scales)) != 1 or scales[0] <= 0:
+        raise ValueError(f"LAW28 requires one common positive curve ID and pressure scale in {ctx}")
+    cid = _check_int32_id(ids[0], "curve_id", ctx)
+    material = HoneycombMaterial(mid, lines[0].strip() or f"mat_{mid}", rho, E=E)
+    st.model.add_material(material)
+    st.law28_raw.append(_PendingLaw28(material, cid, scales[0], ctx))
+    if any(limits):
+        failure = HoneycombFailure(mid, mid, limits=tuple(limits))
+        failure.validate()
+        st.model.add_failure(failure)
 
 
 @dataclass

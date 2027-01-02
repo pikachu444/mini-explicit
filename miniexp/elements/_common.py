@@ -72,6 +72,27 @@ def upload_block_indices(
     return wp.array(conn, dtype=wp.int32, device=device), wp.array(elem_ids, dtype=wp.int32, device=device)
 
 
+def validate_solid_sections(block: ElementBlock, nodes: Any) -> None:
+    """Direct block callers can bypass Model.validate and its orientation checks."""
+    if not (any(m.requires_aligned_orthotropic for m in block.materials.values())
+            or any(getattr(p, "aligned_orthotropic", False) for p in block.properties.values())):
+        return
+    if not block.properties or not block.materials:
+        raise ValueError("Oriented solid block requires materials and properties")
+    prop = next(iter(block.properties.values()))
+    for material in block.materials.values():
+        material.validate_section(block.elem_type, prop)
+    representative = next(iter(block.materials.values()))
+    for section in block.properties.values():
+        representative.validate_section(block.elem_type, section)
+    # Every element of a homogeneous oriented block has the same initial basis.
+    # Only direct callers without host coordinates need a device readback.
+    prop.validate_for_element(
+        block.elem_type, block,
+        lambda: nodes.numpy() if isinstance(nodes, wp.array) else np.asarray(nodes),
+    )
+
+
 def _lookup_sorted_indices(keys: Sequence[int], values: np.ndarray, label: str) -> np.ndarray:
     """Map IDs to dense indices in sorted `keys`, failing fast on unknown IDs."""
     arr_keys = _as_checked_int32(keys, f"ElementBlock {label} keys", copy=False)

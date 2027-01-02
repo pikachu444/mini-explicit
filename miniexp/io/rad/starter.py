@@ -41,13 +41,14 @@ from .contact import _PendingType7, _parse_grshel, _parse_surface, _parse_type7
 from .edge_contact import _PendingType11, _parse_line_edge, _parse_type11
 from .symmetric_contact import _PendingSymmetricContact, _parse_symmetric_contact
 from .tied import _PendingType2, _parse_type2
-from .properties import _parse_prop_shell, _parse_prop_solid
+from .properties import _parse_prop_shell, _parse_prop_solid, _parse_prop_type6
 from .properties_1d import (
     _PendingSpringCurve, _parse_prop_beam, _parse_prop_spr_beam, _parse_prop_spring, _parse_prop_truss,
 )
 from .materials_shell import _PendingLaw43, _parse_mat_law25, _parse_mat_law32, _parse_mat_law43
 from .materials import (
-    _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct,
+    _PendingLaw28, _PendingLaw36, _PendingLaw70, _PendingViscProny, _parse_fail_johnson, _parse_funct,
+    _parse_mat_law28,
     _parse_mat_law1, _parse_mat_law2, _parse_mat_law34, _parse_mat_law36, _parse_mat_law42,
     _parse_mat_law44, _parse_mat_law70, _parse_mat_plas_zeril, _parse_visc_prony,
 )
@@ -96,6 +97,7 @@ class _RadState:
     rwall_raw: List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float], float, int, str]] = field(
         default_factory=list
     )
+    law28_raw: List[_PendingLaw28] = field(default_factory=list)
     law36_raw: List[_PendingLaw36] = field(default_factory=list)
     law43_raw: List[_PendingLaw43] = field(default_factory=list)
     shell_flags: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # raw Ithick, Iplas
@@ -413,6 +415,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     **{f"PROP/{key}": _parse_prop_spring for key in ("TYPE4", "TYPE04", "SPRING")},
     "PROP/TYPE13": _parse_prop_spr_beam,
     "PROP/SPR_BEAM": _parse_prop_spr_beam,
+    "PROP/TYPE6": _parse_prop_type6,
     "PROP/SOLID": _parse_prop_solid,
     "PROP/TYPE14": _parse_prop_solid,
     "PROP/SHELL": _parse_prop_shell,
@@ -438,6 +441,7 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "MAT/PLAS_ZERIL": _parse_mat_plas_zeril,
     "MAT/LAW25": _parse_mat_law25,
     "MAT/COMPSH": _parse_mat_law25,
+    "MAT/LAW28": _parse_mat_law28,
     "MAT/LAW32": _parse_mat_law32,
     "MAT/HILL": _parse_mat_law32,
     "MAT/LAW34": _parse_mat_law34,

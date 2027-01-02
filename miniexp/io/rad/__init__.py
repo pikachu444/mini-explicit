@@ -15,6 +15,7 @@ Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /PENTA6, /TETRA4, /TETRA10, /SHELL
 /TRUSS, /BEAM, /SPRING, /PROP/TYPE2, TYPE3, TYPE4 and TYPE13,
 /PROP/SHELL or /PROP/TYPE1 (Ishell 1/24, Ish3n 1/2), /PROP/SOLID or
 /PROP/TYPE14 (Isolid 1 or 24, elastic HEPH and legacy inelastic FB), /FUNCT,
+/PROP/TYPE6 with /MAT/LAW28 (aligned Isolid=1 bricks and a common constant stress cap),
 /CLOAD (global X/Y/Z time function with unit Ascalex and flat final interval),
 /GRAV (global or /SKEW/FIX X/Y/Z), /PLOAD (follower pressure on /SURF/SEG),
 /IMPVEL and /IMPDISP (global translation), /TH/NODE (explicit D, V and

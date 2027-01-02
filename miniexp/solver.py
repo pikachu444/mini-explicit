@@ -361,7 +361,13 @@ class Solver(_ContactOrchestrator):
         if self.element_blocks:
             x0_f64_dev = wp.array(self._x0_host, dtype=wp.vec3d, device=self.device)
             for block, handler in zip(self.element_blocks, block_handlers):
-                bstate = handler.init_block(block, x0_f64_dev, self.device, self.prec)
+                # Section checks can reuse the source of the shared coordinate
+                # upload instead of downloading the full mesh for each block.
+                init_block = handler.init_block
+                options = {}
+                if getattr(init_block, "accepts_host_reference", False):
+                    options["host_reference"] = self._x0_host
+                bstate = init_block(block, x0_f64_dev, self.device, self.prec, **options)
                 # Optional predictors retain references to live nodal buffers,
                 # including mass changes during active-element reassembly.
                 bind_dynamics = getattr(handler, "bind_nodal_dynamics", None)

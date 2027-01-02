@@ -13,6 +13,8 @@
 #   - hm_cfg_files/config/CFG/radioss2026/PROP/prop_p11_sh_sandw.cfg
 #   - engine/source/elements/sh3n/coquedk/cncoef3.F
 #   - starter/source/properties/solid/hm_read_prop14.F
+#   - starter/source/properties/solid/hm_read_prop06.F
+#   - hm_cfg_files/config/CFG/radioss2023/PROP/prop_p6_sol_orth.cfg
 # Original OpenRadioss / OpenCourant work copyright Altair Engineering Inc.,
 # Siemens (2026), and OpenCourant contributors under GNU AGPL v3.
 
@@ -90,6 +92,37 @@ def _read_layup(
                 material_id=_check_int32_id(int(mid), "ply material ID", ctx),
             ))
     return (vx, vy, vz), 0.0, tuple(plies)
+
+
+def _parse_prop_type6(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    """One-point orthotropic bricks, with material axes along the brick edges."""
+    ctx = st._ctx(hdr, lineno)
+    if len(hdr) != 3 or len(lines) < 4:
+        raise ValueError(f"Expected /PROP/TYPE6/<prop_id> with orientation in {ctx}")
+    prop_id = _parse_id(hdr[2], "prop_id", ctx)
+    _reject_extra_rows(lines, 6, ctx)
+    isolid, ismstr, *options = _parse_mixed_row(
+        lines[1], [_I, _I, _BLANK] + [_I] * 5 + [_F], ctx=_row_ctx(lines, 1, ctx),
+    )
+    if isolid != 1 or ismstr != 2 or any(options):
+        raise ValueError(f"TYPE6 requires Isolid=1, Ismstr=2 and default options in {_row_ctx(lines, 1, ctx)}")
+    qa, qb, h = _parse_row_floats(lines[2], 3, ctx=_row_ctx(lines, 2, ctx))
+    if min(qa, qb, h) < 0:
+        raise ValueError(f"Negative TYPE6 viscosity in {_row_ctx(lines, 2, ctx)}")
+    axes = _parse_mixed_row(lines[3], [_F] * 3 + [_I] * 3, ctx=_row_ctx(lines, 3, ctx))
+    if axes != [0, 0, 0, 0, 1, 0]:
+        raise ValueError(f"TYPE6 requires Ip=1 and no other orientation options in {_row_ctx(lines, 3, ctx)}")
+    for row, count in ((4, 4), (5, 5)):
+        if row < len(lines) and any(_parse_row_floats(lines[row], count, ctx=_row_ctx(lines, row, ctx))):
+            raise ValueError(f"Unsupported TYPE6 angle, projection or deletion options in {_row_ctx(lines, row, ctx)}")
+    st.property_ctx[prop_id] = ctx
+    st.solid_ismstr[prop_id] = int(ismstr)
+    st.solid_viscosity[prop_id] = qa, qb, h
+    # hm_read_prop06.F:390-403 uses viscous hourglass control for Isolid=1.
+    st.model.add_property(SolidProperty(
+        prop_id, lines[0].strip() or f"prop_{prop_id}", isolid=1, aligned_orthotropic=True,
+        q1_quad=qa or 1.1, q2_lin=qb or .05, hg_visc=h or .1, hg_stiff=0.,
+    ))
 
 
 def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:

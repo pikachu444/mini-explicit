@@ -14,6 +14,7 @@ from miniexp.materials.law01_elastic import make_law01_spec
 from miniexp.materials.law02_johnson_cook import make_law02_spec
 from miniexp.materials.law02_zerilli_armstrong import make_law02_za_spec
 from miniexp.materials.law25_composite import make_law25_spec
+from miniexp.materials.law28_honeycomb import make_law28_spec
 from miniexp.materials.law32_hill import make_law32_spec
 from miniexp.materials.law34_viscoelastic import make_law34_spec
 from miniexp.materials.law36_plas_tab import make_law36_spec
@@ -28,6 +29,7 @@ MATERIAL_FACTORIES: Dict[str, object] = {
     "law02_johnson_cook": make_law02_spec,
     "law02_zerilli_armstrong": make_law02_za_spec,
     "law25_composite": make_law25_spec,
+    "law28": make_law28_spec,
     "law32_hill": make_law32_spec,
     "law34_viscoelastic": make_law34_spec,
     "law36_plas_tab": make_law36_spec,

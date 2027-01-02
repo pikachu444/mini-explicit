@@ -2447,7 +2447,7 @@ def test_state_col_tables_match_registries(precision: str) -> None:
     from miniexp.materials.failure import FAILURE_FACTORIES, get_failure_spec
     from miniexp.model.materials import (
         FAILURE_ALLOWED_LAWS, FAILURE_REQUIRED_PLASTIC_COLS, FAILURE_STATE_COLS,
-        LAW_PLASTIC_STATE_COLS, LAW_STATE_COLS, _validate_failure_state_cols,
+        LAW_PLASTIC_STATE_COLS, LAW_STATE_COLS, _validate_failure_state_cols, resolve_state_cols,
     )
     from miniexp.model.shell_materials import PLANE_STRESS_LAWS
     from miniexp.precision import get_precision
@@ -2489,12 +2489,19 @@ def test_state_col_tables_match_registries(precision: str) -> None:
     assert set(FAILURE_REQUIRED_PLASTIC_COLS) == set(FAILURE_FACTORIES) - {"none"}
     assert FAILURE_REQUIRED_PLASTIC_COLS == {
         "fail_plastic_strain": 1, "fail_johnson_cook": 3, "fail_composite": 0,
+        "fail_honeycomb": 0,
     }
-    assert FAILURE_ALLOWED_LAWS == {"fail_composite": frozenset({"law25_composite"})}
+    assert FAILURE_ALLOWED_LAWS == {
+        "fail_composite": frozenset({"law25_composite"}),
+        "fail_honeycomb": frozenset({"law28"}),
+    }
+    assert resolve_state_cols("law28", "fail_honeycomb") == (12, 1)
     for law, cols in LAW_PLASTIC_STATE_COLS.items():
         valid = {"none"}
         if law == "law25_composite":
             valid.add("fail_composite")
+        if law == "law28":
+            valid.add("fail_honeycomb")
         if cols >= 1:
             valid.add("fail_plastic_strain")
         if cols >= 3:
@@ -2795,6 +2802,7 @@ def test_persistent_block_and_wall_estimates(device: str, precision: str) -> Non
     from miniexp.contact.rwall import RigidWallHandler
     from miniexp.materials import MATERIAL_FACTORIES, get_material_spec
     from miniexp.model import (
+        HoneycombFailure, HoneycombMaterial,
         CompositeFailure, CowperSymondsMaterial, HyperelasticMaterial, ShellPly, ShellProperty,
         TabulatedFoamMaterial, TabulatedPlasticMaterial, ViscoelasticMaterial, ZerilliArmstrongMaterial,
     )
@@ -2809,6 +2817,7 @@ def test_persistent_block_and_wall_estimates(device: str, precision: str) -> Non
         JohnsonCookMaterial(1, "jc", 7800., E=2e11, A=2e8),
         ZerilliArmstrongMaterial(1, "za", 7800., E=2e11, C0=2e8),
         _material(failure=CompositeFailure(1, 1, wp_max=1.e6)),
+        HoneycombMaterial(1, "core", 100., E=1.e6, cap=1.e4),
         _coupon(32),
         ViscoelasticMaterial(1, "visco", 1000., K_inf=1e9, G_inf=1e8),
         TabulatedPlasticMaterial(1, "tab", 7800., E=2e11,
@@ -2826,15 +2835,26 @@ def test_persistent_block_and_wall_estimates(device: str, precision: str) -> Non
             shell = family in ("shell4", "tri3")
             if (shell and spec.needs_kinematics) or (not shell and spec.is_plane_stress):
                 continue
+            if mat.requires_aligned_orthotropic and family != "hex8":
+                continue
             handler = get_element_handler(family)
             model = Model()
-            model.add_nodes(np.zeros((handler.nodes_per_elem, 3)))
+            if mat.requires_aligned_orthotropic:
+                model.add_nodes([(x, y, z) for z in (0, 1)
+                                 for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))])
+            else:
+                model.add_nodes(np.zeros((handler.nodes_per_elem, 3)))
             model.add_material(mat)
+            if mat.requires_aligned_orthotropic:
+                model.add_failure(HoneycombFailure(1, 1, limits=(.01,) * 6))
             if spec.n_plastic_state:
                 model.add_failure(JohnsonCookFailure(1, 1, D1=.5))
             plies = (ShellPly(0., .01),) if mat.requires_layered_shell else ()
-            model.add_property(ShellProperty(1, thickness=.01, n_ipts=1, plies=plies)
-                               if shell else SolidProperty(1))
+            if mat.requires_aligned_orthotropic:
+                model.add_property(SolidProperty(1, isolid=1, aligned_orthotropic=True))
+            else:
+                model.add_property(ShellProperty(1, thickness=.01, n_ipts=1, plies=plies)
+                                   if shell else SolidProperty(1))
             model.add_part(Part(1, "part", 1, 1))
             model.add_elements(family, 1, [list(range(handler.nodes_per_elem))])
             block, = model.build_element_blocks()

@@ -21,6 +21,7 @@ from miniexp.elements._common import (
     pack_scalar_properties,
     run_block_init_geom,
     upload_block_indices,
+    validate_solid_sections,
 )
 from miniexp.model import ElementBlock
 from miniexp.precision import Precision
@@ -58,6 +59,12 @@ class StabilizedSolidState:
     _x0_init: Any = None
 
 
+def _accepts_host_reference(init_block: Any) -> Any:
+    """Opt in on the implementation, so subclasses may still override the four-argument API."""
+    init_block.accepts_host_reference = True
+    return init_block
+
+
 class StabilizedSolidHandler:
     """Each topology supplies its own geometry, mass and force kernels."""
 
@@ -68,12 +75,16 @@ class StabilizedSolidHandler:
     def estimate_block_bytes(self, block: ElementBlock, prec: Precision) -> int:
         return block.estimate_block_bytes(np.dtype(prec.np_float).itemsize)
 
+    @_accepts_host_reference
     def init_block(
-        self, block: ElementBlock, nodes: Any, device: str, prec: Precision
+        self, block: ElementBlock, nodes: Any, device: str, prec: Precision,
+        *, host_reference: np.ndarray | None = None,
     ) -> StabilizedSolidState:
+        """Use the host source of the coordinate upload when available."""
         conn, elem_ids = upload_block_indices(block, self.elem_type, len(nodes), device)
         if block.orientations is not None:
             raise ValueError(f"{self.elem_type} does not support per-element orientations")
+        validate_solid_sections(block, nodes if host_reference is None else host_reference)
         kernels = self.build_kernels(block, prec)
         mat_spec, fail_spec = kernels["mat_spec"], kernels["fail_spec"]
         elem_mat_idx, mat_params_arr, aux_f, aux_i, fail_params_arr, density = (

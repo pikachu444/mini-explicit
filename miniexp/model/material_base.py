@@ -30,6 +30,7 @@ class Material:
     supports_tet10: ClassVar[bool] = False
     supports_penta6: ClassVar[bool] = False
     supports_heph: ClassVar[bool] = False
+    requires_aligned_orthotropic: ClassVar[bool] = False
     supports_beam: ClassVar[bool] = False
     supports_rate_dependent_failure: ClassVar[bool] = True
     supports_variable_thickness: ClassVar[bool] = False
@@ -62,6 +63,10 @@ class Material:
             raise ValueError(f"Rate-dependent {failure.fail_type} is unsupported on {self.law_type}")
 
     def validate_section(self, elem_type: str, prop: Any) -> None:
+        if self.requires_aligned_orthotropic != getattr(prop, "aligned_orthotropic", False):
+            raise ValueError(f"TYPE6 aligned orthotropic section mismatch for {self.law_type}")
+        if self.requires_aligned_orthotropic and (elem_type != "hex8" or prop.isolid != 1):
+            raise ValueError(f"{self.law_type} requires TYPE6 HEX8 Isolid=1")
         if elem_type == "tet10" and not self.supports_tet10:
             raise ValueError(f"tet10 is unsupported for {self.law_type}")
         if elem_type == "penta6" and not self.supports_penta6:

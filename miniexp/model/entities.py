@@ -18,6 +18,7 @@ import numpy as np
 
 from miniexp.model import properties as _properties
 from miniexp.model.material_base import FailureModel, Material
+from miniexp.model.materials import LAW_PLASTIC_STATE_COLS, _validate_failure_state_cols
 from miniexp.model.properties import ELEM_NODE_COUNTS, Property, shell_hourglass_columns
 
 
@@ -167,6 +168,22 @@ class ElementBlock:
             or self.materials or self.failures or np.any(self.mat_ids)
         ):
             raise ValueError(f"{self.elem_type} formulation {self.formulation} cannot use materials or failures")
+        # Layout-only queries can size hypothetical combinations. Once actual
+        # criteria are attached, enforce the same state contract as packing.
+        if self.failures:
+            if self.failures.keys() != self.materials.keys():
+                raise ValueError("ElementBlock failure keys must match its materials")
+            for key, failure in self.failures.items():
+                mid = _check_int32_id(key, "failure key")
+                material = self.materials[key]
+                if (mid != _check_int32_id(failure.mat_id, "failure mat_id")
+                        or mid != _check_int32_id(material.mat_id, "material mat_id")):
+                    raise ValueError(f"Inconsistent ElementBlock mat_id for failure key {mid}")
+                if failure.fail_type != self.failure_type or material.law_type != self.law_type:
+                    raise ValueError(f"Inconsistent ElementBlock material or failure type for mat_id={mid}")
+                _validate_failure_state_cols(
+                    self.law_type, LAW_PLASTIC_STATE_COLS[self.law_type], failure.fail_type,
+                )
         return first.estimate_block_bytes(self, fsize)
 
     def fixed_material_bytes(self, fsize: int) -> int:

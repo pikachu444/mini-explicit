@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from miniexp.model import (
     BeamProperty, CompositeShellMaterial, HillMaterial, HillTabMaterial,
     CowperSymondsMaterial, ElasticMaterial, HyperelasticMaterial, JohnsonCookFailure,
-    JohnsonCookMaterial, ShellProperty, SpringBeamProperty, SpringProperty,
+    HoneycombMaterial, JohnsonCookMaterial, ShellProperty, SpringBeamProperty, SpringProperty,
     TabulatedFoamMaterial, TabulatedPlasticMaterial, TrussProperty,
     ViscoelasticMaterial, ZerilliArmstrongMaterial,
 )
@@ -135,6 +135,9 @@ def _apply_unit_scale(st: _RadState) -> None:
         mat.rho *= f_rho
         if isinstance(mat, ElasticMaterial):
             mat.E *= f_sig
+        elif isinstance(mat, HoneycombMaterial):
+            mat.E *= f_sig
+            mat.cap *= f_sig
         elif isinstance(mat, JohnsonCookMaterial):
             mat.E *= f_sig
             mat.A *= f_sig

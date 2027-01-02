@@ -443,7 +443,10 @@ class Model:
         return blocks
 
     def _resolve_material_failure(self, mat: Material) -> Optional[FailureModel]:
-        return mat.resolve_failure(self.failures.get(mat.mat_id))
+        failure = mat.resolve_failure(self.failures.get(mat.mat_id))
+        if failure is not None and mat.law_type in LAW_PLASTIC_STATE_COLS:
+            _validate_failure_state_cols(mat.law_type, LAW_PLASTIC_STATE_COLS[mat.law_type], failure.fail_type)
+        return failure
 
     def validate(self) -> None:
         if len(self.units) != 3 or not all(isinstance(u, str) and u.strip() for u in self.units):

@@ -6,12 +6,35 @@
 engine/source/materials/fail/max_strain/fail_maxstrain_s.F
 engine/source/materials/fail/johnson_cook/fail_johnson.F
 engine/source/materials/mat/mat025/mat25_tsaiwu_c.F90
+engine/source/materials/mat/mat028/sigeps28.F
 """
 
 from dataclasses import dataclass
 import math
+from numbers import Real
 
 from miniexp.model.material_base import FailureModel
+
+
+@dataclass
+class HoneycombFailure(FailureModel):
+    """LAW28 dimensionless strain limits in xx, yy, zz, xy, yz, zx order.
+
+    Positive normal strain or half the absolute engineering shear must
+    strictly exceed the corresponding nonzero limit to trigger rupture.
+    """
+
+    limits: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.fail_type = "fail_honeycomb"
+
+    def validate(self) -> None:
+        if (not isinstance(self.limits, tuple) or len(self.limits) != 6
+                or not all(isinstance(x, Real) and not isinstance(x, bool)
+                           and 0 <= x < math.inf for x in self.limits)
+                or not any(self.limits)):
+            raise ValueError("LAW28 requires six finite nonnegative limits with at least one active")
 
 
 @dataclass

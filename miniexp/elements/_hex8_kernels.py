@@ -252,6 +252,7 @@ def _build_hex8_kernels(
     geo, geom_vec = (wp.float64, wp.vec3d) if heph else (f_t, vec3_t)
 
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
+    rot, rot_mat = (wp.float64, wp.mat33d) if mat_spec.double_hex8_rotation else (f_t, mat33_t)
     MatParams = mat_spec.param_struct
     mat_g = mat_spec.tangent_shear
     directional_hg = mat_spec.directional_hourglass
@@ -362,12 +363,16 @@ def _build_hex8_kernels(
         Q = wp.identity(n=3, dtype=f_t)
         sig_rot = stress[e]
         if dt_old > f_t(0.0):
-            W = f_t(0.5) * (L - wp.transpose(L))
-            eye = wp.identity(n=3, dtype=f_t)
-            half_Wdt = half_dt * W
-            Q = wp.inverse(eye - half_Wdt) * (eye + half_Wdt)
-            sig_rot = Q * sig_rot * wp.transpose(Q)
-            sig_rot = f_t(0.5) * (sig_rot + wp.transpose(sig_rot))
+            velocity_gradient = rot_mat(L)
+            W = rot(0.5) * (velocity_gradient - wp.transpose(velocity_gradient))
+            eye = wp.identity(n=3, dtype=rot)
+            half_Wdt = rot(half_dt) * W
+            rotation = wp.inverse(eye - half_Wdt) * (eye + half_Wdt)
+            # Rounding the transform before the tensor product can spuriously
+            # scale prestress on every increment of a long rigid rotation.
+            transported = rotation * rot_mat(sig_rot) * wp.transpose(rotation)
+            sig_rot = mat33_t(rot(0.5) * (transported + wp.transpose(transported)))
+            Q = mat33_t(rotation)
         trD = wp.trace(D)
 
         # 3. Constitutive stress update (specialized, branch-free)

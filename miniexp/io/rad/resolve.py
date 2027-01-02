@@ -100,6 +100,8 @@ def _resolve_starter(st: _RadState) -> Model:
     if not st.nodes:
         raise ValueError(f"{st.source_name}: Radioss starter file contains no /NODE records")
 
+    for pending_core in st.law28_raw:
+        pending_core.resolve(model)
     for pending in st.law36_raw:
         pending.resolve(model)
     for pending_hill in st.law43_raw:
@@ -155,6 +157,10 @@ def _resolve_starter(st: _RadState) -> Model:
             raise ValueError(f"{st.part_ctx[part.part_id]} references unknown material_id={part.material_id}")
         if not prop.requires_material and part.material_id is not None:
             raise ValueError(f"{st.part_ctx[part.part_id]} with {prop.prop_type} cannot use material_id={part.material_id}")
+        if prop.requires_material:
+            material = model.materials[part.material_id]
+            if material.requires_aligned_orthotropic or getattr(prop, "aligned_orthotropic", False):
+                material.validate_section("hex8", prop)
     used_props = set()
     solids = _SolidProperties(st)
     for pid, keyword in sorted({(pid, kw) for kw, _, rows in families for pid, _, _ in rows}):

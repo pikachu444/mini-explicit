@@ -11,12 +11,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from numbers import Real
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
 from miniexp.model._plastic_table import _law36_zero_crossing, plastic_knots
-from miniexp.model.failures import CompositeFailure, JohnsonCookFailure, PlasticStrainFailure
+from miniexp.model.failures import (
+    CompositeFailure, HoneycombFailure, JohnsonCookFailure, PlasticStrainFailure,
+)
 from miniexp.model.material_base import (
     Curve, FailureModel, Material, _checked_eps_max, _IsotropicElasticity, _StrainLimitMaterial,
 )
@@ -34,6 +37,7 @@ _STATE_WIDTHS = {
     "law02_johnson_cook": (3, 3),
     "law02_zerilli_armstrong": (3, 3),
     "law25_composite": (6, 0),
+    "law28": (12, 0),
     "law32_hill": (3, 3),
     "law34_viscoelastic": (MAX_PRONY_TERMS * PRONY_STATE_PER_TERM, 0),
     "law36_plas_tab": (3, 3),
@@ -48,6 +52,7 @@ LAW_PLASTIC_STATE_COLS = {law: plastic for law, (_, plastic) in _STATE_WIDTHS.it
 FAILURE_STATE_COLS: Dict[str, int] = {
     "none": 0,
     "fail_composite": 1,
+    "fail_honeycomb": 1,
     "fail_plastic_strain": 1,
     "fail_johnson_cook": 1,
 }
@@ -91,9 +96,11 @@ def _rate_mode_code(mode: str) -> int:
 
 FAILURE_ALLOWED_LAWS: Dict[str, frozenset[str]] = {
     "fail_composite": frozenset({"law25_composite"}),
+    "fail_honeycomb": frozenset({"law28"}),
 }
 FAILURE_REQUIRED_PLASTIC_COLS: Dict[str, int] = {
     "fail_composite": 0,
+    "fail_honeycomb": 0,
     "fail_plastic_strain": 1,
     "fail_johnson_cook": 3,
 }
@@ -135,6 +142,39 @@ class ElasticMaterial(_IsotropicElasticity):
             raise ValueError(f"ElasticMaterial {mid} E must be finite and > 0, got {self.E}")
         if not math.isfinite(self.nu) or not (-1.0 < self.nu < 0.5):
             raise ValueError(f"ElasticMaterial {mid} nu must be in (-1, 0.5), got {self.nu}")
+
+
+@dataclass
+class HoneycombMaterial(Material):
+    """Aligned LAW28, equal E and G=E/2 with one common constant stress cap.
+
+    OpenCourant starter/source/materials/mat/mat028/hm_read_mat28.F and
+    engine/source/materials/mat/mat028/sigeps28.F. SI density in kg/m³,
+    Young's modulus and limiting stress in Pa.
+    """
+
+    requires_aligned_orthotropic: ClassVar[bool] = True
+    E: float = 0.0
+    cap: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.law_type = "law28"
+
+    def validate(self) -> None:
+        for field_name in ("rho", "E", "cap"):
+            value = getattr(self, field_name)
+            if not isinstance(value, Real) or isinstance(value, bool) or not 0.0 < value < math.inf:
+                raise ValueError(f"LAW28 requires positive finite scalar {field_name}")
+
+    def resolve_failure(self, explicit: Optional[FailureModel]) -> Optional[FailureModel]:
+        self.validate_with_failure(explicit)
+        return explicit
+
+    def validate_with_failure(self, explicit: Optional[FailureModel]) -> None:
+        if explicit is not None:
+            if explicit.fail_type != "fail_honeycomb" or explicit.mat_id != self.mat_id:
+                raise ValueError("LAW28 accepts only a matching HoneycombFailure")
+            explicit.validate()
 
 
 class _RatePlasticMaterial(_StrainLimitMaterial):

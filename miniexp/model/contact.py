@@ -354,7 +354,7 @@ def _incidence(conn: np.ndarray, num_nodes: int) -> tuple[np.ndarray, np.ndarray
     return offsets, indices
 
 
-def _boundary_faces(faces: np.ndarray) -> np.ndarray:
+def _boundary_faces(faces: np.ndarray, erodible: np.ndarray | None = None) -> np.ndarray:
     """Cancel pairs of solid faces by vertex set while retaining the original winding."""
     solid = np.flatnonzero(faces[:, 6] == 0)
     if not len(solid):
@@ -375,6 +375,11 @@ def _boundary_faces(faces: np.ndarray) -> np.ndarray:
         reverse = np.take_along_axis(b, (anchor - np.arange(4)) % size, axis=1)
         if np.any((a >= 0) & (a != reverse)):
             raise ValueError("Shared solid faces require opposite cyclic winding")
+        # Device deletion deactivates existing segments only. Cancelling an
+        # erodible pair here would leave no segment on the surviving solid.
+        if erodible is not None and (erodible[faces[left[chunk], 4]].any()
+                                     or erodible[faces[right[chunk], 4]].any()):
+            raise ValueError("Contact deletion cannot expose shared solid faces after erosion")
     keep = np.ones(len(faces), dtype=bool)
     keep[left] = False
     keep[right] = False
@@ -496,7 +501,10 @@ def _select_faces(
     if spec.shell_ids is not None and len(faces) != len(spec.shell_ids):
         raise ValueError("Unknown or non-shell element ID in contact shell_ids")
     if spec.segments is None and not spec.include_interior:
-        faces = _boundary_faces(faces)
+        erodible = None
+        if contact is not None and contact.delete_segments_on_fail:
+            erodible = np.array([block.failure_type is not None for block in blocks], dtype=bool)
+        faces = _boundary_faces(faces, erodible)
     if not len(faces) and incident is None:
         raise ValueError("Contact surface has no segments")
     if contact is not None and contact.edge_contact and np.any(faces[:, 6] != 1):

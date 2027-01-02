@@ -142,6 +142,9 @@ class MaterialLawSpec:
     # Optional block-level packer returning (mat_params_arr, aux_f, aux_i) for tabulated laws
     pack_block_params: Optional[Callable[[Any, str, Any], tuple[Any, Any, Any]]] = None
     needs_kinematics: bool = False
+    # For rotating material axes, round the HEX8 Cayley transform only after
+    # transporting stress. Intermediate float32 matrices can lose orthogonality.
+    double_hex8_rotation: bool = False
     needs_state_sound_speed: bool = False
     n_plastic_state: int = 0
     yield_stress: Any = None  # Optional read-only @wp.func(mat_p, state, ip, aux_f, aux_i) -> f_t

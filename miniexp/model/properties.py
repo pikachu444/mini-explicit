@@ -142,6 +142,24 @@ def validate_tet10_edges(conn: np.ndarray, nodes: np.ndarray) -> None:
             raise ValueError(f"tet10 requires straight edges, node {mid+1} must bisect {a+1}-{b+1}")
 
 
+def _validate_aligned_bricks(conn: np.ndarray, nodes: np.ndarray) -> None:
+    """The local 1–2, 1–4, 1–5 axes must coincide with positive X, Y, Z.
+
+    OpenCourant starter/source/properties/solid/hm_read_prop06.F (Ip=1).
+    Check all corners, since skew or twist would require an initial basis.
+    """
+    upper = np.array([
+        [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+        [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+    ], dtype=bool)
+    for start in range(0, len(conn), 16384):
+        xyz = nodes[conn[start:start + 16384]]
+        low, high = xyz[:, :1], xyz[:, 6:7]
+        if (not np.all(np.isfinite(xyz)) or not np.all(high > low)
+                or not np.array_equal(xyz, np.where(upper, high, low))):
+            raise ValueError("TYPE6 requires axis-aligned bricks in positive X, Y, Z corner order")
+
+
 @dataclass
 class SolidProperty(Property):
     """Solid element property card (OpenCourant /PROP/SOLID).
@@ -162,6 +180,7 @@ class SolidProperty(Property):
     itetra4: int = 0
     heph: bool = False
     itetra10: int = 0
+    aligned_orthotropic: bool = False
 
     def formulation_for(self, elem_type: str) -> int:
         self.validate_for_element(elem_type)
@@ -183,6 +202,10 @@ class SolidProperty(Property):
         return material.contact_bulk_modulus() * area**2 / volume
 
     def validate(self) -> None:
+        if type(self.aligned_orthotropic) is not bool:
+            raise ValueError("SolidProperty aligned_orthotropic must be a bool")
+        if self.aligned_orthotropic and (self.isolid != 1 or self.itetra4 or self.itetra10):
+            raise ValueError("TYPE6 requires Isolid=1 and no tetrahedron options")
         if type(self.heph) is not bool:
             raise ValueError("SolidProperty heph must be a bool")
         if self.heph and (self.isolid != 24 or self.hg_visc != 0.05 or self.hg_stiff != 0.15):
@@ -196,6 +219,13 @@ class SolidProperty(Property):
     def validate_for_element(self, elem_type: str, mesh=None, get_nodes=None) -> None:
         super().validate_for_element(elem_type)
         self.validate()
+        if self.aligned_orthotropic:
+            if elem_type != "hex8":
+                raise ValueError("TYPE6 requires hex8 elements")
+            if mesh is not None:
+                if mesh.orientations is not None:
+                    raise ValueError("TYPE6 does not accept per-element orientations")
+                _validate_aligned_bricks(mesh.conn, get_nodes())
         if elem_type == "hex8" and self.isolid not in (1, 24):
             raise ValueError("hex8 requires SolidProperty with Isolid=1 or 24")
         if elem_type == "penta6":

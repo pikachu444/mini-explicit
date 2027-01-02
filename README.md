@@ -48,6 +48,7 @@ $env:MINIEXP_PRECISION="float32"
   - `LAW1` (`/MAT/LAW1`, `/MAT/ELAST`): 등방성 선형 탄성
   - `LAW2` (`/MAT/LAW2`, `/MAT/PLAS_JOHNS`): Johnson-Cook 탄소성 (`ICC=1/2`, `sigma_max`, `rate_mode`)
   - `PLAS_ZERIL` (`/MAT/PLAS_ZERIL`): 등온 BCC Zerilli-Armstrong (`.rad`에서는 필터링 제약으로 `C1*C4=0`만 허용, Python API에서 비필터 다중 조합 가능)
+  - [허니컴 코어 `/MAT/LAW28`](docs/m17.md)은 초기 모서리가 전역 축과 나란한 직육면체 HEX8과 `/PROP/TYPE6`(`Isolid=1`, `Ismstr=2`, `Ip=1`, `phi=0`)에 한정합니다. 세 방향의 `E`가 같고 `G=E/2`여야 합니다. `Iflag1=Iflag2=1`로 지정하고 여섯 응력 성분에 공통 상수 `/FUNCT`를 사용합니다.
   - `LAW36` (`/MAT/LAW36`, `/MAT/PLAS_TAB`)은 구간 선형 테이블 탄소성을 지원합니다. HEX8·TET4의 `.rad` 입력은 단일 곡선 또는 [속도별 2–100개 곡선](docs/m15_law36.md)을 받습니다. 다중 곡선은 선형 속도 보간과 편차 변형률 속도 필터(기본 10 kHz)를 사용합니다. Python API는 기본적으로 필터 없이 선형·로그 보간을 지원합니다. 극단적인 입력에서는 `float64`에서도 [R6-H02·H03·M01](docs/known_issues.md)이 재현될 수 있습니다.
   - `LAW44` (`/MAT/LAW44`, `/MAT/COWPER`): Cowper-Symonds 속도 의존 탄소성
   - [BT 셸의 점탄성·고무](docs/m15_bt.md)는 TYPE1, Ishell=1, Ismstr=2, 명시 Iplas=1에서 지원합니다. 변동 두께 막(Ithick=1, N=1)은 LAW34 단일 전단 이완항 또는 LAW42 단일 Neo-Hookean 항(α=2, Iform=1)을 사용합니다. 고정 두께(Ithick=0, N=3)는 LAW34만 지원합니다. 변동 두께와 접촉·타이·강체를 함께 사용할 수 없습니다.
@@ -59,6 +60,7 @@ $env:MINIEXP_PRECISION="float32"
 - **조합 가능 파손 및 요소 삭제 (Composable Failure)**:
   - `PlasticStrainFailure` (`eps_max` 및 `LAW36` 정적 커브 영점 교차 자동 유도)
   - `LAW43`은 `EPSP_max=0`이고 첫 곡선의 마지막 응력이 0이면 해당 변형률을 파손 한계로 사용합니다. `miniexp`는 모든 적분점이 파손되면 요소를 삭제합니다. OpenCourant는 한 점만 한계를 넘어도 요소 전체의 삭제 절차를 시작하므로 굽힘 응답이 달라질 수 있습니다([이론 매뉴얼 §12.1](docs/theory.md)).
+  - `LAW28`의 `HoneycombFailure`는 재료축별 인장 변형률 또는 공학 전단 변형률 절댓값의 절반이 해당 한계를 넘으면 요소를 즉시 삭제합니다. 한계가 0인 성분은 검사하지 않습니다. 점진적 손상과 파괴에너지 입력은 지원하지 않습니다.
   - `LAW25`의 `CompositeFailure`는 변형률·소성일 한계 또는 방향 연화에 따른 `dmax` 도달을 판정합니다.
   - `/FAIL/JOHNSON` (`D1..D4`, 누적 손상 기반 삭제; `D5=0` 등온 전용)
   - 삭제 시 `float64` 기준 활성 요소 질량 재조립(`reassemble_active_mass`) 및 고립 절점 질량 클램프(`clamp_orphaned_mass`)로 소거 오차 방지
