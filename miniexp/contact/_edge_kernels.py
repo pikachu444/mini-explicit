@@ -50,13 +50,13 @@ def get_edge_kernel(prec: Precision, incremental: bool):
         bvh: wp.uint64, lower: wp.array(dtype=wp.vec3f), upper: wp.array(dtype=wp.vec3f),
         conn: wp.array2d(dtype=int), side: wp.array(dtype=int), active: wp.array(dtype=int),
         gap: wp.array(dtype=F), stiffness: wp.array(dtype=F),
-        x: wp.array(dtype=V), v: wp.array(dtype=V), mass: wp.array(dtype=D),
+        x: wp.array(dtype=V), v: wp.array(dtype=wp.vec3d), mass: wp.array(dtype=D),
         bc_mask: wp.array(dtype=int), status: wp.array(dtype=int),
         dt_old: D, dt12: D, vis_n: D, vis_t: D, mu: D, kmin: D, kmax: D, dt_floor: D, cfl: D,
         history_ids: wp.array2d(dtype=int), history_force: wp.array2d(dtype=V),
         normal: wp.array(dtype=wp.vec3d), friction: wp.array(dtype=wp.vec3d), nodal_k: wp.array(dtype=D),
         dt_min: wp.array(dtype=F), interval: wp.array(dtype=F), nodal_kc: wp.array(dtype=wp.vec2d),
-        start: wp.array(dtype=V), predicted: wp.array(dtype=V), phases: int,
+        start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d), phases: int,
         prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d), sweep: bool,
         wall: wp.array(dtype=wp.vec2d), probe: bool, cutoff: wp.array(dtype=int),
         potential: wp.array(dtype=D), minimum: wp.array(dtype=D), expires: bool,
@@ -132,10 +132,10 @@ def get_edge_kernel(prec: Precision, incremental: bool):
             h = wp.vec4d(a, D(1.0) - a, b, D(1.0) - b)
             ms = h[0] * mass[ids[0]] + h[1] * mass[ids[1]]
             mm = h[2] * mass[ids[2]] + h[3] * mass[ids[3]]
-            v_ref = wp.vec3d(v[ids[3]])
-            velocity = (h[0] * (wp.vec3d(v[ids[0]]) - v_ref)
-                        + h[1] * (wp.vec3d(v[ids[1]]) - v_ref)
-                        - h[2] * (wp.vec3d(v[ids[2]]) - v_ref))
+            v_ref = v[ids[3]]
+            velocity = (h[0] * (v[ids[0]] - v_ref)
+                        + h[1] * (v[ids[1]] - v_ref)
+                        - h[2] * (v[ids[2]] - v_ref))
             vn = wp.dot(velocity, axis)
             secant = D(0.5) * pair * fac
             tangent = secant * fac

@@ -210,7 +210,7 @@ def build_tet10_kernels(law_type: str, failure_type: Optional[str], prec: Precis
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def tet10_internal_forces(
         conn: wp.array2d(dtype=wp.int32), elem_ids: wp.array(dtype=wp.int32),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d),
         f: wp.array(dtype=wp.vec3d), force_conn: wp.array2d(dtype=wp.int32),
         mat_idx: wp.array(dtype=wp.int32), prop_idx: wp.array(dtype=wp.int32),
         mats: wp.array(dtype=MatParams), aux_f: wp.array(dtype=real), aux_i: wp.array(dtype=wp.int32),
@@ -232,9 +232,10 @@ def build_tet10_kernels(law_type: str, failure_type: Optional[str], prec: Precis
         coords = Geometry()
         midpoint = Geometry()
         rates = Geometry()
+        v0 = v[conn[e, 0]]
         for i in range(1, 10):
             coords[i] = wp.vec3d(x[conn[e, i]]) - wp.vec3d(x[conn[e, 0]])
-            rates[i] = wp.vec3d(v[conn[e, i]]) - wp.vec3d(v[conn[e, 0]])
+            rates[i] = v[conn[e, i]] - v0
             midpoint[i] = coords[i] - wp.float64(half) * rates[i]
         if not positive_domain(coords) or not positive_domain(midpoint):
             reject(status, eid)

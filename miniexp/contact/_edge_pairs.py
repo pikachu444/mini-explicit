@@ -30,7 +30,7 @@ def eligible(s: int, m: int, side: wp.array(dtype=int), conn: wp.array2d(dtype=i
 
 @wp.func
 def sweep_limit(
-    ids: wp.vec4i, x: wp.array(dtype=Any), start: wp.array(dtype=Any), predicted: wp.array(dtype=Any),
+    ids: wp.vec4i, x: wp.array(dtype=Any), start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d),
     wall: wp.array(dtype=wp.vec2d), horizon: D, d: D, g: D, axis: wp.vec3d, eps: D,
     dt_min: wp.array(dtype=Any), status: wp.array(dtype=int),
 ):
@@ -44,8 +44,8 @@ def sweep_limit(
             u = ids[i]
             v = ids[j]
             extent = wp.max(extent, wp.max(wp.abs(wp.vec3d(x[u])), wp.abs(wp.vec3d(x[v]))))
-            relative = wp.max(wp.length(wp.vec3d(start[u]) - wp.vec3d(start[v])),
-                              wp.length(wp.vec3d(predicted[u]) - wp.vec3d(predicted[v])))
+            relative = wp.max(wp.length(start[u] - start[v]),
+                              wp.length(predicted[u] - predicted[v]))
             if wall.shape[0] > 0:
                 extra = wall[u] + wall[v]
                 shift = wp.max(shift, extra[0])

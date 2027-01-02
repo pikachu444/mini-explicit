@@ -159,7 +159,7 @@ def build_penta6_kernels(law_type: str, failure_type: Optional[str], prec: Preci
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def penta6_internal_forces(
         conn: wp.array2d(dtype=wp.int32), elem_ids: wp.array(dtype=wp.int32),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec), f: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d), f: wp.array(dtype=vec),
         mat_idx: wp.array(dtype=wp.int32), prop_idx: wp.array(dtype=wp.int32),
         mats: wp.array(dtype=MatParams), aux_f: wp.array(dtype=real), aux_i: wp.array(dtype=wp.int32),
         fail_params: wp.array(dtype=FailParams), props: wp.array(dtype=PropParams),
@@ -184,10 +184,10 @@ def build_penta6_kernels(law_type: str, failure_type: Optional[str], prec: Preci
         # before differencing and before contraction to avoid activating
         # bulk viscosity in an isochoric affine shear.
         x0 = wp.vec3d(x[conn[e, 0]])
-        v0 = wp.vec3d(v[conn[e, 0]])
+        v0 = v[conn[e, 0]]
         for i in range(1, 6):
             coords[i] = wp.vec3d(x[conn[e, i]]) - x0
-            rates[i] = wp.vec3d(v[conn[e, i]]) - v0
+            rates[i] = v[conn[e, i]] - v0
             midpoint[i] = coords[i] - wp.float64(half) * rates[i]
         vol_mid, bm = geometry(midpoint)
         volume, b = geometry(coords)

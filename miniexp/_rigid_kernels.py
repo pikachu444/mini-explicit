@@ -98,11 +98,13 @@ def rigid_kernels(prec: Precision) -> tuple:
         force: wp.array(dtype=wp.vec3d), torque: wp.array(dtype=wp.vec3d),
         normal: wp.array(dtype=wp.vec3d),
         contact_force: wp.array(dtype=wp.vec3d), contact_torque: wp.array(dtype=wp.vec3d),
-        status: wp.array(dtype=wp.int32),
+        status: wp.array(dtype=wp.int32), event_force: wp.array(dtype=wp.vec3d),
     ):
         b = wp.tid()
         ref = refs[b]
         resultant = wp.vec3d(nodal[ref])
+        if event_force:
+            resultant = event_force[ref]
         moment = wp.vec3d()
         cf = wp.vec3d()
         ct = wp.vec3d()
@@ -111,6 +113,8 @@ def rigid_kernels(prec: Precision) -> tuple:
             i = nodes[k]
             r = orientation[b] * arms[k]
             f = wp.vec3d(nodal[i])
+            if event_force:
+                f = event_force[i]
             resultant += f
             moment += wp.cross(r, f)
             if normal:
@@ -121,6 +125,10 @@ def rigid_kernels(prec: Precision) -> tuple:
         contact_force[b] = cf
         contact_torque[b] = ct
         kick_center[b] = center[b]
+        if event_force:
+            # References are disjoint from all member lists, so the kick and
+            # reaction consumers can share this unrounded resultant in place.
+            event_force[ref] = resultant
         nodal[ref] = vec(resultant)
         if not wp.isfinite(nodal[ref]) or not wp.isfinite(moment) or not wp.isfinite(cf) or not wp.isfinite(ct):
             wp.atomic_cas(status, 0, 0, STATUS_RIGID_NUMERICS)
@@ -141,7 +149,7 @@ def rigid_kernels(prec: Precision) -> tuple:
         refs: wp.array(dtype=wp.int32), owners: wp.array(dtype=wp.int32),
         nodes: wp.array(dtype=wp.int32), arms: wp.array(dtype=wp.vec3d),
         orientation: wp.array(dtype=wp.mat33d), omega: wp.array(dtype=wp.vec3d),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec), a: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d), a: wp.array(dtype=wp.vec3d),
         residual: wp.array(dtype=vec), center: wp.array(dtype=wp.vec3d),
         kick: wp.float64, dt: wp.float64, tolerance: wp.array(dtype=wp.float64), previous: wp.array(dtype=wp.mat33d),
         external: wp.array(dtype=wp.vec3d), energy: wp.array(dtype=wp.float64), status: wp.array(dtype=wp.int32),
@@ -157,13 +165,13 @@ def rigid_kernels(prec: Precision) -> tuple:
             center[b] = origin
         r = orientation[b] * arms[k]
         point = origin + r
-        velocity = vec(wp.vec3d(v[ref]) + wp.cross(omega[b], r))
+        v_exact = v[ref] + wp.cross(omega[b], r)
         if kick > wp.float64(0.):
-            a[i] = vec((wp.vec3d(velocity) - wp.vec3d(v[i])) / kick)
+            a[i] = (v_exact - v[i]) / kick
         if external:
             # Finite rotation moves a loaded material point along the chord.
             # Its end tangent dt*(omega x r) differs even for steady spin.
-            dx = dt * wp.vec3d(v[ref]) + (orientation[b] - previous[b]) * arms[k]
+            dx = dt * v[ref] + (orientation[b] - previous[b]) * arms[k]
             work = wp.dot(external[i], dx)
             if work != wp.float64(0.):
                 before = wp.atomic_add(energy, 2, work)
@@ -172,7 +180,7 @@ def rigid_kernels(prec: Precision) -> tuple:
         x[i] = vec(point)
         if residual:
             residual[i] = vec(wp.vec3d(x[i]) - point)
-        v[i] = velocity
+        v[i] = v_exact
         # Contact and output consume packed coordinates. Reject a drift
         # that loses a lever arm even when all unpacked values are finite.
         error = (wp.vec3d(x[i]) - wp.vec3d(x[ref])) - r
@@ -183,13 +191,13 @@ def rigid_kernels(prec: Precision) -> tuple:
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def bound(
         nodes: wp.array(dtype=wp.int32), speed: wp.float64,
-        start: wp.array(dtype=vec), predicted: wp.array(dtype=vec), bounds: wp.array(dtype=wp.vec2d),
+        start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d), bounds: wp.array(dtype=wp.vec2d),
     ):
         i = nodes[wp.tid()]
         # A sweep interpolates its endpoints with h/H. Two signed extrema
         # there would miss a constant approach at one end of that interval.
-        start[i] = vec()
-        predicted[i] = vec()
+        start[i] = wp.vec3d()
+        predicted[i] = wp.vec3d()
         bounds[i] = wp.vec2d(wp.float64(0.), speed)
 
     return gather, specimen, restore, bound

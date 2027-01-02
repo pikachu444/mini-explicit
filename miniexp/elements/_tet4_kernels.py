@@ -145,7 +145,7 @@ def _build_tet4_kernels(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
-        v: wp.array(dtype=vec3_t),
+        v: wp.array(dtype=wp.vec3d),
         f: wp.array(dtype=wp.vec3d),
         force_conn: wp.array2d(dtype=wp.int32),
         elem_mat_idx: wp.array(dtype=wp.int32),
@@ -172,7 +172,9 @@ def _build_tet4_kernels(
 
         n0, n1, n2, n3 = conn[e, 0], conn[e, 1], conn[e, 2], conn[e, 3]
         x0, x1, x2, x3 = x[n0], x[n1], x[n2], x[n3]
-        v0_e, v1_e, v2_e, v3_e = v[n0], v[n1], v[n2], v[n3]
+        # Keep midpoint geometry and the velocity gradient in the same translating frame.
+        v0 = v[n0]
+        dv1, dv2, dv3 = vec3_t(v[n1] - v0), vec3_t(v[n2] - v0), vec3_t(v[n3] - v0)
         mat_p = mat_params_arr[elem_mat_idx[e]]
         prop_p = prop_params_arr[elem_prop_idx[e]]
         V_ref = f_t(vol0[e])
@@ -181,8 +183,7 @@ def _build_tet4_kernels(
         # Later increments need only a valid midpoint until failure is resolved.
         half_dt = f_t(0.5) * dt_old
         V, B0, B1, B2, B3 = compute_vol_and_b(
-            x0 - half_dt * v0_e, x1 - half_dt * v1_e,
-            x2 - half_dt * v2_e, x3 - half_dt * v3_e,
+            x0, x1 - half_dt * dv1, x2 - half_dt * dv2, x3 - half_dt * dv3,
         )
         min_volume = f_t(0.0) if dt_old > f_t(0.0) else prop_p.vol_min_ratio * V_ref
         if not (V > min_volume):
@@ -191,8 +192,7 @@ def _build_tet4_kernels(
             return
 
         # Midpoint velocity gradient and objective Hughes-Winget rotation
-        # Subtract the rigid velocity before multiplying by rounded gradients.
-        L = wp.outer(v1_e - v0_e, B1) + wp.outer(v2_e - v0_e, B2) + wp.outer(v3_e - v0_e, B3)
+        L = wp.outer(dv1, B1) + wp.outer(dv2, B2) + wp.outer(dv3, B3)
         D = f_t(0.5) * (L + wp.transpose(L))
         Q = wp.identity(n=3, dtype=f_t)
         sig_rot = stress[e]

@@ -39,7 +39,7 @@ def penalty_tied_kernels(prec: Precision) -> tuple:
         secondary: wp.array(dtype=wp.int32), main: wp.array2d(dtype=wp.int32),
         h: wp.array2d(dtype=D), stiffness: wp.array(dtype=D), damping: wp.array(dtype=D),
         stabilized: wp.array(dtype=D), displacement: wp.array(dtype=wp.vec3d),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec), mass: wp.array(dtype=D), dt: D,
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d), mass: wp.array(dtype=D), dt: D,
         force: wp.array(dtype=wp.vec3d), nodal: wp.array(dtype=D),
         bound: wp.array(dtype=wp.vec2d), energy: wp.array(dtype=D), status: wp.array(dtype=wp.int32),
     ):
@@ -95,7 +95,7 @@ def penalty_tied_kernels(prec: Precision) -> tuple:
         # This annihilates superposed spin even after finite slip.
         rate = wp.vec3d()
         for j in range(4):
-            du = frame * (wp.vec3d(v[s]) - wp.vec3d(v[main[i, j]]))
+            du = frame * (v[s] - v[main[i, j]])
             sx = wp.where(j < 2, ax, -ax)
             sy = wp.where(j == 0 or j == 3, ay, -ay)
             pair = wp.where(j == 0, a, wp.where(j == 1, -d, wp.where(j == 2, -a, d)))

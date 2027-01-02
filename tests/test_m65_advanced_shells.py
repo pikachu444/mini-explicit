@@ -12,7 +12,6 @@ from functools import cache
 
 import numpy as np
 import pytest
-import warp as wp
 
 from miniexp import (
     STATUS_OK, ElasticMaterial, JohnsonCookFailure, JohnsonCookMaterial, Model, OutputRequest, Part,
@@ -105,7 +104,7 @@ def test_native(native_shell, device, prec, kind):
 def _evaluate(solver, x, v, w, dt):
     """Place x exactly at the midpoint of a single increment."""
     for attr, values in (("x", x + 0.5*dt*v), ("v", v), ("omega", w)):
-        setattr(solver, attr, wp.array(values, dtype=solver.prec.wp_vec3, device=solver.device))
+        getattr(solver, attr).assign(values)
     solver.f.zero_()
     solver.moment.zero_()
     solver.dt_min_buf.fill_(1e20)

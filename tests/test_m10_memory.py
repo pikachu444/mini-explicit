@@ -52,7 +52,8 @@ def _measure(m: Model, device: str, precision: str) -> None:
     total = size(solver.nodal_k_contact, solver._contact_kc, solver._contact_horizon,
                  solver.contact_normal_force, solver.contact_friction_force, solver._contact_v_start)
     assert solver.contact_normal_force.dtype == solver.contact_friction_force.dtype == wp.vec3d
-    assert total == n * (72 + 3*f) + f
+    assert solver._contact_v_start.dtype == wp.vec3d
+    assert total == n * (72 + 24) + f
     scratch = csr = tree_delta = 0
     for state in solver.contact_states:
         surf = state.surface

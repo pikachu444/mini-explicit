@@ -53,8 +53,8 @@ def commit_cutoff(cutoff: wp.array(dtype=int), active: wp.array(dtype=int), remo
 @wp.kernel(enable_backward=False)
 def edge_bounds(
     conn: wp.array2d(dtype=int), active: wp.array(dtype=int),
-    gap: wp.array(dtype=Any), x: wp.array(dtype=Any), start: wp.array(dtype=Any),
-    predicted: wp.array(dtype=Any), horizon: wp.array(dtype=Any), wall: wp.array(dtype=wp.vec2d),
+    gap: wp.array(dtype=Any), x: wp.array(dtype=Any), start: wp.array(dtype=wp.vec3d),
+    predicted: wp.array(dtype=wp.vec3d), horizon: wp.array(dtype=Any), wall: wp.array(dtype=wp.vec2d),
     lower: wp.array(dtype=wp.vec3f), upper: wp.array(dtype=wp.vec3f), status: wp.array(dtype=int),
     packing_pad: wp.vec3d,
 ):
@@ -73,8 +73,8 @@ def edge_bounds(
     for i in range(2):
         n = conn[e, i]
         pos = wp.vec3d(x[n]) - wp.vec3d(x[ref])
-        drift = dt * (wp.vec3d(start[n]) - wp.vec3d(start[ref]))
-        kick = dt * (wp.vec3d(predicted[n]) - wp.vec3d(predicted[ref]))
+        drift = dt * (start[n] - start[ref])
+        kick = dt * (predicted[n] - predicted[ref])
         radius = D(gap[e])
         if wall.shape[0] > 0 and dt > D(0.0):
             radius += wall[n][0] + dt * wall[n][1]

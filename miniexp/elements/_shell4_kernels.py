@@ -232,7 +232,7 @@ def _build_shell4_kernels(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
-        v: wp.array(dtype=vec3_t),
+        v: wp.array(dtype=wp.vec3d),
         omega: wp.array(dtype=vec3_t),
         f: wp.array(dtype=vec3_t),
         moment: wp.array(dtype=vec3_t),
@@ -264,7 +264,10 @@ def _build_shell4_kernels(
 
         n0, n1, n2, n3 = conn[e, 0], conn[e, 1], conn[e, 2], conn[e, 3]
         x0, x1, x2, x3 = x[n0], x[n1], x[n2], x[n3]
-        v0, v1, v2, v3 = v[n0], v[n1], v[n2], v[n3]
+        # Remove translation before rounding the midpoint, strain and hourglass rates.
+        origin = v[n0]
+        v0 = vec3_t()
+        v1, v2, v3 = vec3_t(v[n1] - origin), vec3_t(v[n2] - origin), vec3_t(v[n3] - origin)
         w0, w1, w2, w3 = omega[n0], omega[n1], omega[n2], omega[n3]
 
         mat_p = mat_params_arr[elem_mat_idx[e]]

@@ -112,7 +112,7 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
     @wp.func
     def separated(
         x: wp.array(dtype=V), n: int, ids: wp.vec4i, gap: F, horizon: F,
-        start: wp.array(dtype=V), predicted: wp.array(dtype=V), wall: wp.array(dtype=wp.vec2d),
+        start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d), wall: wp.array(dtype=wp.vec2d),
     ):
         # Every patch point is in the vertex box. Relative drift velocity
         # interpolates the two predictor endpoints. Bound all combinations
@@ -127,8 +127,8 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
                 lo = wp.min(lo, offset)
                 hi = wp.max(hi, offset)
                 if horizon > F(0.0):
-                    speed = wp.max(wp.length(wp.vec3d(start[n]) - wp.vec3d(start[j])),
-                                   wp.length(wp.vec3d(predicted[n]) - wp.vec3d(predicted[j])))
+                    speed = wp.max(wp.length(start[n] - start[j]),
+                                   wp.length(predicted[n] - predicted[j]))
                     bound = D(horizon) * speed
                     if wall.shape[0] > 0:
                         extra = wall[n] + wall[j]
@@ -260,14 +260,15 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
         seg_active: wp.array(dtype=wp.int32),
         indptr: wp.array(dtype=wp.int64), indices: wp.array(dtype=wp.int32), gap: wp.array(dtype=F),
         stiffness: wp.array(dtype=F), slave_nodes: wp.array(dtype=wp.int32),
-        x: wp.array(dtype=V), v: wp.array(dtype=V), mass: wp.array(dtype=wp.float64),
+        x: wp.array(dtype=V), v: wp.array(dtype=wp.vec3d), mass: wp.array(dtype=wp.float64),
         status_buf: wp.array(dtype=wp.int32), dt_old: D, dt12: D, vis_n: F, vis_t: F, friction_coeff: F,
         slot_seg_id: wp.array2d(dtype=wp.int32), slot_ft: wp.array2d(dtype=V),
         slot_side: wp.array2d(dtype=wp.int32),
         f_normal: wp.array(dtype=wp.vec3d), f_tangent: wp.array(dtype=wp.vec3d),
         nodal_k: wp.array(dtype=D), dt_min_buf: wp.array(dtype=F), interval: wp.array(dtype=F), incremental_scale: F,
-        nodal_kc: wp.array(dtype=wp.vec2d), start: wp.array(dtype=V), predicted: wp.array(dtype=V), bc_mask: wp.array(dtype=wp.int32),
-        phases: int, prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d),
+        nodal_kc: wp.array(dtype=wp.vec2d), start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d),
+        bc_mask: wp.array(dtype=wp.int32), phases: int,
+        prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d),
         sweep_only: bool, deactivations: wp.array(dtype=wp.int32),
         wall_bounds: wp.array(dtype=wp.vec2d), expires: bool,
     ):
@@ -280,13 +281,13 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
         horizon = interval[0]
         if m <= D(0.0) and (bc_mask[n] & 7) != 7:
             return
-        shifted = x[n] - x[reference_node]
-        sweep = horizon * (start[n] - start[reference_node])
-        kick = horizon * (predicted[n] - predicted[reference_node])
-        pad = F(rounding) * (wp.abs(shifted) + wp.abs(sweep) + wp.abs(kick))
+        shifted = wp.vec3d(x[n]) - wp.vec3d(x[reference_node])
+        sweep = D(horizon) * (start[n] - start[reference_node])
+        kick = D(horizon) * (predicted[n] - predicted[reference_node])
+        pad = D(rounding) * (wp.abs(shifted) + wp.abs(sweep) + wp.abs(kick))
         if sweep_only and wall_bounds.shape[0] > 0:
-            radius = F(wall_bounds[n][0] + D(horizon) * wall_bounds[n][1])
-            pad += V(radius, radius, radius) * (F(1.0) + F(rounding))
+            radius = wall_bounds[n][0] + D(horizon) * wall_bounds[n][1]
+            pad += wp.vec3d(radius) * (D(1.0) + D(rounding))
         lower = wp.vec3f(wp.min(shifted, shifted + wp.min(sweep, kick)) - pad)
         upper = wp.vec3f(wp.max(shifted, shifted + wp.max(sweep, kick)) + pad)
 
@@ -363,8 +364,8 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
                 for a in range(4):
                     j = ids[a]
                     if j >= 0:
-                        u = wp.vec3d(start[n]) - wp.vec3d(start[j])
-                        du = wp.vec3d(predicted[n]) - wp.vec3d(predicted[j]) - u
+                        u = start[n] - start[j]
+                        du = predicted[n] - predicted[j] - u
                         closing = -wp.dot(u, normal)
                         gain = -wp.dot(du, normal)
                         if not supported:
@@ -408,15 +409,15 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
             for a in range(1, 4):
                 if weights[a] > weights[anchor]:
                     anchor = a
-            base = wp.vec3d(v[ids[anchor]])
-            velocity = wp.vec3d(v[n]) - base
+            base = v[ids[anchor]]
+            velocity = v[n] - base
             magnitude = wp.dot(wp.abs(velocity), wp.abs(normal))
             interpolation_error = D(0.0)
             for a in range(4):
                 if ids[a] >= 0 and a != anchor:
                     if weights[a] == D(0.0) and strictly_inactive(x, n, ids, a, weights, delta, d, dr):
                         continue
-                    diff = wp.vec3d(v[ids[a]]) - base
+                    diff = v[ids[a]] - base
                     component = wp.dot(wp.abs(diff), wp.abs(normal))
                     magnitude += weights[a] * component
                     # At an ambiguous boundary an exact zero weight can
@@ -431,7 +432,7 @@ def get_penalty_kernel(prec: Precision, penalty_law: str, friction_form: str, se
             # Bound cancellation before interpolation and leakage of slip
             # into the constructed normal. At a constrained foot we also
             # normalize a residual of length d. Packing is excluded here:
-            # a genuine slow closure can be resolved in packed velocities.
+            # nodal velocities retain full double precision.
             direction_error = angle
             if d > D(0.0) and wp.length(wp.cross(normal, face)) > angle:
                 direction_error = dr / d

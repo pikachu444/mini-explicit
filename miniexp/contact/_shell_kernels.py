@@ -58,7 +58,7 @@ def _shell_response(
 @wp.func
 def _entering(
     a: int, b: int, conn: wp.array2d(dtype=int), x: wp.array(dtype=Any),
-    start: wp.array(dtype=Any), predicted: wp.array(dtype=Any), wall: wp.array(dtype=wp.vec2d),
+    start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d), wall: wp.array(dtype=wp.vec2d),
     horizon: D, bound: D, axis: wp.vec3d, gap: D, eps: D, dt: wp.array(dtype=Any), status: wp.array(dtype=int),
 ):
     # The closest feature can change during the drift. Bound every
@@ -75,8 +75,8 @@ def _entering(
             if v < 0:
                 continue
             extent = wp.max(extent, wp.max(wp.abs(wp.vec3d(x[u])), wp.abs(wp.vec3d(x[v]))))
-            relative = wp.max(wp.length(wp.vec3d(start[u]) - wp.vec3d(start[v])),
-                              wp.length(wp.vec3d(predicted[u]) - wp.vec3d(predicted[v])))
+            relative = wp.max(wp.length(start[u] - start[v]),
+                              wp.length(predicted[u] - predicted[v]))
             if wall.shape[0] > 0:
                 extra = wall[u] + wall[v]
                 shift = wp.max(shift, extra[0])
@@ -136,11 +136,11 @@ def shell_kernel(prec: Precision):
     def pairs(
         s: Domain, half: wp.array(dtype=F), stiffness: wp.array(dtype=F),
         vis: D, mu: D, dt_old: D,
-        x: wp.array(dtype=V), v: wp.array(dtype=V), mass: wp.array(dtype=D),
+        x: wp.array(dtype=V), v: wp.array(dtype=wp.vec3d), mass: wp.array(dtype=D),
         mask: wp.array(dtype=int), status: wp.array(dtype=int),
         normal: wp.array(dtype=wp.vec3d), friction: wp.array(dtype=wp.vec3d), nodal_k: wp.array(dtype=D),
         dt_min: wp.array(dtype=F), interval: wp.array(dtype=F), nodal_kc: wp.array(dtype=wp.vec2d),
-        start: wp.array(dtype=V), predicted: wp.array(dtype=V), phases: int,
+        start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d), phases: int,
         prior_n: wp.array(dtype=wp.vec3d), prior_t: wp.array(dtype=wp.vec3d), sweep: bool,
         wall: wp.array(dtype=wp.vec2d), potential: wp.array(dtype=D), minimum: wp.array(dtype=D),
         partner: wp.array2d(dtype=int), traction: wp.array2d(dtype=wp.vec3d), degree: wp.array(dtype=int),
@@ -191,13 +191,13 @@ def shell_kernel(prec: Precision):
             # At a crease, different nodes can have different force directions.
             # Subtract one common velocity before both contractions.
             rate = D(0.0)
-            ref = wp.vec3d(v[conn[b, 0]])
+            ref = v[conn[b, 0]]
             for i in range(4):
                 na = conn[a, i]
                 nb = conn[b, i]
                 if na >= 0:
                     ma += foot.a[i] * mass[na]
-                    va = wp.vec3d(v[na]) - ref
+                    va = v[na] - ref
                     rate += wp.dot(foot.ga[i], va)
                     velocity += foot.a[i] * va
                     # A support-plane bound can include a closed ridge.
@@ -206,7 +206,7 @@ def shell_kernel(prec: Precision):
                         report_contact_error(status, 6)
                 if nb >= 0:
                     mb += foot.b[i] * mass[nb]
-                    vb = wp.vec3d(v[nb]) - ref
+                    vb = v[nb] - ref
                     rate -= wp.dot(foot.gb[i], vb)
                     velocity -= foot.b[i] * vb
                     if not sweep and foot.b[i] > D(0.0) and free_orphan(mass[nb], mask[nb]):

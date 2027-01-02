@@ -38,12 +38,16 @@ def _kernels(prec: Precision):
         force: wp.array(dtype=vec),
         dt_half: wp.float64,
         data: wp.array2d(dtype=wp.float64),
+        event_force: wp.array(dtype=wp.vec3d) = None,
     ):
         i = wp.tid()
         node = index[i, 0]
         for j in range(3):
             if index[i, 1 + j] == _FIXED:
-                reaction = -wp.float64(force[node][j])
+                if event_force:
+                    reaction = -event_force[node][j]
+                else:
+                    reaction = -wp.float64(force[node][j])
                 data[i, 6 + j] = reaction
                 data[i, 9 + j] += reaction * dt_half
 
@@ -52,7 +56,7 @@ def _kernels(prec: Precision):
         index: wp.array2d(dtype=wp.int32),
         x: wp.array(dtype=vec),
         x0: wp.array(dtype=vec),
-        v: wp.array(dtype=vec),
+        v: wp.array(dtype=wp.vec3d),
         drift_error: wp.array(dtype=vec),
         reaction: wp.array(dtype=wp.float64),
         impulse: wp.array(dtype=wp.float64),
@@ -67,7 +71,7 @@ def _kernels(prec: Precision):
             position -= wp.vec3d(drift_error[node])
         for j in range(3):
             data[i, j] = position[j]
-            data[i, 3 + j] = wp.float64(v[node][j])
+            data[i, 3 + j] = v[node][j]
             slot = index[i, 1 + j]
             if slot >= 0:
                 data[i, 6 + j] = reaction[slot]
@@ -86,7 +90,6 @@ class NodeRecorder:
         self._ids = model.node_ids[nodes]
         self.fields: dict[int, set[str]] = {int(i): set() for i in self._ids}
         self._device = device
-        self._scalar = prec.np_float
         self._fixed_kick, self._gather = _kernels(prec)
         self.samples: list[NodeHistorySample] = []
         self._row_limit = row_limit
@@ -114,10 +117,10 @@ class NodeRecorder:
         self._index = wp.array(index, dtype=wp.int32, device=device)
         self._data = wp.zeros((len(nodes), 15), dtype=wp.float64, device=device)
 
-    def before_kick(self, f: wp.array, dt_half: float) -> None:
+    def before_kick(self, f: wp.array, dt_half: float, event_force: wp.array | None = None) -> None:
         if self.has_fixed_reaction:
             wp.launch(self._fixed_kick, dim=len(self._ids), device=self._device,
-                      inputs=[self._index, f, float(self._scalar(dt_half)), self._data])
+                      inputs=[self._index, f, wp.float64(dt_half), self._data, event_force])
 
     def record(self, cycle: int, time: float, dt: float, kick_dt: float,
                x: wp.array, x0: wp.array, v: wp.array, drift_error: wp.array | None = None) -> None:

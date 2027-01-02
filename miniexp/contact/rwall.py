@@ -78,9 +78,9 @@ def _get_wall_sweep_kernel(prec: Precision) -> Any:
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def bound_wall_projection(
         nodes: wp.array(dtype=wp.int32), x: wp.array(dtype=V), mass: wp.array(dtype=D),
-        bc: wp.array(dtype=wp.int32), start: wp.array(dtype=V), predicted: wp.array(dtype=V),
-        horizon: wp.array(dtype=F), p0: V, normal: V, mu: F, use_radius: int, radius_sq: F,
-        bounds: wp.array(dtype=wp.vec2d), status: wp.array(dtype=wp.int32),
+        bc: wp.array(dtype=wp.int32), start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d),
+        horizon: wp.array(dtype=F), p0_hi: V, p0_lo: V, normal: wp.vec3d, mu: D, use_radius: int, radius_sq: D,
+        bounds: wp.array(dtype=wp.vec2d), status: wp.array(dtype=wp.int32), drift_error: wp.array(dtype=V),
     ):
         # Enclose the correction from apply_rwall_plane for *every* h <= H.
         # Testing the projection at H alone misses earlier wall impacts.
@@ -94,9 +94,11 @@ def _get_wall_sweep_kernel(prec: Precision) -> Any:
         q = wp.dot(free, free)
         if q <= D(1.e-24):
             return
-        rel = wp.vec3d(x[i]) - wp.vec3d(p0)
-        gap = wp.dot(rel, wp.vec3d(normal))
-        closing = -wp.min(wp.dot(free, wp.vec3d(start[i])), wp.dot(free, wp.vec3d(predicted[i])))
+        rel = wp.vec3d(x[i]) - wp.vec3d(p0_hi)
+        if drift_error:
+            rel -= wp.vec3d(drift_error[i]) - wp.vec3d(p0_lo)
+        gap = wp.dot(rel, normal)
+        closing = -wp.min(wp.dot(free, start[i]), wp.dot(free, predicted[i]))
         # Previous walls can already have changed displacement by P + h V.
         # Penetration / q multiplies the free normal. Orthogonal Coulomb
         # slip is bounded by mu times that multiplier. A radius cutoff can
@@ -111,12 +113,12 @@ def _get_wall_sweep_kernel(prec: Precision) -> Any:
             # Exclude the disk only if no candidate drift (including prior
             # wall corrections) can reach it. Being behind the infinite
             # plane outside that disk does not impose an initial correction.
-            radial = wp.length(rel - gap * wp.vec3d(normal))
-            vmax = wp.max(wp.length(wp.vec3d(start[i])), wp.length(wp.vec3d(predicted[i])))
+            radial = wp.length(rel - gap * normal)
+            vmax = wp.max(wp.length(start[i]), wp.length(predicted[i]))
             reach = prior[0] + D(horizon[0]) * (prior[1] + vmax)
-            if radial > wp.sqrt(D(radius_sq)) + reach:
+            if radial > wp.sqrt(radius_sq) + reach:
                 return
-        factor = wp.sqrt(q + D(mu) * D(mu)) / q
+        factor = wp.sqrt(q + mu * mu) / q
         extra = wp.vec2d(wp.max(D(0.0), -remaining), speed)
         bounds[i] = prior + factor * extra
         if not wp.isfinite(bounds[i]):
@@ -127,57 +129,59 @@ def _get_wall_sweep_kernel(prec: Precision) -> Any:
 
 @functools.lru_cache(maxsize=4)
 def _get_rwall_kernel(prec: Precision) -> Any:
-    f_t = prec.wp_float
     vec3_t = prec.wp_vec3
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def apply_rwall_plane(
         slave_nodes: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
-        v: wp.array(dtype=vec3_t),
-        v_ref: wp.array(dtype=vec3_t),
+        v: wp.array(dtype=wp.vec3d),
+        v_ref: wp.array(dtype=wp.vec3d),
         use_v_ref: wp.int32,
-        a: wp.array(dtype=vec3_t),
+        a: wp.array(dtype=wp.vec3d),
         mass: wp.array(dtype=wp.float64),
         bc_mask: wp.array(dtype=wp.int32),
-        p0: vec3_t,
-        normal: vec3_t,
-        mu: f_t,
-        radius_sq: f_t,
+        p0_hi: vec3_t,
+        p0_lo: vec3_t,
+        normal: wp.vec3d,
+        mu: wp.float64,
+        radius_sq: wp.float64,
         use_radius: wp.int32,
-        dt_half: f_t,
-        dt: f_t,
+        dt_half: wp.float64,
+        dt: wp.float64,
         energy_buf: wp.array(dtype=wp.float64),
         normal_impulse: wp.array(dtype=wp.vec3d),
         friction_impulse: wp.array(dtype=wp.vec3d),
+        drift_error: wp.array(dtype=vec3_t),
     ):
         tid = wp.tid()
         nid = slave_nodes[tid]
         m = mass[nid]
-        if not (m > wp.float64(0.0)) or dt <= f_t(0.0) or dt_half <= f_t(0.0):
+        if not (m > wp.float64(0.0)) or dt <= wp.float64(0.0) or dt_half <= wp.float64(0.0):
             return
 
         mask = bc_mask[nid]
-        xi = x[nid]
         vi = v[nid]
         ai = a[nid]
 
         # Predict admissible trial velocity respecting fixed-DOF BCs
         v_src = v_ref[nid] if use_v_ref != 0 else vi
-        v_start = vec3_t(
-            f_t(0.0) if (mask & 1) != 0 else v_src[0],
-            f_t(0.0) if (mask & 2) != 0 else v_src[1],
-            f_t(0.0) if (mask & 4) != 0 else v_src[2],
+        v_start = wp.vec3d(
+            wp.float64(0.0) if (mask & 1) != 0 else v_src[0],
+            wp.float64(0.0) if (mask & 2) != 0 else v_src[1],
+            wp.float64(0.0) if (mask & 4) != 0 else v_src[2],
         )
-        vx_tr = f_t(0.0) if (mask & 1) != 0 else vi[0] + dt_half * ai[0]
-        vy_tr = f_t(0.0) if (mask & 2) != 0 else vi[1] + dt_half * ai[1]
-        vz_tr = f_t(0.0) if (mask & 4) != 0 else vi[2] + dt_half * ai[2]
-        v_tr = vec3_t(vx_tr, vy_tr, vz_tr)
-        x_tr = xi + dt * v_tr
-
-        rel = x_tr - p0
+        vx_tr = wp.float64(0.0) if (mask & 1) != 0 else vi[0] + dt_half * ai[0]
+        vy_tr = wp.float64(0.0) if (mask & 2) != 0 else vi[1] + dt_half * ai[1]
+        vz_tr = wp.float64(0.0) if (mask & 4) != 0 else vi[2] + dt_half * ai[2]
+        v_tr = wp.vec3d(vx_tr, vy_tr, vz_tr)
+        # Cancel the common origin before adding a potentially sub-ulp drift.
+        rel0 = wp.vec3d(x[nid]) - wp.vec3d(p0_hi)
+        if drift_error:
+            rel0 -= wp.vec3d(drift_error[nid]) - wp.vec3d(p0_lo)
+        rel = rel0 + dt * v_tr
         d = wp.dot(rel, normal)
-        if d >= f_t(0.0):
+        if d >= wp.float64(0.0):
             return
 
         if use_radius != 0:
@@ -186,19 +190,19 @@ def _get_rwall_kernel(prec: Precision) -> Any:
                 return
 
         # Project normal onto free-DOF subspace so fixed BCs cannot undo correction
-        nx_f = f_t(0.0) if (mask & 1) != 0 else normal[0]
-        ny_f = f_t(0.0) if (mask & 2) != 0 else normal[1]
-        nz_f = f_t(0.0) if (mask & 4) != 0 else normal[2]
-        n_free = vec3_t(nx_f, ny_f, nz_f)
+        nx_f = wp.float64(0.0) if (mask & 1) != 0 else normal[0]
+        ny_f = wp.float64(0.0) if (mask & 2) != 0 else normal[1]
+        nz_f = wp.float64(0.0) if (mask & 4) != 0 else normal[2]
+        n_free = wp.vec3d(nx_f, ny_f, nz_f)
         nf_sq = wp.dot(n_free, n_free)
-        if nf_sq <= f_t(1e-24):
+        if nf_sq <= wp.float64(1e-24):
             return
 
         # Choose free-DOF normal impulse alpha * n_free so:
-        #   dot(xi + dt * (v_tr + alpha * n_free) - p0, normal) == 0
+        #   dot(rel0 + dt * (v_tr + alpha * n_free), normal) == 0
         # => alpha = -d / (dt * nf_sq)
         alpha = -d / (dt * nf_sq)
-        if alpha <= f_t(0.0):
+        if alpha <= wp.float64(0.0):
             return
 
         dv_n = alpha * n_free
@@ -207,21 +211,21 @@ def _get_rwall_kernel(prec: Precision) -> Any:
         dv_n_mag = alpha
 
         # Optional Coulomb friction (stick-slip) restricted to free DOFs
-        dv_t = vec3_t(f_t(0.0), f_t(0.0), f_t(0.0))
+        dv_t = wp.vec3d()
         has_fric_imp = wp.int32(0)
-        if mu > f_t(0.0):
+        if mu > wp.float64(0.0):
             vn_tr = wp.dot(v_tr, normal)
             vt_raw = v_tr - vn_tr * normal
-            vtx = f_t(0.0) if (mask & 1) != 0 else vt_raw[0]
-            vty = f_t(0.0) if (mask & 2) != 0 else vt_raw[1]
-            vtz = f_t(0.0) if (mask & 4) != 0 else vt_raw[2]
-            v_t = vec3_t(vtx, vty, vtz)
+            vtx = wp.float64(0.0) if (mask & 1) != 0 else vt_raw[0]
+            vty = wp.float64(0.0) if (mask & 2) != 0 else vt_raw[1]
+            vtz = wp.float64(0.0) if (mask & 4) != 0 else vt_raw[2]
+            v_t = wp.vec3d(vtx, vty, vtz)
             # Remove component along n_free to keep normal gap exact
             v_t = v_t - (wp.dot(v_t, n_free) / nf_sq) * n_free
             v_t_mag = wp.length(v_t)
-            if v_t_mag > f_t(0.0):
+            if v_t_mag > wp.float64(0.0):
                 dv_t_max = mu * dv_n_mag
-                scale = wp.min(f_t(1.0), dv_t_max / v_t_mag)
+                scale = wp.min(wp.float64(1.0), dv_t_max / v_t_mag)
                 dv_t = -scale * v_t
                 has_fric_imp = wp.int32(1)
 
@@ -232,15 +236,15 @@ def _get_rwall_kernel(prec: Precision) -> Any:
             # Track ONLY wall impulse velocity increments (never bake dt_half*a_i into v_ref)
             v_ref[nid] = v_start + dv
 
-        # Promote operands to float64 BEFORE dot product to avoid float32 overflow
-        v_mid = wp.float64(0.5) * (wp.vec3d(v_start) + wp.vec3d(v_new))
-        wp.atomic_add(energy_buf, 3, m * wp.dot(wp.vec3d(dv_n), v_mid))
+        v_mid = wp.float64(0.5) * v_start + wp.float64(0.5) * v_new
+        root_m = wp.sqrt(m)
+        wp.atomic_add(energy_buf, 3, wp.dot(root_m * dv_n, root_m * v_mid))
 
         # Physical wall normal reaction impulse is m * alpha * normal (not conflated with BC support)
-        wp.atomic_add(normal_impulse, 0, m * wp.float64(alpha) * wp.vec3d(normal))
+        wp.atomic_add(normal_impulse, 0, m * alpha * normal)
         if has_fric_imp != 0:
-            wp.atomic_add(energy_buf, 4, m * wp.dot(wp.vec3d(dv_t), v_mid))
-            wp.atomic_add(friction_impulse, 0, m * wp.vec3d(dv_t))
+            wp.atomic_add(energy_buf, 4, wp.dot(root_m * dv_t, root_m * v_mid))
+            wp.atomic_add(friction_impulse, 0, m * dv_t)
 
     return apply_rwall_plane
 
@@ -266,16 +270,23 @@ class RigidWallHandler:
 
         n_vec = np.asarray(rw.normal, dtype=np.float64)
         n_vec = n_vec / np.linalg.norm(n_vec)
-        vec3_t = prec.wp_vec3
-        self.p0 = vec3_t(float(rw.origin[0]), float(rw.origin[1]), float(rw.origin[2]))
-        self.normal = vec3_t(float(n_vec[0]), float(n_vec[1]), float(n_vec[2]))
-        self.mu = prec.wp_float(float(rw.friction))
+        # Mirror Solver's coordinate packing so coincident nodes have zero gap.
+        p0_f64 = np.asarray(rw.origin, dtype=np.float64)
+        p0_hi = p0_f64.astype(prec.np_float)
+        p0_lo = np.zeros_like(p0_hi)
+        if prec.name == "float32":
+            np.subtract(p0_hi, p0_f64, out=p0_lo, dtype=np.float64)
+            np.nextafter(p0_lo, np.float32(0.), out=p0_lo, where=p0_hi - p0_lo != p0_hi)
+        self.p0_hi = prec.wp_vec3(*p0_hi)
+        self.p0_lo = prec.wp_vec3(*p0_lo)
+        self.normal = wp.vec3d(float(n_vec[0]), float(n_vec[1]), float(n_vec[2]))
+        self.mu = wp.float64(float(rw.friction))
         if rw.radius is not None and rw.radius > 0.0:
             self.use_radius = 1
-            self.radius_sq = prec.wp_float(float(rw.radius) ** 2)
+            self.radius_sq = wp.float64(float(rw.radius) ** 2)
         else:
             self.use_radius = 0
-            self.radius_sq = prec.wp_float(0.0)
+            self.radius_sq = wp.float64(0.0)
 
         self.normal_impulse = wp.zeros(1, dtype=wp.vec3d, device=device)
         self.friction_impulse = wp.zeros(1, dtype=wp.vec3d, device=device)
@@ -288,14 +299,15 @@ class RigidWallHandler:
 
     def bound_projection(
         self, x: wp.array, mass: wp.array, bc: wp.array, start: wp.array, predicted: wp.array,
-        horizon: wp.array, bounds: wp.array, status: wp.array,
+        horizon: wp.array, bounds: wp.array, status: wp.array, drift_error: Optional[wp.array] = None,
     ) -> None:
         """Predict the wall's contribution without applying or recording an impulse."""
         if self.n_slaves:
             wp.launch(
                 _get_wall_sweep_kernel(self.prec), dim=self.n_slaves, device=self.device,
                 inputs=[self.slave_nodes, x, mass, bc, start, predicted, horizon,
-                        self.p0, self.normal, self.mu, self.use_radius, self.radius_sq, bounds, status],
+                        self.p0_hi, self.p0_lo, self.normal, self.mu, self.use_radius, self.radius_sq,
+                        bounds, status, drift_error],
             )
 
     def apply(
@@ -309,10 +321,10 @@ class RigidWallHandler:
         dt: float,
         energy_buf: Any,
         v_ref: Optional[Any] = None,
+        drift_error: Optional[wp.array] = None,
     ) -> None:
         if self.n_slaves == 0:
             return
-        f_t = self.prec.wp_float
         use_ref = 1 if v_ref is not None else 0
         v_ref_arr = v_ref if v_ref is not None else v
         wp.launch(
@@ -327,16 +339,18 @@ class RigidWallHandler:
                 a,
                 mass,
                 bc_mask,
-                self.p0,
+                self.p0_hi,
+                self.p0_lo,
                 self.normal,
                 self.mu,
                 self.radius_sq,
                 self.use_radius,
-                f_t(dt_half),
-                f_t(dt),
+                wp.float64(dt_half),
+                wp.float64(dt),
                 energy_buf,
                 self.normal_impulse,
                 self.friction_impulse,
+                drift_error,
             ],
             device=self.device,
         )

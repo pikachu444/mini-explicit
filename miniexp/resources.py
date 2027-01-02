@@ -192,9 +192,8 @@ def _penalty_bytes(model: Model, blocks: Sequence[ElementBlock], fsize: int) -> 
     from miniexp.model.shell_edges import combine_shells, unified_shells
 
     host_packing = 0
-    # Nodal stiffness, two force vectors, pre-kick velocity, shared by interfaces.
-    # Stability sums and contact reactions stay double even for single-precision positions.
-    total = model.num_nodes * (3 * fsize + 9 * 8) + fsize  # frozen sweep horizon
+    # Three stability sums, two force vectors and pre-kick velocity stay double.
+    total = model.num_nodes * (9 * 8 + 24) + fsize  # frozen sweep horizon
     if model.rigid_walls or model.rigid_bodies:
         total += model.num_nodes * 2 * 8  # wall projection displacement and speed bounds
     end = model.output.t_end if model.output else 0.0
@@ -342,8 +341,8 @@ def estimate_model_memory(
 
     n_nodes = model.num_nodes
     has_rot = any(b.has_rotational_dofs for b in blocks)
-    # x0, x, v, a, f (5 * vec3) + mass, base_point_mass (2 * float64) + node_elem_count, bc_mask (2 * int32)
-    nodal_bytes = n_nodes * (5 * 3 * fsize + 2 * 8 + 2 * 4)
+    # x0, x and f follow precision. v, a and both masses are double, with two int32 masks/counts.
+    nodal_bytes = n_nodes * (9 * fsize + 72)
     if fsize == 4 or model.motions:
         # Compensate all single-precision drifts and prescribed motion in double.
         nodal_bytes += 3 * fsize * n_nodes
@@ -393,7 +392,7 @@ def estimate_model_memory(
         n_slaves = n_nodes if rw.node_indices is None else int(np.unique(rw.node_indices).size)
         contact_bytes += n_slaves * 4 + 2 * 3 * 8  # normal and friction impulses (vec3d)
     if len(model.rigid_walls) > 1:
-        contact_bytes += n_nodes * 3 * fsize  # _rwall_v_ref
+        contact_bytes += n_nodes * 24  # _rwall_v_ref
 
     group_sizes: dict[Optional[int], int] = {}
     for ld in model.loads:

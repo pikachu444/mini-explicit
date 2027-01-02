@@ -139,19 +139,20 @@ class RigidState:
                 curve = motion.scaled_curve(model)
                 values = curve.y if motion.kind == "velocity" else np.diff(curve.y) / np.diff(curve.x)
                 speed[motion.axis] = np.max(np.abs(values))
-            if not np.isfinite(speed.astype(prec.np_float)).all():
+            if not np.isfinite(speed).all():
                 raise ValueError("rigid body contact speed cannot be represented")
-        # The driven axis is unique. Include the rounded target in the bound.
-        self._speed = wp.float64(max(speed.max(), float(speed.astype(prec.np_float).max())))
+        self._speed = wp.float64(speed.max())
 
     def bound_sweep(self, start: wp.array, predicted: wp.array, bounds: wp.array) -> None:
         wp.launch(self._bound, dim=len(self._nodes), device=self._nodes.device,
                   inputs=[self._nodes, self._speed, start, predicted, bounds])
 
-    def transfer(self, f: wp.array, x: wp.array, normal: wp.array | None, status: wp.array) -> None:
+    def transfer(self, f: wp.array, x: wp.array, normal: wp.array | None, status: wp.array,
+                 event_force: wp.array | None = None) -> None:
         wp.launch(self._gather, dim=len(self._refs), device=x.device, inputs=[
             self._refs, self._offsets, self._nodes, self._arms, self.orientation, self.center,
             self.kick_center, f, self.force, self.torque, normal, self.contact_force, self.contact_torque, status,
+            event_force,
         ])
         if normal is not None:
             self.specimen_force.zero_()

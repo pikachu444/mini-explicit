@@ -49,7 +49,7 @@ def rotational_tied_kernels(prec: Precision) -> tuple:
     def rotate(
         secondary: wp.array(dtype=wp.int32), main: wp.array2d(dtype=wp.int32),
         weights: wp.array2d(dtype=wp.float64), saved: wp.array(dtype=wp.vec3d),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec), a: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d), a: wp.array(dtype=wp.vec3d),
         dt: wp.float64, work: wp.array(dtype=wp.float64),
         residual: wp.array(dtype=wp.float64), status: wp.array(dtype=wp.int32),
         omega: wp.array(dtype=vec), alpha: wp.array(dtype=vec),
@@ -68,8 +68,8 @@ def rotational_tied_kernels(prec: Precision) -> tuple:
             j = main[row, k]
             h = weights[row, k]
             xp += h * wp.vec3d(x[j])
-            vp += h * wp.vec3d(v[j])
-            ap += h * wp.vec3d(a[j])
+            vp += h * v[j]
+            ap += h * a[j]
             w += h * wp.vec3d(omega[j])
             al += h * wp.vec3d(alpha[j])
 
@@ -111,8 +111,8 @@ def rotational_tied_kernels(prec: Precision) -> tuple:
             report_contact_error(status, STATUS_TIED_NUMERICS)
             return
         x[node] = packed
-        v[node] = vec(v_new)
-        a[node] = vec(a_new)
+        v[node] = v_new
+        a[node] = a_new
         omega[node] = vec(w)
         alpha[node] = vec(al)
         rotation[row] = q
@@ -122,11 +122,11 @@ def rotational_tied_kernels(prec: Precision) -> tuple:
         # The lever-arm moment uses r at the force evaluation, while the
         # secondary displacement follows a finite chord over the whole step.
         ms = saved_moment[row] - wp.cross(old, saved[row])
-        dw = dt * (wp.dot(saved[row], vp + tangent - wp.vec3d(v[node]))
+        dw = dt * (wp.dot(saved[row], vp + tangent - v[node])
                    + wp.dot(ms, w - wp.vec3d(omega[node])))
         prior = wp.atomic_add(work, 0, dw)
         rx = wp.length(x_new - wp.vec3d(x[node]))
-        rv = wp.length(v_new - wp.vec3d(v[node]))
+        rv = wp.length(v_new - v[node])
         if (not wp.isfinite(rx) or not wp.isfinite(rv) or not wp.isfinite(prior + dw)
                 or not wp.isfinite(a[node]) or not wp.isfinite(omega[node]) or not wp.isfinite(alpha[node])):
             report_contact_error(status, STATUS_TIED_NUMERICS)

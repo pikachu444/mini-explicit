@@ -45,7 +45,7 @@ Status codes:
   - STATUS_CONTACT_NUMERICS = 7 (unrepresentable force, stability limit or state)
   - STATUS_CONTACT_PROJECTION = 8 (degenerate or unconverged projection)
   - STATUS_CONTACT_BVH = 9 (unrepresentable shifted bounds or query)
-  - STATUS_LOAD_NUMERICS = 10 (nonfinite assembled force, loaded state or external work)
+  - STATUS_LOAD_NUMERICS = 10 (nonfinite assembled force, translational state or external work)
   - STATUS_CONTACT_EDGE = 11 (collapsed edge or undefined contact normal)
   - STATUS_TIED_NUMERICS = 12 (nonfinite tie transfer, projected state or work)
 """
@@ -286,12 +286,11 @@ class Solver(_ContactOrchestrator):
         is_penalty = mapping is not None and mapping.penalty_stiffness is not None
         if mapping is not None:
             check_tied_geometry(mapping, self.element_blocks, x0_np, self._x0_host, self.prec)
-        v0_np = np.zeros((self.num_nodes, 3), dtype=np_f)
+        # Keep sub-ulp kicks on massive nodes visible to every velocity consumer.
+        v0_np = np.zeros((self.num_nodes, 3), dtype=np.float64)
         for iv in model.initial_velocities:
             if iv.set_trans:
-                v0_np[iv.node_indices, 0] = np_f(iv.vx)
-                v0_np[iv.node_indices, 1] = np_f(iv.vy)
-                v0_np[iv.node_indices, 2] = np_f(iv.vz)
+                v0_np[iv.node_indices] = iv.vx, iv.vy, iv.vz
 
         # Removing a massive element must preserve a small neighbor's contribution.
         mass_np = np.zeros(self.num_nodes, dtype=np.float64)
@@ -301,8 +300,8 @@ class Solver(_ContactOrchestrator):
         # Device-resident state arrays
         self.x0 = wp.array(x0_np, dtype=vec3_t, device=self.device)
         self.x = wp.array(x0_np.copy(), dtype=vec3_t, device=self.device)
-        self.v = wp.array(v0_np, dtype=vec3_t, device=self.device)
-        self.a = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
+        self.v = wp.array(v0_np, dtype=wp.vec3d, device=self.device)
+        self.a = wp.zeros(self.num_nodes, dtype=wp.vec3d, device=self.device)
         self.f = wp.zeros(self.num_nodes, dtype=vec3_t, device=self.device)
         self._drift_error = None
         if self.prec.name == "float32":
@@ -794,7 +793,8 @@ class Solver(_ContactOrchestrator):
                 raise RuntimeError(f"Invalid tied frame, unrepresentable offset or nonfinite tied state at cycle={cycle}")
             if st == STATUS_LOAD_NUMERICS:
                 raise RuntimeError(f"Nonfinite assembled force, invalid pressure face, load underflow, "
-                                   f"loaded state or external work at cycle={cycle}")
+                                   f"nonfinite translational state or external work at cycle={cycle} "
+                                   f"(STATUS_LOAD_NUMERICS)")
             raise_contact_error(st, cycle)
             if self.config.abort_on_inversion:
                 context = f"cycle={cycle}, t={t:.6e}, status={st}"
@@ -927,7 +927,8 @@ class Solver(_ContactOrchestrator):
                 self._launch_contacts(cycle, t, dt_old, horizon, event=event, dt12=dt12)
 
             # 4. Check deletion before reading the single final scalar dt.
-            if self.block_states or self.contact_states or self._external_force is not None or self._motion or self.rigid:
+            if (cycle > 0 or self.block_states or self.contact_states
+                    or self._external_force is not None or self._motion or self.rigid):
                 st = self._check_status_or_raise(
                     cycle, t, dt_old, min(step_dt_cap, t_end - t), event=event, dt12=dt12,
                 )
@@ -981,8 +982,8 @@ class Solver(_ContactOrchestrator):
                 )
             dt_half = 0.5 * (dt_old + dt)
             with np.errstate(over="ignore", under="ignore"):
-                device_dt = self.prec.np_float(dt)
-                device_half = self.prec.np_float(dt_half)
+                device_dt = float(self.prec.np_float(dt))
+                device_half = float(self.prec.np_float(dt_half))
             if (not 0.0 < device_dt < math.inf or not 0.0 < device_half < math.inf
                     or dt < out.dt_min_abort):
                 self.last_status_code = STATUS_DT_COLLAPSE
@@ -991,20 +992,24 @@ class Solver(_ContactOrchestrator):
                     f"in {self.prec.name} at cycle={cycle}, t={t:.6e}"
                 )
 
+            kick_force = self.f
+            kick_kernel = acc_kern
             if event is not None:
-                self._assemble_window_kick(dt_old, dt)
+                kick_force = self._assemble_window_kick(dt_old, dt)
+                kick_kernel = _get_solver_kernels(get_precision("float64"))["compute_acceleration_and_bc"]
 
+            event_force = kick_force if event is not None else None
             if self.rigid:
                 self.rigid.transfer(self.f, self.x, self.contact_normal_force if self.contact_states else None,
-                                    self.status_buf)
+                                    self.status_buf, event_force)
             if recorder:
-                recorder.before_kick(self.f, float(device_half))
+                recorder.before_kick(self.f, dt_half, event_force)
 
             # 5. Nodal acceleration a = f / m and fixed-DOF BCs
             wp.launch(
-                acc_kern,
+                kick_kernel,
                 dim=self.num_nodes,
-                inputs=[self.f, self.effective_mass, self.bc_mask, self.v, self.a],
+                inputs=[kick_force, self.effective_mass, self.bc_mask, self.v, self.a],
                 device=self.device,
             )
             if self.has_rotational_dofs:
@@ -1020,15 +1025,15 @@ class Solver(_ContactOrchestrator):
 
             if self._motion:
                 self._motion.apply(t, dt, dt_half, self.v, self.a, self.f, self.effective_mass,
-                                   self.energy_buf, self.status_buf)
+                                   self.energy_buf, self.status_buf, event_force)
 
             # 7. Leapfrog integration
             wp.launch(
                 lf_kern,
                 dim=self.num_nodes,
-                inputs=[self.a, self.v, self.x, self.bc_mask, f_t(dt_half), f_t(dt),
+                inputs=[self.a, self.v, self.x, self.bc_mask, wp.float64(dt_half), wp.float64(dt),
                         self.tied.dependent if self.tied else self.rigid.dependent if self.rigid else None,
-                        self._drift_error],
+                        self._drift_error, self.status_buf],
                 device=self.device,
             )
             if self.has_rotational_dofs:
@@ -1043,11 +1048,11 @@ class Solver(_ContactOrchestrator):
             if self.tied:
                 # Dependent DOFs skipped the drift. Restore all three fields
                 # from the independent state after acceleration and BCs.
-                self.tied.restore(self.x, self.v, self.a, float(device_dt), self.status_buf, self.omega, self.alpha)
+                self.tied.restore(self.x, self.v, self.a, dt, self.status_buf, self.omega, self.alpha)
 
             if self.rigid:
                 self.rigid.restore(self.x, self.v, self.a, self._drift_error, self.bc_mask,
-                                   float(device_half), float(device_dt), self.status_buf,
+                                   dt_half, dt, self.status_buf,
                                    self._external_force, self.energy_buf)
             if self._motion:
                 self._motion.check_drift(self.x, self.status_buf)
@@ -1058,7 +1063,7 @@ class Solver(_ContactOrchestrator):
                     lw_kern,
                     dim=self.num_nodes,
                     inputs=[self._external_force, self.v, self.x, self.rigid.effective_mass if self.rigid else self.mass,
-                            f_t(dt), self.energy_buf, self.status_buf, self.rigid.dependent if self.rigid else None],
+                            wp.float64(dt), self.energy_buf, self.status_buf, self.rigid.dependent if self.rigid else None],
                     device=self.device,
                 )
 
@@ -1109,7 +1114,7 @@ class Solver(_ContactOrchestrator):
             st = self._check_status_or_raise(cycle, t, dt_old, dt12=dt12)
             if st != 0:
                 status_code = st
-        elif cycle > 0 and (self._external_force is not None or self._motion or self.rigid) and status_code == STATUS_OK:
+        elif cycle > 0 and status_code == STATUS_OK:
             # Point masses have no final internal-force pass to check the last drift.
             status_code = self._check_status_or_raise(cycle, t)
 

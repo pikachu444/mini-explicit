@@ -13,15 +13,16 @@ from miniexp import Part, Solver, SolverConfig, estimate_model_memory
 
 
 @pytest.mark.host
-def test_multiple_interfaces_share_nodal_storage_and_rebuild_scratch() -> None:
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_multiple_interfaces_share_nodal_storage_and_rebuild_scratch(precision: str) -> None:
     model = crossed()
     blocks = model.build_element_blocks()
-    standalone = estimate_model_memory(model, blocks)
+    standalone = estimate_model_memory(model, blocks, precision)
     second = crossed(self_contact=True, delete_segments_on_fail=True)
-    combined = estimate_model_memory(second, second.build_element_blocks())
+    combined = estimate_model_memory(second, second.build_element_blocks(), precision)
     model.add_contact(second.contacts[0])
-    both = estimate_model_memory(model, blocks)
-    shared = model.num_nodes * (3 + 9) * 8 + 8
+    both = estimate_model_memory(model, blocks, precision)
+    shared = model.num_nodes * (3 + 9) * 8 + np.dtype(precision).itemsize
     assert both.contact_bytes == standalone.contact_bytes + combined.contact_bytes - shared
     assert both.temp_init_bytes == max(standalone.temp_init_bytes, combined.temp_init_bytes)
 

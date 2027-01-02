@@ -55,7 +55,7 @@ def tied_kernels(prec: Precision) -> tuple:
     def restore(
         secondary: wp.array(dtype=wp.int32), main: wp.array2d(dtype=wp.int32),
         weights: wp.array2d(dtype=wp.float64), saved: wp.array(dtype=wp.vec3d),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec), a: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d), a: wp.array(dtype=wp.vec3d),
         dt: wp.float64, work: wp.array(dtype=wp.float64),
         residual: wp.array(dtype=wp.float64), status: wp.array(dtype=wp.int32),
     ):
@@ -68,15 +68,15 @@ def tied_kernels(prec: Precision) -> tuple:
             j = main[row, k]
             h = weights[row, k]
             xp += h * wp.vec3d(x[j])
-            vp += h * wp.vec3d(v[j])
-            ap += h * wp.vec3d(a[j])
+            vp += h * v[j]
+            ap += h * a[j]
         x[node] = vec(xp)
-        v[node] = vec(vp)
-        a[node] = vec(ap)
+        v[node] = vp
+        a[node] = ap
         # Adjoint force transfer does zero net work in exact arithmetic.
         # Use the same dt * v_new as the independent external work kernel.
         dx = xp - wp.vec3d(x[node])
-        dv = vp - wp.vec3d(v[node])
+        dv = vp - v[node]
         dw = dt * wp.dot(saved[row], dv)
         prev = wp.atomic_add(work, 0, dw)
         rx = wp.length(dx)

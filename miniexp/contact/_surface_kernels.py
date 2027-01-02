@@ -159,8 +159,8 @@ def get_bounds_kernel(prec: Precision):
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def bounds(
         x: wp.array(dtype=vec),
-        v: wp.array(dtype=vec),
-        predicted: wp.array(dtype=vec),
+        v: wp.array(dtype=wp.vec3d),
+        predicted: wp.array(dtype=wp.vec3d),
         reference_node: int,
         conn: wp.array2d(dtype=wp.int32),
         seg_active: wp.array(dtype=wp.int32),
@@ -179,23 +179,23 @@ def get_bounds_kernel(prec: Precision):
             lower[s] = wp.vec3f(0.0)
             upper[s] = wp.vec3f(0.0)
             return
-        origin = x[reference_node]
+        origin = wp.vec3d(x[reference_node])
         drift = v[reference_node]
-        lo = x[conn[s, 0]] - origin
+        lo = wp.vec3d(x[conn[s, 0]]) - origin
         hi = lo
         # Convex shape weights bound the entire swept patch by its vertices.
         # Pad before narrowing, including subtraction/addition and cast error.
-        margin = scalar(2.0) * gap[s] + half_thickness[s] + secondary_margin
+        margin = wp.float64(2.0) * wp.float64(gap[s]) + wp.float64(half_thickness[s]) + wp.float64(secondary_margin)
         for a in range(4):
             n = conn[s, a]
             if n >= 0:
-                pos = x[n] - origin
-                travel = horizon[0] * (v[n] - drift)
-                kick = horizon[0] * (predicted[n] - predicted[reference_node])
+                pos = wp.vec3d(x[n]) - origin
+                travel = wp.float64(horizon[0]) * (v[n] - drift)
+                kick = wp.float64(horizon[0]) * (predicted[n] - predicted[reference_node])
                 vertex_margin = margin
                 if horizon[0] > scalar(0.0) and wall_bounds.shape[0] > 0:
                     wall = wall_bounds[n]
-                    vertex_margin += scalar(wall[0] + wp.float64(horizon[0]) * wall[1])
+                    vertex_margin += wall[0] + wp.float64(horizon[0]) * wall[1]
                 for k in range(3):
                     size = wp.abs(pos[k]) + wp.abs(travel[k]) + wp.abs(kick[k]) + vertex_margin
                     if not wp.isfinite(size):
@@ -203,9 +203,9 @@ def get_bounds_kernel(prec: Precision):
                         lower[s] = wp.vec3f(0.0)
                         upper[s] = wp.vec3f(0.0)
                         return
-                    pad = vertex_margin + scalar(9.5367431640625e-7) * size
-                    lo[k] = wp.min(lo[k], pos[k] + wp.min(scalar(0.0), wp.min(travel[k], kick[k])) - pad)
-                    hi[k] = wp.max(hi[k], pos[k] + wp.max(scalar(0.0), wp.max(travel[k], kick[k])) + pad)
+                    pad = vertex_margin + wp.float64(9.5367431640625e-7) * size
+                    lo[k] = wp.min(lo[k], pos[k] + wp.min(wp.float64(0.0), wp.min(travel[k], kick[k])) - pad)
+                    hi[k] = wp.max(hi[k], pos[k] + wp.max(wp.float64(0.0), wp.max(travel[k], kick[k])) + pad)
         # The refit runs before the next status read. Never submit an
         # invalid box to Warp, even on a step which will be aborted.
         if not wp.isfinite(wp.vec3f(lo)) or not wp.isfinite(wp.vec3f(hi)):

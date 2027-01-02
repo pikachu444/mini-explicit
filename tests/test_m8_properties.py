@@ -226,7 +226,7 @@ def test_line_block_layouts_and_rotation(precision: str, size: int) -> None:
         assert est.element_bytes == expected
         assert block.has_rotational_dofs is rotational
         drift = 12 if size == 4 else 0
-        assert est.nodal_bytes == 2 * (15 * size + 24 + drift + (9 * size + 8 if rotational else 0))
+        assert est.nodal_bytes == 2 * (9 * size + 2 * 24 + 24 + drift + (9 * size + 8 if rotational else 0))
     m.parts[3].material_id = 1
     with pytest.raises(ValueError, match="material_id"):
         m.validate()

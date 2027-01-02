@@ -211,7 +211,7 @@ def _build_tri3_kernels(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
-        v: wp.array(dtype=vec3_t),
+        v: wp.array(dtype=wp.vec3d),
         omega: wp.array(dtype=vec3_t),
         f: wp.array(dtype=vec3_t),
         moment: wp.array(dtype=vec3_t),
@@ -246,7 +246,7 @@ def _build_tri3_kernels(
         mat = mat_params_arr[elem_mat_idx[e]]
         fail = fail_params_arr[elem_mat_idx[e]]
         a, b = x[j] - x[i], x[k] - x[i]
-        da, db = v[j] - v[i], v[k] - v[i]
+        da, db = vec3_t(v[j] - v[i]), vec3_t(v[k] - v[i])
         half = f_t(0.5) * dt_old
         frame, area, px, py = geometry(a, b)
         mid, am, bx, by = geometry(a - half * da, b - half * db)

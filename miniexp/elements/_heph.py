@@ -142,7 +142,7 @@ def make_heph(prec: Precision, gamma_base, wedge: bool = False):
     @wp.func
     def stabilize(
         e: wp.int32, conn: wp.array2d(dtype=wp.int32),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d),
         history: wp.array2d(dtype=scalar), dt: scalar, shear: scalar,
         nu: scalar, rho: scalar, speed: scalar, length: scalar,
         b0: vec, b1: vec, b2: vec, b3: vec,
@@ -164,6 +164,7 @@ def make_heph(prec: Precision, gamma_base, wedge: bool = False):
         # Keep all trial history local until those final checks succeed.
         candidate = History()
         distortion2 = scalar(0.0)
+        v0 = v[conn[e, 0]]
         for m in range(4):
             moment = vec(scalar(0.0))
             for a in range(8):
@@ -173,7 +174,7 @@ def make_heph(prec: Precision, gamma_base, wedge: bool = False):
                 correction = wp.dot(gradients[a], moment)
                 distortion2 += correction * correction
                 projection[m, a] = eighth * gamma_base(m, a) - correction
-                velocity = velocity + projection[m, a] * (v[conn[e, local_node(a)]] - v[conn[e, local_node(0)]])
+                velocity = velocity + projection[m, a] * vec(v[conn[e, local_node(a)]] - v0)
             local = frame * velocity
             rate[m] = local
             for i in range(3):

@@ -316,7 +316,7 @@ def _build_beam_kernels(law_type: str, failure_type: str | None, prec: Precision
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def beam_internal_forces(
         conn: wp.array2d(dtype=wp.int32), ids: wp.array(dtype=wp.int32),
-        x: wp.array(dtype=vec), v: wp.array(dtype=vec), omega: wp.array(dtype=vec),
+        x: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d), omega: wp.array(dtype=vec),
         f: wp.array(dtype=vec), moment: wp.array(dtype=vec),
         mid: wp.array(dtype=wp.int32), pid: wp.array(dtype=wp.int32),
         mats: wp.array(dtype=Mat), aux_f: wp.array(dtype=f_t), aux_i: wp.array(dtype=wp.int32),
@@ -346,7 +346,7 @@ def _build_beam_kernels(law_type: str, failure_type: str | None, prec: Precision
         local = wp.transpose(frame)
         small = p.ismstr == 1 or p.ismstr == 3
         span = f_t(len0[e]) if small else length
-        rates, curv = _section_rates(local * (v[j] - v[i]) / span,
+        rates, curv = _section_rates(local * vec(v[j] - v[i]) / span,
                                      local * omega[i], local * omega[j], span, dt)
         # m1lawp.F pairs y shear with z bending and vice versa.
         ky = f_t(12.0) * young * p.izz / (span * span)

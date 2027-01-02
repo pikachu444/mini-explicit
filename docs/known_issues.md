@@ -13,7 +13,7 @@
 - [CT3AV4](m19_shell.md)는 유효 Ish3n=1을 명시해 원본 네이티브 전역 이력을 재현했다. 지점 충격량을 전역 운동량 변화와 대조해도 CPU 반력 이력 오차 16.55%, L2 14.42%, 충격량 6.88%가 각각 5%를 넘었다. 내부에너지도 5.18%로 3%를 넘었다. 내각 비례와 균등 질량 배분에서 초기 운동 질량은 3.60326과 3.73672 kg이다. 질량 분배와 Iplas의 영향을 독립적으로 확인한 뒤 원래 조건으로 재검증한다.
 - [CRA2V44](m19_connected.md)는 제어와 출력만 바꾸면 병진 링크에서 거부된다. 링크를 제거한 별도 진단에서도 CPU 반력 14.94%, L2 10.10%, 충격량 7.49%, 절점 17 변위 28.83%가 각각 5%를 넘었고 내부에너지 6.87%가 3%를 넘었다. 운동량과 소성 적분 옵션을 분리한 진단은 연결 문서에 기록한다. 링크와 셸 응답을 각각 검증한 후 원래 링크와 계수로 네 조합을 재시험한다. 후속 재시작은 미검증이다.
 
-같은 CRA2V44 링크 제거 시험의 종료 시각 2.5에서 X 운동량 변화와 지점 충격량이 일치해야 한다. 차이는 배정도에서 약 −1.2×10⁻⁸ N·s, 단정도 CPU와 CUDA에서 각각 −28.77461, −28.77468 N·s였다. 지점 충격량의 0.261%다. 동일 장치에서 정밀도를 바꾸고 두 장치에서 재현한 결과다. 대질량 절점의 속도 갱신과 충격량 누산을 분리해 수지를 확인할 때까지 단정도 보존도 BLOCK이다.
+**Phase R1에서 CRA2V44 단정도 운동량 보존 BLOCK 해소.** 링크 제거 시험의 종료 시각 2.5에서 X 운동량 변화와 지점 충격량의 차이는 단정도 CPU와 CUDA에서 각각 −28.77461, −28.77468 N·s였다. 절점 병진 속도와 가속도를 항상 배정도로 저장한 뒤 2차 감사 후 재실행에서 각각 −4.395×10⁻⁵, +2.498×10⁻⁵ N·s로 줄었다. CUDA 측정값은 실행별로 달라진다. 위 시험은 셸 응답을 판정하기 전에 잔차의 절댓값이 지점 충격량 절댓값의 단정도 10⁻⁵, 배정도 10⁻¹⁰ 이내인지 확인한다. [네 조합](m19_connected.md) 모두 이 검사를 통과했다. 원본 입력과 셸 응답은 계속 **BLOCK**이다.
 
 [M18 추가 계측](m19_assembly.md)에서 복원 접촉력 5.3063%, 조인트력 약 11.69%, 변위 10.817%, 내부에너지 약 11.92%의 이력 오차도 각각 5%, 5%, 5%, 3%를 초과했다. 기존 M18 충격량 문제와 함께 이월한다.
 
@@ -468,6 +468,14 @@ For tangential motion at 1 m/s over a 0.125 s horizon, half the clearance
 no longer exceeds the absolute-coordinate error budget. The solver stops
 with status 7. The centered case and both float64 cases pass. Shift the
 origin or use double precision.
+
+The pre-existing float32 contact geometry limit also applies to sub-ULP
+gaps. Set `mid = 1 + 2**-24` and `h = 2**-36`. Store the two coordinates
+`mid - h/2` and `mid + h/2` in float32 and subtract them. They straddle
+a rounding midpoint, so the stored gap is one ULP (`2**-23`), 8192 times
+the input gap. Translational velocity precision and compensated drift do
+not recover that gap in contact paths that use packed coordinates.
+Recenter before packing or use float64 and recheck the original clearance.
 
 **RECORD · Viscous traction capacity.** `test_five_lip_cyclic_history`
 and `test_history_overflow` exercise five simultaneous pairs on one edge.

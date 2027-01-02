@@ -190,7 +190,7 @@ def _build_spring4_kernels(prec: Precision, tabulated: bool = False):
         x: wp.array(dtype=vec), f: wp.array(dtype=vec), dt: f_t, cfl: f_t,
         dt_min: wp.array(dtype=f_t), energy: wp.array(dtype=wp.float64),
         status: wp.array(dtype=wp.int32), table: wp.array2d(dtype=f_t), offsets: wp.array(dtype=wp.int32),
-        v: wp.array(dtype=vec), mass: wp.array(dtype=wp.float64), bc_mask: wp.array(dtype=wp.int32),
+        v: wp.array(dtype=wp.vec3d), mass: wp.array(dtype=wp.float64), bc_mask: wp.array(dtype=wp.int32),
     ):
         e = wp.tid()
         if active[e] == 0:
@@ -212,7 +212,7 @@ def _build_spring4_kernels(prec: Precision, tabulated: bool = False):
             resultants[e, 0] = f_t(0.0)
             wp.atomic_max(status, 2, 1)
             return
-        dv = wp.vec3d(v[j]) - wp.vec3d(v[i])
+        dv = v[j] - v[i]
         # Other elements or loads can overwhelm this spring's local predictor.
         # A drift that has turned the chord by >=90 degrees is unresolved.
         previous = dx - wp.float64(dt) * dv
@@ -258,7 +258,7 @@ def _build_spring4_kernels(prec: Precision, tabulated: bool = False):
             # themselves indefinitely. Remove shared translation per axis
             # before testing the displacement budget at the current coordinates.
             if dt > f_t(0.0) and speed > wp.float64(0.0) and wp.dot(dx, dv) < wp.float64(0.0):
-                vi, vj = wp.vec3d(v[i]), wp.vec3d(v[j])
+                vi, vj = v[i], v[j]
                 common = wp.vec3d()
                 for axis in range(3):
                     common[axis] = wp.clamp(wp.float64(0.0), wp.min(vi[axis], vj[axis]),
@@ -302,7 +302,7 @@ def _build_spring13_kernels(prec: Precision):
         state: wp.array2d(dtype=f_t), resultants: wp.array2d(dtype=f_t),
         x: wp.array(dtype=vec), f: wp.array(dtype=vec), dt: f_t, cfl: f_t,
         dt_min: wp.array(dtype=f_t), energy: wp.array(dtype=wp.float64),
-        status: wp.array(dtype=wp.int32), e_y: wp.array(dtype=vec), v: wp.array(dtype=vec),
+        status: wp.array(dtype=wp.int32), e_y: wp.array(dtype=vec), v: wp.array(dtype=wp.vec3d),
         omega: wp.array(dtype=vec), moment: wp.array(dtype=vec),
     ):
         e = wp.tid()
@@ -310,9 +310,10 @@ def _build_spring13_kernels(prec: Precision):
             return
         i, j = conn[e, 0], conn[e, 1]
         dx = wp.vec3d(x[j]) - wp.vec3d(x[i])
-        dv = v[j] - v[i]
+        dv64 = v[j] - v[i]
         half_dt = f_t(0.5) * dt
-        mid = dx - wp.float64(half_dt) * wp.vec3d(dv)
+        mid = dx - wp.float64(half_dt) * dv64
+        dv = vec(dv64)
         length, mid_length = wp.length(dx), wp.length(mid)
         if (not wp.isfinite(f_t(length)) or not wp.isfinite(f_t(mid_length))
                 or wp.min(length, mid_length) <= wp.float64(1.0e-12) * len0[e]):

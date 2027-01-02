@@ -144,6 +144,8 @@ def test_cra2_free_edge(free_edge: tuple[Path, np.ndarray], device: str, precisi
     assert np.isfinite([dp, impulses[-1], hg_ratio]).all()
     print("CRA2 balance", device, precision, "dP", dp, "J", impulses[-1], "gap", dp - impulses[-1],
           "HG/peak IE", hg_ratio, "native", max(abs(data[:, 12])) / max(abs(data[:, 1])))
+    balance_rtol = 1e-5 if precision == "float32" else 1e-10
+    assert abs(dp - impulses[-1]) <= balance_rtol * abs(impulses[-1])
     observed = np.interp(clock, t, impulses)
     force, target = (np.diff(trace) / np.diff(clock) for trace in (observed, reference))
     peak, ref_peak = (clock[1:][np.argmax(abs(f))] for f in (force, target))

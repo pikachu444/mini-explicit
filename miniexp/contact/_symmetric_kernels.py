@@ -349,10 +349,10 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
         bvh: wp.uint64, reference: int, conn: wp.array2d(dtype=wp.int32), active: wp.array(dtype=wp.int32),
         indptr: wp.array(dtype=wp.int64), indices: wp.array(dtype=wp.int32), depth: wp.array(dtype=F),
         stiffness: wp.array(dtype=F), slaves: wp.array(dtype=wp.int32),
-        x: wp.array(dtype=V), v: wp.array(dtype=V), mass: wp.array(dtype=D), status: wp.array(dtype=wp.int32),
+        x: wp.array(dtype=V), v: wp.array(dtype=wp.vec3d), mass: wp.array(dtype=D), status: wp.array(dtype=wp.int32),
         dt_old: D, vis_n: F, mu: F, normal: wp.array(dtype=wp.vec3d), tangent: wp.array(dtype=wp.vec3d),
         nodal_k: wp.array(dtype=D), dt_min: wp.array(dtype=F), interval: wp.array(dtype=F),
-        nodal_kc: wp.array(dtype=wp.vec2d), start: wp.array(dtype=V), predicted: wp.array(dtype=V),
+        nodal_kc: wp.array(dtype=wp.vec2d), start: wp.array(dtype=wp.vec3d), predicted: wp.array(dtype=wp.vec3d),
         bc_mask: wp.array(dtype=wp.int32), phases: int, prior_n: wp.array(dtype=wp.vec3d),
         prior_t: wp.array(dtype=wp.vec3d), sweep: bool, wall: wp.array(dtype=wp.vec2d),
         main_gap: wp.array(dtype=F), slave_gap: wp.array(dtype=F), slave_stiffness: wp.array(dtype=F),
@@ -369,12 +369,12 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
         if m <= D(0.0) and (bc_mask[n] & 7) != 7:
             return
         horizon = interval[0]
-        shifted = x[n] - x[reference]
-        drift = horizon * (start[n] - start[reference])
-        kick = horizon * (predicted[n] - predicted[reference])
-        pad = F(9.5367431640625e-7) * (wp.abs(shifted) + wp.abs(drift) + wp.abs(kick))
+        shifted = wp.vec3d(x[n]) - wp.vec3d(x[reference])
+        drift = D(horizon) * (start[n] - start[reference])
+        kick = D(horizon) * (predicted[n] - predicted[reference])
+        pad = D(9.5367431640625e-7) * (wp.abs(shifted) + wp.abs(drift) + wp.abs(kick))
         if sweep and wall.shape[0] > 0:
-            pad += V(F(wall[n][0] + D(horizon) * wall[n][1]) * F(1.0000009536743164))
+            pad += wp.vec3d(wall[n][0] + D(horizon) * wall[n][1]) * D(1.0000009536743164)
         lo = wp.vec3f(wp.min(shifted, shifted + wp.min(drift, kick)) - pad)
         hi = wp.vec3f(wp.max(shifted, shifted + wp.max(drift, kick)) + pad)
         if not wp.isfinite(lo) or not wp.isfinite(hi) or not wp.isfinite(pad):
@@ -408,8 +408,8 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
                     j = ids[a]
                     if j >= 0:
                         scale = wp.max(scale, wp.abs(wp.vec3d(x[j])))
-                        relative = wp.max(wp.length(wp.vec3d(start[n]) - wp.vec3d(start[j])),
-                                          wp.length(wp.vec3d(predicted[n]) - wp.vec3d(predicted[j])))
+                        relative = wp.max(wp.length(start[n] - start[j]),
+                                          wp.length(predicted[n] - predicted[j]))
                         if wall.shape[0] > 0:
                             extra = wall[n] + wall[j]
                             shift = wp.max(shift, extra[0])
@@ -448,7 +448,7 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
                     continue
             if not two_sided and not secondary_shell and not _opposing(x, n, axis, other_conn, other_ptr, other_index, other_active):
                 continue
-            if inside and shadowed(bvh, wp.vec3d(shifted), wp.vec3d(pad), components,
+            if inside and shadowed(bvh, shifted, pad, components,
                                    conn, active, indptr, indices, x, n, s, ids, axis, d, dist,
                                    main_gap, sg, normals, depth, half, bc_mask,
                                    other_conn, other_ptr, other_index, other_active, secondary_shell):
@@ -475,7 +475,7 @@ def get_symmetric_kernel(prec: Precision, offset: bool) -> Any:
                 j = ids[a]
                 if j >= 0:
                     mm += w[a] * mass[j]
-                    velocity += w[a] * (wp.vec3d(v[n]) - wp.vec3d(v[j]))
+                    velocity += w[a] * (v[n] - v[j])
             force, friction, stability, kc = _pair_response(
                 m, mm, k, -d, velocity, axis, D(vis_n), D(mu), dt_old, sweep, D(1.0))
             if (not wp.isfinite(kc) or k <= D(0.0) or not wp.isfinite(stability)

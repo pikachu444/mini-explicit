@@ -52,8 +52,10 @@ def test_near_limit_load_order(device: str, precision: str) -> None:
         solver = Solver(model, SolverConfig(device=device, precision=precision, allow_cpu_fallback=False))
         result = solver.run()
         assert solver.f.numpy()[0, 0] == expected
-        assert result.v[0, 0] == np.dtype(precision).type(1. + expected / 2.**128)
-        assert result.energy_history.records[-1].external_work == expected * float(result.v[0, 0])
+        velocity = 1. + expected / 2.**128
+        assert result.v[0, 0] == velocity
+        assert solver.v.numpy()[0, 0] == velocity
+        assert result.energy_history.records[-1].external_work == expected * velocity
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])

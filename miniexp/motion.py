@@ -24,18 +24,18 @@ wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 @functools.lru_cache(maxsize=4)
 def _motion_kernels(prec: Precision):
-    scalar = prec.wp_float
     vec = prec.wp_vec3
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def impose(
         nodes: wp.array(dtype=wp.int32), offset: int, axis: int, target: wp.float64,
         previous_target: wp.array(dtype=wp.float64),
-        dt: scalar, kick: scalar, v: wp.array(dtype=vec), a: wp.array(dtype=vec),
+        dt: wp.float64, kick: wp.float64, v: wp.array(dtype=wp.vec3d), a: wp.array(dtype=wp.vec3d),
         force: wp.array(dtype=vec), mass: wp.array(dtype=wp.float64),
         reaction: wp.array(dtype=wp.float64), impulse: wp.array(dtype=wp.float64),
         work: wp.array(dtype=wp.float64), energy: wp.array(dtype=wp.float64),
         status: wp.array(dtype=wp.int32),
+        event_force: wp.array(dtype=wp.vec3d) = None,
     ):
         i = offset + wp.tid()
         node = nodes[i]
@@ -43,22 +43,25 @@ def _motion_kernels(prec: Precision):
         acceleration = a[node]
         # Difference the prescribed data before rounding. A short kick
         # amplifies velocity packing errors, including at the initial state.
-        imposed = (target - previous_target[i]) / wp.float64(kick)
-        stored = scalar(target)
+        imposed = (target - previous_target[i]) / kick
         # Actuator on body. Subtract the entire unconstrained force, including
         # concentrated loads whose work is already integrated separately.
-        r = mass[node] * imposed - wp.float64(force[node][axis])
-        j = impulse[i] + r * wp.float64(kick)
+        if event_force:
+            applied = event_force[node][axis]
+        else:
+            applied = wp.float64(force[node][axis])
+        r = mass[node] * imposed - applied
+        j = impulse[i] + r * kick
         # Unlike fixvel.F's split, average-velocity rule, use the same drift
         # as concentrated loads. A single-step KE comparison is staggered.
-        dw = r * (wp.float64(dt) * wp.float64(stored))
+        dw = r * (wp.float64(dt) * target)
         w = work[i] + dw
-        if (not wp.isfinite(scalar(imposed)) or not wp.isfinite(r)
+        if (not wp.isfinite(imposed) or not wp.isfinite(r)
                 or not wp.isfinite(j) or not wp.isfinite(w)):
             wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
             return
-        acceleration[axis] = scalar(imposed)
-        velocity[axis] = stored
+        acceleration[axis] = imposed
+        velocity[axis] = target
         previous_target[i] = target
         a[node] = acceleration
         v[node] = velocity
@@ -116,10 +119,8 @@ class _Drive:
             requested = _displacement_velocity(self.curve, t, dt)
         else:
             requested = float(np.interp(t + 0.5 * dt, self.curve.x, self.curve.y))
-        h = float(prec.np_float(dt))
         with np.errstate(over="ignore", under="ignore"):
-            target = float(prec.np_float(requested))
-            drift = float(prec.np_float(h * target))
+            drift = float(prec.np_float(dt * requested))
         if not math.isfinite(drift) or (requested != 0.0 and drift == 0.0):
             raise ValueError(f"Unrepresentable motion for curve_id={self.curve.curve_id} at t={t} in {prec.name}")
         return requested
@@ -166,17 +167,17 @@ class MotionState:
     def apply(
         self, t: float, dt: float, dt_half: float, v: wp.array, a: wp.array, f: wp.array,
         mass: wp.array, energy_buf: wp.array, status_buf: wp.array,
+        event_force: wp.array | None = None,
     ) -> None:
         # Different axes of one node share a vector. Launching each group on
         # the same stream serializes their writes without vector atomics.
-        scalar = self._prec.wp_float
         for drive in self._drives:
             target = drive.velocity(t, dt, self._prec)
             wp.launch(
                 self._impose, dim=drive.count,
                 inputs=[self._nodes, drive.offset, drive.axis, wp.float64(target), self._previous_targets,
-                        scalar(dt), scalar(dt_half), v, a, f, mass,
-                        self.reaction, self.impulse, self.work, energy_buf, status_buf],
+                        wp.float64(dt), wp.float64(dt_half), v, a, f, mass,
+                        self.reaction, self.impulse, self.work, energy_buf, status_buf, event_force],
                 device=self._device,
             )
 

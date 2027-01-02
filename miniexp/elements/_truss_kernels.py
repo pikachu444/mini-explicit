@@ -108,7 +108,7 @@ def _build_truss_kernels(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
-        v: wp.array(dtype=vec3_t),
+        v: wp.array(dtype=wp.vec3d),
         f: wp.array(dtype=vec3_t),
         mat_idx: wp.array(dtype=wp.int32),
         prop_idx: wp.array(dtype=wp.int32),
@@ -145,7 +145,7 @@ def _build_truss_kernels(
         n = dx / length
         # tdefo3.F removes the transverse contribution of finite chord rotation.
         # This rate also enters energy, so promote before the scalar products.
-        grad = (wp.vec3d(v[b]) - wp.vec3d(v[a])) / wp.float64(length)
+        grad = (v[b] - v[a]) / wp.float64(length)
         r = wp.dot(wp.vec3d(n), grad)
         rate = r + wp.float64(0.5) * wp.float64(dt) * (r * r - wp.dot(grad, grad))
         young = young_modulus(mat)

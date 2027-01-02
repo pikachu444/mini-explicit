@@ -275,7 +275,7 @@ def _build_hex8_kernels(
         conn: wp.array2d(dtype=wp.int32),
         elem_ids: wp.array(dtype=wp.int32),
         x: wp.array(dtype=vec3_t),
-        v: wp.array(dtype=vec3_t),
+        v: wp.array(dtype=wp.vec3d),
         f: wp.array(dtype=vec3_t),
         elem_mat_idx: wp.array(dtype=wp.int32),
         elem_prop_idx: wp.array(dtype=wp.int32),
@@ -318,15 +318,6 @@ def _build_hex8_kernels(
         x6 = x[n6]
         x7 = x[n7]
 
-        v0_e = v[n0]
-        v1_e = v[n1]
-        v2_e = v[n2]
-        v3_e = v[n3]
-        v4_e = v[n4]
-        v5_e = v[n5]
-        v6_e = v[n6]
-        v7_e = v[n7]
-
         mat_p = mat_params_arr[elem_mat_idx[e]]
         prop_p = prop_params_arr[elem_prop_idx[e]]
         V_ref = f_t(vol0[e])
@@ -337,11 +328,15 @@ def _build_hex8_kernels(
         # Relative motion makes a uniform translation an exact zero. HEPH
         # forms both the midpoint and L in double before rounding to the
         # material precision, avoiding false volumetric strain on slivers.
-        origin = geom_vec(geo(0.0))
-        if wp.static(heph):
-            origin = geom_vec(v0_e)
-        u0, u1, u2, u3 = geom_vec(v0_e)-origin, geom_vec(v1_e)-origin, geom_vec(v2_e)-origin, geom_vec(v3_e)-origin
-        u4, u5, u6, u7 = geom_vec(v4_e)-origin, geom_vec(v5_e)-origin, geom_vec(v6_e)-origin, geom_vec(v7_e)-origin
+        origin = v[n0]
+        u0 = geom_vec()
+        u1 = geom_vec(v[n1] - origin)
+        u2 = geom_vec(v[n2] - origin)
+        u3 = geom_vec(v[n3] - origin)
+        u4 = geom_vec(v[n4] - origin)
+        u5 = geom_vec(v[n5] - origin)
+        u6 = geom_vec(v[n6] - origin)
+        u7 = geom_vec(v[n7] - origin)
         h = geo(half_dt)
         Vg, min_det, G0, G1, G2, G3, G4, G5, G6, G7 = compute_vol_and_b(
             geom_vec(x0)-h*u0, geom_vec(x1)-h*u1, geom_vec(x2)-h*u2, geom_vec(x3)-h*u3,
@@ -565,8 +560,8 @@ def _build_hex8_kernels(
                         k_hg_trace = k_hg_trace + k_hg_rate * g2_alpha
 
                     qd = (
-                        gam0 * v0_e + gam1 * v1_e + gam2 * v2_e + gam3 * v3_e
-                        + gam4 * v4_e + gam5 * v5_e + gam6 * v6_e + gam7 * v7_e
+                        gam0 * u0 + gam1 * u1 + gam2 * u2 + gam3 * u3
+                        + gam4 * u4 + gam5 * u5 + gam6 * u6 + gam7 * u7
                     )
 
                     base = alpha * 3

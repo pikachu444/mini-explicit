@@ -130,6 +130,7 @@ class _ContactOrchestrator:
     block_states: list[tuple[Any, Any]]
     _kernels: dict[str, Any]
     x: wp.array
+    _drift_error: wp.array | None
     v: wp.array
     a: wp.array
     f: wp.array
@@ -197,7 +198,7 @@ class _ContactOrchestrator:
                     RigidWallHandler(rw, self.num_nodes, self.device, self.prec)
                 )
             if len(self.rwall_states) > 1:
-                self._rwall_v_ref = wp.zeros(self.num_nodes, dtype=self.prec.wp_vec3, device=self.device)
+                self._rwall_v_ref = wp.zeros(self.num_nodes, dtype=wp.vec3d, device=self.device)
             for rw_i, rw_j in combinations(model.rigid_walls, 2):
                 if _walls_coupled(rw_i, rw_j, bc_np):
                     warnings.warn(
@@ -243,6 +244,7 @@ class _ContactOrchestrator:
                         rw.bound_projection(
                             self.x, self.mass, self.bc_mask, self.a, self._contact_v_start,
                             self._contact_horizon, self._wall_bounds, self.status_buf,
+                            drift_error=self._drift_error,
                         )
             for state in self.contact_states:
                 state.apply(
@@ -261,13 +263,16 @@ class _ContactOrchestrator:
                         self.prec.wp_float(self.output.cfl), self.bc_mask, self.status_buf],
             )
 
-    def _assemble_window_kick(self, dt_old: float, dt: float) -> None:
+    def _assemble_window_kick(self, dt_old: float, dt: float) -> wp.array:
+        # Weight both sides on the same clock as the staggered kick.
+        previous = wp.float64(dt_old / (dt + dt_old))
+        following = wp.float64(dt / (dt + dt_old))
         wp.launch(
             self._kernels["assemble_window_kick"], dim=self.num_nodes, device=self.device,
             inputs=[self.f, self.contact_normal_force, self.contact_friction_force,
-                    self._prior_n, self._prior_t, wp.float64(dt_old / (dt + dt_old)), wp.float64(dt / (dt + dt_old)),
-                    self.status_buf],
+                    self._prior_n, self._prior_t, previous, following, self.status_buf],
         )
+        return self._prior_n
 
     def _apply_rigid_walls(self, dt_half: float, dt: float) -> None:
         if self.contact_states:
@@ -285,14 +290,14 @@ class _ContactOrchestrator:
                 dt,
                 self.energy_buf,
                 v_ref=self._rwall_v_ref,
+                drift_error=self._drift_error,
             )
 
     def _accumulate_contact_work(self, dt_half: float) -> None:
-        f_t = self.prec.wp_float
         wp.launch(
             self._kernels["accumulate_contact_work"], dim=self.num_nodes, device=self.device,
             inputs=[self.contact_normal_force, self.contact_friction_force, self.mass,
-                    self._contact_v_start, self.v, f_t(dt_half), self.energy_buf, self.x, self.status_buf],
+                    self._contact_v_start, self.v, wp.float64(dt_half), self.energy_buf, self.x, self.status_buf],
         )
 
     def _collect_contact_deactivations(self) -> list[ContactDeactivation]:
