@@ -197,9 +197,9 @@ def run_block_init_geom(block_state: Any, elem_label: str) -> None:
         )
 
 
-def extract_solid_cell_fields(block_state: Any) -> Dict[str, np.ndarray]:
-    """Extract common Cauchy-stress cell diagnostics for 3D solid element blocks."""
-    sig = np.asarray(block_state.stress.numpy(), dtype=np.float64)
+def solid_stress_invariants(stress: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Equivalent stress and pressure for one batch of Cauchy stress tensors."""
+    sig = np.asarray(stress, dtype=np.float64)
     pressure = -np.trace(sig, axis1=1, axis2=2) / 3.0
     s_dev = sig + pressure[:, None, None] * np.eye(3)
     scale = np.max(np.abs(s_dev), axis=(1, 2))
@@ -210,6 +210,12 @@ def extract_solid_cell_fields(block_state: Any) -> Dict[str, np.ndarray]:
         scale * np.sqrt(1.5 * np.sum(s_scaled * s_scaled, axis=(1, 2))),
         0.0,
     )
+    return vm, pressure
+
+
+def extract_solid_cell_fields(block_state: Any) -> Dict[str, np.ndarray]:
+    """Extract common Cauchy-stress cell diagnostics for 3D solid element blocks."""
+    vm, pressure = solid_stress_invariants(block_state.stress.numpy())
     fields: Dict[str, np.ndarray] = {
         "von_mises": vm,
         "pressure": pressure,

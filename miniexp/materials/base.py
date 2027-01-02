@@ -163,6 +163,9 @@ class MaterialLawSpec:
     beam_work_factor: Any = None  # Optional @wp.func(params, material_rate) multiplying plastic work / yield
     # Directional scalar FB stiffness assumes a linear elastic shear response.
     directional_hourglass: bool = False
+    supports_tet10: bool = False
+    supports_penta6: bool = False
+    supports_heph: bool = False  # Elastic response with a Poisson ratio in the packed parameters.
     # Single-fiber BT. The material reserves this unused column for t/t0 - 1.
     bt_thickness_index: Optional[int] = None
     bt_update: Any = None  # Alternate corotated trial with the full dispatch signature.

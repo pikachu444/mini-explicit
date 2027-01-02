@@ -11,10 +11,10 @@
 
 """Radioss reader for Starter and optional Engine files in consistent units.
 
-Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /TETRA4, /SHELL, /SH3N, /PART,
+Starter: /BEGIN, /END, /TITLE, /NODE, /BRICK, /PENTA6, /TETRA4, /TETRA10, /SHELL, /SH3N, /PART,
 /TRUSS, /BEAM, /SPRING, /PROP/TYPE2, TYPE3, TYPE4 and TYPE13,
 /PROP/SHELL or /PROP/TYPE1 (Ishell 1/24, Ish3n 1/2), /PROP/SOLID or
-/PROP/TYPE14 (Isolid 1 or 24, combined FB approximates HEPH), /FUNCT,
+/PROP/TYPE14 (Isolid 1 or 24, elastic HEPH and legacy inelastic FB), /FUNCT,
 /CLOAD (global X/Y/Z time function with unit Ascalex and flat final interval),
 /GRAV (global or /SKEW/FIX X/Y/Z), /PLOAD (follower pressure on /SURF/SEG),
 /IMPVEL and /IMPDISP (global translation), /TH/NODE (explicit D, V and

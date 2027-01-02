@@ -63,19 +63,23 @@ $env:MINIEXP_PRECISION="float32"
   - `/FAIL/JOHNSON` (`D1..D4`, 누적 손상 기반 삭제; `D5=0` 등온 전용)
   - 삭제 시 `float64` 기준 활성 요소 질량 재조립(`reassemble_active_mass`) 및 고립 절점 질량 클램프(`clamp_orphaned_mass`)로 소거 오차 방지
 - **요소 정식화 (`miniexp/elements/`)**:
-  - `hex8` (`/BRICK`): 1점 감차적분 + Hughes-Winget Jaumann + combined FB hourglass (`Isolid=1, 24`)
+  - `hex8` (`/BRICK`)은 요소당 한 점에 재료 상태를 저장하고 Hughes-Winget 응력 회전을 사용합니다. 재료와 속성에 따라 FB 아워글라스 제어 또는 [M16 HEPH 물리 안정화](docs/m16.md)를 적용합니다. HEPH의 변형률 속도와 응력 내력에는 체적 평균 기울기를 사용합니다.
   - `tet4` (`/TETRA4`): 1점 상수 변형률 선형 사면체, 무-hourglass (`Itetra4=0, 1000`; Radioss 왼손 와인딩을 오른손 `VTK_TETRA`로 자동 정규화)
+  - [`tet10` (`/TETRA10`)](docs/m16_tet10.md)은 초기 직선 모서리의 중점에 절점을 둔 4점 적분 사면체입니다. `Isolid=1`, `Ismstr=2`, `Itetra10=1000`을 지정합니다. 반전 검사가 보수적이어서 유효한 변형 형상도 거부할 수 있습니다.
+  - [`penta6` (`/PENTA6`)](docs/m16_penta6.md)은 6절점 삼각기둥입니다. `Isolid=24`, `Ismstr=2`를 지정하며 물리 안정화 일은 내부에너지에 포함합니다.
+  - 두 새 요소는 파손 모델이 없는 `/MAT/LAW1`에 한정합니다. 하나라도 포함한 모델에서는 다른 파트에만 적용하더라도 접촉, `/INTER/TYPE2` 결합, 강체, 강체벽, 면압을 거부합니다. [M16 접합 시험](docs/m16.md)은 두 새 요소에서 공유 절점을 사용합니다.
   - `shell4` (`/SHELL`, `/PROP/SHELL`, `/PROP/TYPE1`): 4절점 Belytschko-Tsay (`Ishell=1`, `0->1`) 및 QEPH 물리 안정화 쉘(`Ishell=24`, 무차원 스핀 투영, 12열 물리 `IE` vs 점성 `HG`, `Dn=0.015` 기본 점성, 고정 속도 `H/(H+E)` 소성 안정화, 전역 항복 판정, 음의 포아송비 부호 보존), 6-DOF 지연 할당 회전 적분(`cinmas.F`, BT $I = m(t^2/12 + A/9)$, QEPH $I=m(t^2+A)/12$), 두께 방향 TYPE1 등간격 적분과 Python 기본 Gauss–Legendre 적분 $N=1..9$ (`0->5`, `N=1` 막 전용) 원자적 단면 적분 및 정밀도별 평면응력 secant, 파손 IP 응력 `0` 래치 및 전 IP 파손 삭제, `Iplas=0` 경고(`->1`) 및 `Iplas=2`/`Ishell=12`/축퇴 `/SHELL`/`FAILIP=1` 명시 거부
   - `tri3` (`/SH3N`, `Ish3n=1/2`, `0->2`): 3절점 C0 삼각형 쉘(무-hourglass `hg_cols=0`, 투영 횡전단 가상일률 쌍대, 중간시점 극회전 응력 이송으로 순환 노드 번호 불변, 전단–회전 연성 안정시간 상한, `N=1` 막 전용)
   - **방향성 쉘** — M7 세 법칙은 BT `shell4`와 C0 `tri3` 전용입니다. 솔리드와 QEPH는 거부합니다. Hill은 `/PROP/TYPE9`(`SH_ORTH`) 또는 등두께 `TYPE10`(`SH_COMP`), LAW25는 `TYPE10` 또는 층별 두께를 받는 `TYPE11`(`SH_SANDW`)을 사용합니다. 덱은 층당 중점 1개, Python API는 층당 Gauss 2점도 지원합니다(최대 9층). 전체 1점은 막 전용입니다.
   - **2절점 구조 요소** — `/TRUSS`는 축력, `/BEAM`은 축력·전단력·비틀림·굽힘을 전달합니다. `/SPRING`은 단면 카드로 축방향 `TYPE4`와 6자유도 `TYPE13`을 선택합니다. 아래 표에서 재료와 단면의 조합을 확인하세요.
 - **결정적 부동소수점 (`fuse_fp: False`)**: 모든 Warp 커널/함수 모듈에서 FMA 수축을 비활성화해 CPU/CUDA 간 FMA 차이를 제거했습니다(`float32`에서 `pow`/`log`의 IEEE-754 1-ULP 라이브러리 차이는 [docs/known_issues.md](docs/known_issues.md) 참조; 높은 정밀도가 필요하면 기본 `float64` 사용).
 - **`/PROP/SOLID` 요소 옵션**:
-  - `Isolid=1` (1점 감차적분 + 점성형 FB hourglass)
-  - `Isolid=24` (`miniexp`의 1점 적분 + **combined FB 점성/강성 hourglass 근사**로 매핑 — 진성 Radioss HEPH 정식화가 아니며, 진성 HEPH는 Phase 5 이후 선택 과제로 분리)
+  - `/BRICK`의 `Isolid=1`은 1점 감차적분과 점성형 FB 아워글라스 제어를 사용합니다.
+  - `Isolid=24`와 `/MAT/LAW1`을 함께 지정한 `/BRICK`에는 HEPH를 적용합니다. 네 모드의 결합과 감쇠에 따른 일을 내부에너지에 한 번만 합산합니다. 파손 모델과 사용자 지정 아워글라스 계수는 지원하지 않습니다.
+  - 그 밖의 기존 지원 재료에서 `/BRICK`의 `Isolid=24`는 점성과 강성을 결합한 FB 근사를 유지합니다. Python에서 벽돌 요소의 `SolidProperty(1)` 기본값은 FB이며, 탄성 벽돌 요소에서 HEPH를 사용하려면 `SolidProperty(1, heph=True)`로 지정합니다.
   - `Isolid=0`은 순수 `/TETRA4` 파트에서만 허용(`/BRICK` 파트는 `Isolid=1, 24` 필수)하며 `Itetra4`는 `0`/`1000`만 허용합니다.
   - `Isolid=14` (HA8 8점 완전적분)는 **지원하지 않으며** 리더에서 명시적으로 거부합니다. 아래 비교표의 `Isolid=14` 수치는 외부 네이티브 OpenCourant 참고 관측치입니다.
-  - `Ismstr`은 `0`/`2`(대변형)만 허용하며 `Iale`, `Icpre`, `Itetra10`, `Inpts`, `Iframe`, `Dn`, 추가 카드(4번째 이상)는 거부합니다.
+  - `Ismstr`은 `0`과 `2`만 허용하며 `/TETRA10`과 `/PENTA6`에는 `2`를 명시합니다. `Itetra10`은 기본값 0 또는 위 사면체 조합의 1000을 받습니다. `Iale`, `Icpre`, `Inpts`, `Iframe`, `Dn`의 0 이외 값과 추가 카드(4번째 이상)는 거부합니다.
 - **모듈형 `.rad` 리더 (`miniexp/io/rad/`)** — `cards.py`, `starter.py`, `properties.py`(솔리드·쉘·적층), `properties_1d.py`(트러스·보·스프링), `resolve.py`(전역 참조 해결), `unit_scale.py`(단위 환산), `materials.py`(탄성·금속 소성), `materials_nonlinear.py`(점탄성·폼·초탄성·파손), `materials_shell.py`(Hill·복합재), `engine.py`로 분리했습니다. 엔진은 `/RUN`, `/ANIM/DT`, `/TFILE`, `/DT`(`Tmin=0`), `/PRINT`, `/END`만 허용하며 미지원 키워드는 `ValueError`로 거부합니다.
 - **커널/호스트 분리 (PTX 캐시 보호)** — `elements/`의 각 요소 핸들러와 `solver.py`는 호스트에서만 실행됩니다. Warp 함수와 커널은 `_bar1d_common.py` 등 공통 모듈과 `_*_kernels.py`에 두고, AST 테스트로 분리를 확인합니다.
 - **[중력과 압력](docs/m14.md)** — `/GRAV`는 전역축이나 `/SKEW/FIX`의 고정축을 따라 절점군에 가속도를 줍니다. `/PLOAD`는 `/SURF/SEG`에 지정한 삼각형·사각형의 현재 면적과 법선을 따릅니다. 절점 순서를 뒤집으면 압력의 방향도 바뀝니다. 두 하중 모두 강체벽과 함께 쓸 수 있으며 강체 `/RBODY`, 결합 구속, 요소 삭제와의 조합은 거부합니다.

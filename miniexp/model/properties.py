@@ -30,9 +30,12 @@ __all__ = [
 ]
 
 ELEM_NODE_COUNTS = {
-    "hex8": 8, "tet4": 4, "shell4": 4, "quad4": 4, "tri3": 3,
+    "hex8": 8, "penta6": 6, "tet4": 4, "tet10": 10, "shell4": 4, "quad4": 4, "tri3": 3,
     "line2": 2, "truss": 2, "beam": 2, "spring": 2,
 }
+
+# Bound the four-point stress readback and NumPy invariant workspace.
+TET10_OUTPUT_BATCH = 4096
 
 
 def shell_hourglass_columns(elem_type: str, formulation: int) -> int:
@@ -127,16 +130,28 @@ class Property:
         raise NotImplementedError
 
 
+def validate_tet10_edges(conn: np.ndarray, nodes: np.ndarray) -> None:
+    """Straight initial edges in OpenCourant starter/source/elements/solid/solide10/s10mass3.F order."""
+    for mid, (a, b) in enumerate(((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)), 4):
+        left, right = nodes[conn[:, a]], nodes[conn[:, b]]
+        edge = right - left
+        error = np.abs((nodes[conn[:, mid]] - left) - .5 * edge)
+        # Allow round-off from decimal card coordinates and unit conversion.
+        scale = np.maximum(np.abs(left), np.abs(right))
+        if not np.all(error <= 32 * np.finfo(float).eps * scale):
+            raise ValueError(f"tet10 requires straight edges, node {mid+1} must bisect {a+1}-{b+1}")
+
+
 @dataclass
 class SolidProperty(Property):
     """Solid element property card (OpenCourant /PROP/SOLID).
 
-    Implemented hex8 formulation is 1-point reduced integration with combined
-    Flanagan-Belytschko viscous + stiffness hourglass control (matching Radioss
-    Isolid=1 / Isolid=24 family; NOT full-integration Isolid=14).
+    Python models retain the combined Flanagan-Belytschko default. Set heph
+    for physical stabilization on elastic bricks. The Radioss reader makes
+    this selection for elastic Isolid=24 sections.
     """
 
-    supported_elem_types = frozenset({"hex8", "tet4"})
+    supported_elem_types = frozenset({"hex8", "penta6", "tet4", "tet10"})
     prop_type: str = field(init=False, default="solid")
     hg_visc: float = 0.05
     hg_stiff: float = 0.15
@@ -145,9 +160,17 @@ class SolidProperty(Property):
     vol_min_ratio: float = 0.05
     isolid: int = 24
     itetra4: int = 0
+    heph: bool = False
+    itetra10: int = 0
+
+    def formulation_for(self, elem_type: str) -> int:
+        self.validate_for_element(elem_type)
+        return 24 if elem_type == "penta6" or (elem_type == "hex8" and self.heph) else 0
 
     def contact_surface_topology(self, elem_type: str) -> tuple[tuple[int, ...], ...]:
         self.validate_for_element(elem_type)
+        if elem_type in ("tet10", "penta6"):
+            raise ValueError(f"{elem_type} contact surfaces are not supported")
         if elem_type == "tet4":
             return ((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3))
         return ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
@@ -160,6 +183,10 @@ class SolidProperty(Property):
         return material.contact_bulk_modulus() * area**2 / volume
 
     def validate(self) -> None:
+        if type(self.heph) is not bool:
+            raise ValueError("SolidProperty heph must be a bool")
+        if self.heph and (self.isolid != 24 or self.hg_visc != 0.05 or self.hg_stiff != 0.15):
+            raise ValueError("HEPH requires Isolid=24 and does not accept FB parameter overrides")
         for name in ("hg_visc", "hg_stiff", "q1_quad", "q2_lin", "vol_min_ratio"):
             if not 0 <= getattr(self, name) < math.inf:
                 raise ValueError(f"SolidProperty {name} must be finite and >= 0")
@@ -171,13 +198,26 @@ class SolidProperty(Property):
         self.validate()
         if elem_type == "hex8" and self.isolid not in (1, 24):
             raise ValueError("hex8 requires SolidProperty with Isolid=1 or 24")
+        if elem_type == "penta6":
+            if self.isolid != 24 or self.itetra10 != 0 or self.itetra4 not in (0, 1000):
+                raise ValueError("penta6 requires Isolid=24 and no Itetra10 option")
+            if self.hg_visc != 0.05 or self.hg_stiff != 0.15:
+                raise ValueError("penta6 does not accept FB parameter overrides")
+        if elem_type == "tet10":
+            if self.isolid != 1 or self.itetra10 != 1000 or self.itetra4 not in (0, 1000):
+                raise ValueError("tet10 requires Isolid=1 and Itetra10=1000")
+            if self.hg_visc != 0.05 or self.hg_stiff not in (0., 0.15):
+                raise ValueError("tet10 does not accept hourglass controls")
+            if mesh is not None:
+                validate_tet10_edges(mesh.conn, get_nodes())
         if elem_type == "tet4" and self.itetra4 not in (0, 1000):
             raise ValueError("tet4 requires SolidProperty with Itetra4=0 or 1000")
 
     def estimate_block_bytes(self, block: Any, fsize: int) -> int:
-        hg, scalars = (12, 5) if block.elem_type == "hex8" else (0, 3)
-        total = _material_bytes(block, fsize, 9, extra=hg) + len(block.properties) * scalars * fsize
-        if block.elem_type == "tet4" and fsize == 4:
+        hg, scalars = (12, 5) if block.elem_type in ("hex8", "penta6") else (0, 3)
+        points = 4 if block.elem_type == "tet10" else 1
+        total = _material_bytes(block, fsize, 9, points=points, extra=hg) + len(block.properties) * scalars * fsize
+        if block.elem_type in ("tet4", "tet10") and fsize == 4:
             # Local force indices, global node IDs and float64 vector sums.
             total += 4 * block.conn.size + (4 + 3 * 8) * len(np.unique(block.conn))
         return total

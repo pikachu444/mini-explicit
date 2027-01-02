@@ -117,6 +117,9 @@ class ElasticMaterial(_IsotropicElasticity):
     """Isotropic linear elastic material (OpenCourant LAW1)."""
 
     supports_truss: ClassVar[bool] = True
+    supports_tet10: ClassVar[bool] = True
+    supports_penta6: ClassVar[bool] = True
+    supports_heph: ClassVar[bool] = True
     supports_beam: ClassVar[bool] = True
 
     E: float = 0.0

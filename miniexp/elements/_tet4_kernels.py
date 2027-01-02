@@ -21,48 +21,10 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
-from miniexp.elements._kernel_common import STATUS_LOAD_NUMERICS, make_material_dispatch
+from miniexp.elements._kernel_common import make_material_dispatch
+from miniexp.elements._tet_kernel_common import _det_scale, _get_prop_struct
 from miniexp.materials.failure import get_failure_spec
-from miniexp.precision import Precision, get_precision
-
-
-@wp.kernel(enable_backward=False)
-def merge_tet4_forces(
-    nodes: wp.array(dtype=wp.int32),
-    sums: wp.array(dtype=wp.vec3d),
-    f: wp.array(dtype=wp.vec3f),
-    status: wp.array(dtype=wp.int32),
-):
-    """One writer per touched node. Preserve contributions from earlier blocks."""
-    i = wp.tid()
-    node = nodes[i]
-    total = wp.vec3f(wp.vec3d(f[node]) + sums[i])
-    if not wp.isfinite(total):
-        wp.atomic_cas(status, 0, 0, STATUS_LOAD_NUMERICS)
-        return
-    f[node] = total
-
-
-@functools.lru_cache(maxsize=2)
-def _get_prop_struct(name: str) -> Any:
-    f_t = get_precision(name).wp_float
-
-    @wp.struct
-    class Tet4PropParams:
-        q1_quad: f_t
-        q2_lin: f_t
-        vol_min_ratio: f_t
-
-    return Tet4PropParams
-
-
-@wp.func
-def _det_scale(a: Any, b: Any, c: Any):
-    # Sum absolute triple products before cancellation. Eight unit roundoffs
-    # bound the first orient3d filter (Shewchuk, 1997) in either precision.
-    return (wp.abs(a[0]) * (wp.abs(b[1]*c[2]) + wp.abs(b[2]*c[1]))
-            + wp.abs(a[1]) * (wp.abs(b[2]*c[0]) + wp.abs(b[0]*c[2]))
-            + wp.abs(a[2]) * (wp.abs(b[0]*c[1]) + wp.abs(b[1]*c[0])))
+from miniexp.precision import Precision
 
 
 @functools.lru_cache(maxsize=2)

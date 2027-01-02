@@ -43,7 +43,8 @@ def solid(continuous: bool, *, nx: int = 10, nz: int = 2, left: int = 2, right: 
     return model
 
 
-def measure(model: Model, device: str, precision: str, *, sample_end: float | None = None) -> dict[str, float]:
+def measure(model: Model, device: str, precision: str, *, sample_end: float | None = None,
+            diagnostics: bool = False) -> dict[str, float]:
     """Mean over the last half period with moments about current axes."""
     model.output = replace(model.output, dt_history=None, output_dir=None)
     solver = ReplaySolver(model, SolverConfig(device=device, precision=precision,
@@ -124,4 +125,13 @@ def measure(model: Model, device: str, precision: str, *, sample_end: float | No
     metrics["kinetic"] = max(r.kinetic_energy / r.internal_energy for r in records if r.time >= 4.5*T1)
     metrics["hg_ratio"] = records[-1].hourglass_energy / records[-1].internal_energy
     metrics["cycles"] = result.cycles
+    if diagnostics:
+        # The final drift may be clipped to the stop clock. The energy
+        # balance uses half-step KE and full-step external work (O(dt)).
+        metrics["dt"] = min(r.dt for r in records[1:-1])
+        metrics["internal"] = float(np.interp(end, [r.time for r in records],
+                                              [r.internal_energy for r in records]))
+        metrics["balance"] = max(abs(r.total_energy / r.external_work)
+                                 for r in records if 4.5*T1 <= r.time <= end)
+        metrics["artificial"] = max(abs(r.hourglass_energy) for r in records)
     return metrics

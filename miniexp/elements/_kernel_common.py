@@ -22,6 +22,16 @@ from miniexp.precision import Precision
 STATUS_LOAD_NUMERICS = 10
 
 
+@wp.func
+def stress_norm(sigma: Any):
+    """Frobenius norm without squaring dimensional stresses before scaling."""
+    scale = wp.max(wp.max(wp.abs(sigma[0])), wp.max(wp.max(wp.abs(sigma[1])), wp.max(wp.abs(sigma[2]))))
+    if scale == type(scale)(0.0):
+        return scale
+    scaled = sigma / scale
+    return scale * wp.sqrt(wp.ddot(scaled, scaled))
+
+
 @functools.lru_cache(maxsize=32)
 def make_material_dispatch(
     law_type: str, prec: Precision

@@ -27,6 +27,9 @@ class Material:
     has_membrane_viscosity: ClassVar[bool] = False
     requires_layered_shell: ClassVar[bool] = False
     supports_truss: ClassVar[bool] = False
+    supports_tet10: ClassVar[bool] = False
+    supports_penta6: ClassVar[bool] = False
+    supports_heph: ClassVar[bool] = False
     supports_beam: ClassVar[bool] = False
     supports_rate_dependent_failure: ClassVar[bool] = True
     supports_variable_thickness: ClassVar[bool] = False
@@ -59,6 +62,12 @@ class Material:
             raise ValueError(f"Rate-dependent {failure.fail_type} is unsupported on {self.law_type}")
 
     def validate_section(self, elem_type: str, prop: Any) -> None:
+        if elem_type == "tet10" and not self.supports_tet10:
+            raise ValueError(f"tet10 is unsupported for {self.law_type}")
+        if elem_type == "penta6" and not self.supports_penta6:
+            raise ValueError(f"penta6 is unsupported for {self.law_type}")
+        if elem_type == "hex8" and getattr(prop, "heph", False) and not self.supports_heph:
+            raise ValueError(f"HEPH is unsupported for {self.law_type}")
         if elem_type == "truss" and not self.supports_truss:
             raise ValueError(f"{self.law_type} does not support truss elements")
         if elem_type == "beam" and not self.supports_beam:

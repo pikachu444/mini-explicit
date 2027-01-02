@@ -364,6 +364,11 @@ class Model:
         mat = self.materials[mid]
         if _check_int32_id(mat.mat_id, "material_id") != mid:
             raise ValueError(f"Material {mid} has inconsistent material_id={mat.mat_id}")
+        if elem_type in ("tet10", "penta6"):
+            if self.contacts or self.ties or self.rigid_bodies or self.rigid_walls or self.pressure_loads:
+                raise ValueError(f"{elem_type} does not support contact, ties, rigid bodies or face pressure")
+            if self._resolve_material_failure(mat) is not None:
+                raise ValueError(f"{elem_type} requires a compatible elastic material without failure")
         mat.validate_section(elem_type, prop)
         return mat
 

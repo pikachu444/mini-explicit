@@ -36,6 +36,61 @@ if TYPE_CHECKING:
     from .starter import _RadState
 
 
+def _set_solid_viscosity(prop: SolidProperty, qa: float, qb: float) -> None:
+    # OpenCourant starter/source/properties/solid/hm_read_prop14.F:349-353.
+    # TETRA4 also inherits these values when it shares the property.
+    prop.q1_quad, prop.q2_lin = qa or 1.1, qb or 0.05
+
+
+class _SolidProperties:
+    """Validate each part, then select shared defaults independently of part order."""
+
+    def __init__(self, st: _RadState) -> None:
+        self.st = st
+        self.heph: set[int] = set()
+        self.fb: set[int] = set()
+
+    def register(self, pid: int, keyword: str) -> None:
+        st = self.st
+        part = st.model.parts[pid]
+        prop_id = part.property_id
+        prop = st.model.properties[prop_id]
+        if not isinstance(prop, SolidProperty):
+            raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
+        if keyword == "PENTA6":
+            # OpenCourant starter/source/elements/initia/initia.F:1084-1098.
+            if st.solid_ismstr[prop_id] != 2:
+                raise ValueError(f"/PENTA6/{pid} requires explicit Ismstr=2")
+            prop.validate_for_element("penta6")
+            self.heph.add(prop_id)
+        elif keyword == "TETRA10":
+            prop.validate_for_element("tet10")
+            qa, qb, h = st.solid_viscosity[prop_id]
+            if h:
+                raise ValueError(f"Unsupported hourglass viscosity for /TETRA10/{pid}")
+            _set_solid_viscosity(prop, qa, qb)
+        elif keyword == "BRICK":
+            if prop.isolid not in (1, 24):
+                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
+            if prop.isolid == 24:
+                mat = st.model.materials[part.material_id]
+                (self.heph if mat.supports_heph else self.fb).add(prop_id)
+        elif keyword == "TETRA4" and prop.itetra4 not in (0, 1000):
+            raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
+
+    def resolve_defaults(self) -> None:
+        st = self.st
+        for prop_id in sorted(self.heph):
+            prop = st.model.properties[prop_id]
+            qa, qb, h = st.solid_viscosity[prop_id]
+            if prop_id in self.fb:
+                raise ValueError(f"{st.property_ctx[prop_id]}: HEPH requires separate properties for incompatible defaults")
+            if h:
+                raise ValueError(f"{st.property_ctx[prop_id]}: HEPH does not accept h={h}")
+            prop.heph = True
+            _set_solid_viscosity(prop, qa, qb)
+
+
 def _resolve_starter(st: _RadState) -> Model:
     model = st.model
     if not st.has_begin:
@@ -82,7 +137,9 @@ def _resolve_starter(st: _RadState) -> Model:
 
     families = (
         ("BRICK", "hex8", st.bricks),
+        ("PENTA6", "penta6", st.pentas),
         ("TETRA4", "tet4", st.tetras),
+        ("TETRA10", "tet10", st.tetras10),
         ("SHELL", "shell4", st.shells),
         ("SH3N", "tri3", st.sh3ns),
         ("TRUSS", "truss", st.trusses),
@@ -99,6 +156,7 @@ def _resolve_starter(st: _RadState) -> Model:
         if not prop.requires_material and part.material_id is not None:
             raise ValueError(f"{st.part_ctx[part.part_id]} with {prop.prop_type} cannot use material_id={part.material_id}")
     used_props = set()
+    solids = _SolidProperties(st)
     for pid, keyword in sorted({(pid, kw) for kw, _, rows in families for pid, _, _ in rows}):
         if pid not in model.parts:
             raise ValueError(f"{st.source_name}: /{keyword}/{pid} references undefined part_id={pid}")
@@ -141,16 +199,12 @@ def _resolve_starter(st: _RadState) -> Model:
                     f"{st.failure_ctx[mid]}: Unsupported /FAIL/JOHNSON FAILIP=1 on multi-IP /{keyword}/{pid} "
                     "(only FAILIP=0 all-IP deletion is supported)"
                 )
-        elif keyword in ("BRICK", "TETRA4"):
-            if not isinstance(prop, SolidProperty):
-                raise ValueError(f"/{keyword}/{pid} requires a solid property, got property_id={prop_id}")
-            if keyword == "BRICK" and prop.isolid not in (1, 24):
-                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Isolid={prop.isolid} for /BRICK/{pid}")
-            if keyword == "TETRA4" and prop.itetra4 not in (0, 1000):
-                raise ValueError(f"{st.property_ctx[prop_id]}: Unsupported Itetra4={prop.itetra4} for /TETRA4/{pid}")
+        elif keyword in ("BRICK", "TETRA4", "TETRA10", "PENTA6"):
+            solids.register(pid, keyword)
         else:
             prop.validate_for_element(keyword.lower())
         used_props.add(prop_id)
+    solids.resolve_defaults()
     for prop_id, prop in model.properties.items():
         if isinstance(prop, ShellProperty) and prop.plies and prop.plies[0].material_id is not None:
             # starter/source/properties/shell/hm_read_prop11.F:144-146 sets

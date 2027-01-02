@@ -90,9 +90,14 @@ def _load_default_handlers() -> None:
     else:
         register_element_handler(Hex8Handler())
 
+    from miniexp.elements.penta6 import Penta6Handler
     from miniexp.elements.tet4 import Tet4Handler
 
+    from miniexp.elements.tet10 import Tet10Handler
+
+    register_element_handler(Penta6Handler())
     register_element_handler(Tet4Handler())
+    register_element_handler(Tet10Handler())
 
     from miniexp.elements.shell4 import Shell4Handler
 

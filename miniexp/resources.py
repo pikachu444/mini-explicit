@@ -32,6 +32,7 @@ import numpy as np
 from miniexp.model.core import Model
 from miniexp.model.entities import ElementBlock
 from miniexp.model.history import PENALTY_TIED_HISTORY_SLOTS, TIED_HISTORY_SLOTS
+from miniexp.model.properties import TET10_OUTPUT_BATCH
 
 if TYPE_CHECKING:
     from miniexp.model.contact import ContactDirection, ExtractedSurface
@@ -65,6 +66,7 @@ class MemoryBreakdown:
     host_history_bytes: int = 0
     host_history_scratch_bytes: int = 0
     history_nodes: int = 0
+    host_cell_output_bytes: int = 0
 
     @property
     def host_load_bytes(self) -> int:
@@ -73,7 +75,8 @@ class MemoryBreakdown:
 
     @property
     def host_bytes(self) -> int:
-        return self.host_load_bytes + self.host_motion_bytes + self.host_history_bytes + self.host_history_scratch_bytes
+        return (self.host_load_bytes + self.host_motion_bytes + self.host_history_bytes
+                + self.host_history_scratch_bytes + self.host_cell_output_bytes)
 
     @property
     def cpu_total_bytes(self) -> int:
@@ -448,6 +451,18 @@ def estimate_model_memory(
         hex_count = sum(len(b.conn) for b in blocks if b.elem_type == "hex8")
         host_scratch += min(2048, hex_count) * 1024
 
+    # Final cell fields are collected even when VTK output is disabled.
+    # TET10 processes four points per cell, one block batch at a time.
+    # Account for a device readback, four double tensors (cast, deviator,
+    # scaled, square), eight scalar work arrays and NumPy reduction buffers.
+    tet10_sizes = [len(b.conn) for b in blocks if b.elem_type == "tet10"]
+    host_cells = 0
+    if any(tet10_sizes):
+        batch = min(TET10_OUTPUT_BATCH, max(tet10_sizes))
+        workspace = batch * 4 * (9 * fsize + (4 * 9 + 8) * 8) + 128 * 1024
+        # Per-block and concatenated von Mises, pressure and active arrays.
+        host_cells = 2 * (8 + 8 + 4) * sum(tet10_sizes) + workspace
+
     # Tiny scalar buffers (dt_min, energy_buf, ke_buf, mom_buf, status_buf)
     scalar_bytes = fsize + 7 * 8 + 8 + 24 + 16
     scalar_bytes += 8 * history_slots
@@ -466,6 +481,7 @@ def estimate_model_memory(
         host_history_bytes=host_history,
         host_history_scratch_bytes=history_scratch,
         history_nodes=history_nodes,
+        host_cell_output_bytes=host_cells,
     )
 
 
@@ -628,7 +644,7 @@ def plan_execution(
             advisories.append("Dense nodal output may exceed RAM. Enforcing the row budget during integration.")
     if check_memory and dev_mem.is_cuda and host_usable is not None and host_required > host_usable:
         raise MemoryError(
-            f"Insufficient host RAM for loads, motion and nodal history on {dev_mem.device}: "
+            f"Insufficient host RAM for loads, motion and output on {dev_mem.device}: "
             f"requires {host_required} bytes but only {host_usable} are usable "
             f"after {memory_buffer_frac:.0%} buffer."
         )

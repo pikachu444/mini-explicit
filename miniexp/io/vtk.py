@@ -32,6 +32,8 @@ VTK_CELL_TYPES: Dict[str, int] = {
     "quad4": 9,
     "shell4": 9,
     "tet4": 10,
+    "tet10": 24,
+    "penta6": 13,
     "hex8": 12,
 }
 

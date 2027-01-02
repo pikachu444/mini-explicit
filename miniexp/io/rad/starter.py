@@ -62,7 +62,10 @@ class _RadState:
     unit_scale: UnitScale = field(default_factory=lambda: UnitScale(("kg", "m", "s"), ("kg", "m", "s")))
     model: Model = field(default_factory=Model)
     nodes: List[Tuple[int, float, float, float]] = field(default_factory=list)
+    solid_ismstr: dict[int, int] = field(default_factory=dict)
+    pentas: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     bricks: List[Tuple[int, int, List[int]]] = field(default_factory=list)
+    tetras10: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     tetras: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     sh3ns: List[Tuple[int, int, List[int]]] = field(default_factory=list)
     shells: List[Tuple[int, int, List[int]]] = field(default_factory=list)
@@ -78,6 +81,7 @@ class _RadState:
     interfaces: dict[int, _PendingType2 | _PendingType7 | _PendingType11 | _PendingSymmetricContact] = field(default_factory=dict)
     part_ctx: dict[int, str] = field(default_factory=dict)
     property_ctx: dict[int, str] = field(default_factory=dict)
+    solid_viscosity: dict[int, tuple[float, float, float]] = field(default_factory=dict)
     failure_ctx: dict[int, str] = field(default_factory=dict)
     added_masses: dict[int, tuple[float, int, str]] = field(default_factory=dict)
     cloads: dict[int, _PendingLoad] = field(default_factory=dict)
@@ -144,34 +148,56 @@ def _parse_node(st: _RadState, hdr: List[str], lines: List[str], lineno: int) ->
             st.nodes.append(_parse_node_line(ln, ctx=ctx))
 
 
-def _parse_brick(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+def _parse_solid_rows(
+    st: _RadState, hdr: list[str], lines: list[str], lineno: int,
+    keyword: str, node_count: int, records: list[tuple[int, int, list[int]]],
+) -> None:
+    """Read one ID and all corner nodes from each fixed-width solid record."""
     ctx = st._ctx(hdr, lineno)
-    if len(hdr) != 2:
-        raise ValueError(f"Expected /BRICK/<part_id> in {ctx}")
-    part_id = _parse_id(hdr[1], "part_id", ctx)
-    for ln in lines:
-        if not ln.strip():
+    wedge = keyword == "PENTA6"
+    if len(hdr) != 2 or (wedge and not lines):
+        suffix = " with connectivity" if wedge else ""
+        raise ValueError(f"Expected /{keyword}/<part_id>{suffix} in {ctx}")
+    pid = _parse_id(hdr[1], "part_id", ctx)
+    for i, line in enumerate(lines):
+        if not wedge and not line.strip():
             continue
-        vals = _parse_row_ints(ln, count=9, width=10, ctx=ctx)
-        if vals[0] <= 0 or any(nid <= 0 for nid in vals[1:9]):
-            raise ValueError(f"Incomplete/non-positive /BRICK record in {ctx}: {ln!r}")
-        _check_int32_id(vals[0], "elem_id", ctx)
-        st.bricks.append((part_id, vals[0], vals[1:9]))
+        row = _row_ctx(lines, i, ctx) if wedge else ctx
+        eid, *nodes = _parse_row_ints(line, count=node_count + 1, width=10, ctx=row)
+        if eid <= 0 or min(nodes) <= 0 or (wedge and len(set(nodes)) != node_count):
+            if wedge:
+                raise ValueError(f"Incomplete/non-positive or degenerate /PENTA6 record in {row}")
+            raise ValueError(f"Incomplete/non-positive /{keyword} record in {row}: {line!r}")
+        _check_int32_id(eid, "elem_id", row)
+        records.append((pid, eid, nodes))
+
+
+def _parse_brick(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    _parse_solid_rows(st, hdr, lines, lineno, "BRICK", 8, st.bricks)
 
 
 def _parse_tetra4(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    _parse_solid_rows(st, hdr, lines, lineno, "TETRA4", 4, st.tetras)
+
+
+def _parse_penta6(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    """OpenCourant hm_cfg_files/config/CFG/radioss41/ELEM/penta6.cfg."""
+    _parse_solid_rows(st, hdr, lines, lineno, "PENTA6", 6, st.pentas)
+
+
+def _parse_tetra10(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
+    """OpenCourant hm_cfg_files/config/CFG/radioss41/ELEM/tetra10.cfg."""
     ctx = st._ctx(hdr, lineno)
-    if len(hdr) != 2:
-        raise ValueError(f"Expected /TETRA4/<part_id> in {ctx}")
-    part_id = _parse_id(hdr[1], "part_id", ctx)
-    for ln in lines:
-        if not ln.strip():
-            continue
-        vals = _parse_row_ints(ln, count=5, width=10, ctx=ctx)
-        if vals[0] <= 0 or any(nid <= 0 for nid in vals[1:]):
-            raise ValueError(f"Incomplete/non-positive /TETRA4 record in {ctx}: {ln!r}")
-        _check_int32_id(vals[0], "elem_id", ctx)
-        st.tetras.append((part_id, vals[0], vals[1:]))
+    if len(hdr) != 2 or not lines or len(lines) % 2:
+        raise ValueError(f"Expected /TETRA10/<part_id> and pairs of ID/connectivity rows in {ctx}")
+    pid = _parse_id(hdr[1], "part_id", ctx)
+    for i in range(0, len(lines), 2):
+        eid, = _parse_row_ints(lines[i], count=1, width=10, ctx=_row_ctx(lines, i, ctx))
+        nodes = _parse_row_ints(lines[i+1], count=10, width=10, ctx=_row_ctx(lines, i+1, ctx))
+        if eid <= 0 or min(nodes) <= 0:
+            raise ValueError(f"Incomplete/non-positive /TETRA10 record in {ctx}")
+        _check_int32_id(eid, "elem_id", ctx)
+        st.tetras10.append((pid, eid, nodes))
 
 
 def _parse_shell(st: _RadState, hdr: List[str], lines: List[str], lineno: int) -> None:
@@ -373,7 +399,9 @@ STARTER_PARSERS: Dict[str, StarterParser] = {
     "TITLE": _parse_title,
     "NODE": _parse_node,
     "BRICK": _parse_brick,
+    "PENTA6": _parse_penta6,
     "TETRA4": _parse_tetra4,
+    "TETRA10": _parse_tetra10,
     "SHELL": _parse_shell,
     "SH3N": _parse_sh3n,
     "TRUSS": _parse_truss,

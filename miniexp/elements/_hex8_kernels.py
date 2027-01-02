@@ -26,38 +26,44 @@ import warp as wp
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
+from miniexp.elements._heph import make_heph, make_modal_signs, _get_prop_struct
 from miniexp.elements._kernel_common import make_material_dispatch
 from miniexp.materials.failure import get_failure_spec
 from miniexp.precision import Precision
 
 
 
-def _make_prop_struct(prec: Precision) -> Any:
-    f_t = prec.wp_float
+@functools.lru_cache(maxsize=4)
+def make_hex8_geometry(prec: Precision, heph: bool = False):
+    f_t, vec3_t = (wp.float64, wp.vec3d) if heph else (prec.wp_float, prec.wp_vec3)
+    Coefficients = wp.types.vector(length=27, dtype=wp.float64)
 
-    @wp.struct
-    class Hex8PropParams:
-        hg_visc: f_t
-        hg_stiff: f_t
-        q1_quad: f_t
-        q2_lin: f_t
-        vol_min_ratio: f_t
-
-    return Hex8PropParams
-
-
-_PROP_STRUCT_CACHE: Dict[str, Any] = {}
-
-
-def _get_prop_struct(prec: Precision) -> Any:
-    if prec.name not in _PROP_STRUCT_CACHE:
-        _PROP_STRUCT_CACHE[prec.name] = _make_prop_struct(prec)
-    return _PROP_STRUCT_CACHE[prec.name]
-
-
-@functools.lru_cache(maxsize=2)
-def make_hex8_geometry(prec: Precision):
-    f_t, vec3_t = prec.wp_float, prec.wp_vec3
+    @wp.func
+    def positive_jacobian(x0: wp.vec3d, x1: wp.vec3d, x2: wp.vec3d, x3: wp.vec3d,
+                          x4: wp.vec3d, x5: wp.vec3d, x6: wp.vec3d, x7: wp.vec3d):
+        # On [0,1]^3 each Jacobian column is bilinear in the other two
+        # coordinates. Its Bernstein controls are the four oriented edges.
+        u = wp.matrix_from_rows(x1-x0, x2-x3, x5-x4, x6-x7)
+        v = wp.matrix_from_rows(x3-x0, x2-x1, x7-x4, x6-x5)
+        w = wp.matrix_from_rows(x4-x0, x5-x1, x7-x3, x6-x2)
+        values = Coefficients()
+        scales = Coefficients()
+        # Multiplying the three bases adds the two indices per coordinate.
+        # Binomial divisors are positive, so each of the 27 signs follows
+        # from an unnormalized sum of at most eight mixed determinants.
+        for q in range(64):
+            i, j, k = q & 3, (q >> 2) & 3, q >> 4
+            r, s, t = (j & 1)+(k & 1), (i & 1)+(k >> 1), (i >> 1)+(j >> 1)
+            idx = r + 3*s + 9*t
+            a, b, c = u[i], v[j], w[k]
+            values[idx] += wp.dot(a, wp.cross(b, c))
+            scales[idx] += wp.length(a)*wp.length(b)*wp.length(c)
+        # Reject uncertain signs. 64 binary64 eps covers edge differences,
+        # determinant products, summation and the Euclidean scale estimate.
+        for i in range(27):
+            if not (wp.isfinite(values[i]) and values[i] > wp.float64(1.4210854715202004e-14)*scales[i]):
+                return False
+        return True
 
     @wp.func
     def node_sign(a: wp.int32) -> vec3_t:
@@ -82,24 +88,7 @@ def make_hex8_geometry(prec: Precision):
             c * (f_t(1.0) + s[0] * xi) * (f_t(1.0) + s[1] * eta) * s[2],
         )
 
-    @wp.func
-    def gamma_base(alpha: wp.int32, a: wp.int32) -> f_t:
-        if alpha == 0:
-            if a == 0 or a == 1 or a == 6 or a == 7:
-                return f_t(1.0)
-            return f_t(-1.0)
-        elif alpha == 1:
-            if a == 0 or a == 3 or a == 5 or a == 6:
-                return f_t(1.0)
-            return f_t(-1.0)
-        elif alpha == 2:
-            if (a % 2) == 0:
-                return f_t(1.0)
-            return f_t(-1.0)
-        else:
-            if a == 1 or a == 3 or a == 4 or a == 6:
-                return f_t(1.0)
-            return f_t(-1.0)
+    gamma_base = make_modal_signs(prec)
 
     @wp.func
     def compute_vol_and_b(
@@ -179,6 +168,9 @@ def make_hex8_geometry(prec: Precision):
                 # Catches zero, negative, and NaN determinants explicitly
                 invalid = wp.int32(1)
 
+        if wp.static(heph):
+            if not positive_jacobian(x0, x1, x2, x3, x4, x5, x6, x7):
+                invalid = wp.int32(1)
         if invalid != 0 or not (vol > f_t(0.0)):
             return f_t(0.0), f_t(-1.0), b0, b1, b2, b3, b4, b5, b6, b7
 
@@ -224,6 +216,11 @@ def make_hex8_geometry(prec: Precision):
             return
         active[e] = 1
 
+    return compute_vol_and_b, gamma_base, init_hex8_geom, _hex8_mass_kernel()
+
+
+@functools.lru_cache(maxsize=1)
+def _hex8_mass_kernel():
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def hex8_reassemble_active_mass(
         conn: wp.array2d(dtype=wp.int32),
@@ -242,21 +239,24 @@ def make_hex8_geometry(prec: Precision):
             wp.atomic_add(mass, conn[e, a], m_node)
             wp.atomic_add(node_elem_count, conn[e, a], 1)
 
-    return compute_vol_and_b, gamma_base, init_hex8_geom, hex8_reassemble_active_mass
+    return hex8_reassemble_active_mass
 
 
 @functools.lru_cache(maxsize=32)
 def _build_hex8_kernels(
-    law_type: str, failure_type: Optional[str], prec: Precision
+    law_type: str, failure_type: Optional[str], prec: Precision, heph: bool = False
 ) -> Dict[str, Any]:
     f_t = prec.wp_float
     vec3_t = prec.wp_vec3
     mat33_t = prec.wp_mat33
+    geo, geom_vec = (wp.float64, wp.vec3d) if heph else (f_t, vec3_t)
 
     mat_spec, call_mat_update, call_sound_speed = make_material_dispatch(law_type, prec)
     MatParams = mat_spec.param_struct
     mat_g = mat_spec.tangent_shear
     directional_hg = mat_spec.directional_hourglass
+    if heph and (not mat_spec.supports_heph or failure_type is not None):
+        raise ValueError('HEPH requires compatible elastic material without failure')
     fail_spec = get_failure_spec(failure_type, prec)
     FailParams = fail_spec.param_struct
     fail_check = fail_spec.check_failure
@@ -266,7 +266,8 @@ def _build_hex8_kernels(
     ModeLengths = wp.types.vector(length=4, dtype=f_t)
 
     PropParams = _get_prop_struct(prec)
-    compute_vol_and_b, gamma_base, init_hex8_geom, hex8_reassemble_active_mass = make_hex8_geometry(prec)
+    compute_vol_and_b, gamma_base, init_hex8_geom, hex8_reassemble_active_mass = make_hex8_geometry(prec, heph)
+    center, stabilize, stable_dt = make_heph(prec, gamma_base)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fuse_fp": False, "enable_backward": False})
     def hex8_internal_forces(
@@ -332,23 +333,31 @@ def _build_hex8_kernels(
         # 1. The initial midpoint coincides with the current configuration.
         # Later increments need only a valid midpoint until failure is resolved.
         half_dt = f_t(0.5) * dt_old
-        V, min_det, B0, B1, B2, B3, B4, B5, B6, B7 = compute_vol_and_b(
-            x0 - half_dt * v0_e, x1 - half_dt * v1_e,
-            x2 - half_dt * v2_e, x3 - half_dt * v3_e,
-            x4 - half_dt * v4_e, x5 - half_dt * v5_e,
-            x6 - half_dt * v6_e, x7 - half_dt * v7_e,
+        # Relative motion makes a uniform translation an exact zero. HEPH
+        # forms both the midpoint and L in double before rounding to the
+        # material precision, avoiding false volumetric strain on slivers.
+        origin = geom_vec(geo(0.0))
+        if wp.static(heph):
+            origin = geom_vec(v0_e)
+        u0, u1, u2, u3 = geom_vec(v0_e)-origin, geom_vec(v1_e)-origin, geom_vec(v2_e)-origin, geom_vec(v3_e)-origin
+        u4, u5, u6, u7 = geom_vec(v4_e)-origin, geom_vec(v5_e)-origin, geom_vec(v6_e)-origin, geom_vec(v7_e)-origin
+        h = geo(half_dt)
+        Vg, min_det, G0, G1, G2, G3, G4, G5, G6, G7 = compute_vol_and_b(
+            geom_vec(x0)-h*u0, geom_vec(x1)-h*u1, geom_vec(x2)-h*u2, geom_vec(x3)-h*u3,
+            geom_vec(x4)-h*u4, geom_vec(x5)-h*u5, geom_vec(x6)-h*u6, geom_vec(x7)-h*u7,
         )
         min_volume = f_t(0.0) if dt_old > f_t(0.0) else prop_p.vol_min_ratio * V_ref
-        if not (min_det > f_t(0.0) and V > min_volume):
+        if not (min_det > geo(0.0) and Vg > geo(min_volume)):
             wp.atomic_max(status_buf, 0, 1)
             wp.atomic_min(status_buf, 1, elem_ids[e])
             return
 
         # 2. Midpoint velocity gradient and objective Hughes-Winget rotation
-        L = wp.outer(v0_e, B0) + wp.outer(v1_e, B1)
-        L = L + wp.outer(v2_e, B2) + wp.outer(v3_e, B3)
-        L = L + wp.outer(v4_e, B4) + wp.outer(v5_e, B5)
-        L = L + wp.outer(v6_e, B6) + wp.outer(v7_e, B7)
+        grad = wp.outer(u0, G0) + wp.outer(u1, G1)
+        grad = grad + wp.outer(u2, G2) + wp.outer(u3, G3)
+        grad = grad + wp.outer(u4, G4) + wp.outer(u5, G5)
+        grad = grad + wp.outer(u6, G6) + wp.outer(u7, G7)
+        L = mat33_t(grad)
         D = f_t(0.5) * (L + wp.transpose(L))
         Q = wp.identity(n=3, dtype=f_t)
         sig_rot = stress[e]
@@ -403,10 +412,10 @@ def _build_hex8_kernels(
                 return
 
             # Only surviving elements require current gradients for forces and dt.
-            V, min_det, B0, B1, B2, B3, B4, B5, B6, B7 = compute_vol_and_b(
-                x0, x1, x2, x3, x4, x5, x6, x7
+            Vg, min_det, G0, G1, G2, G3, G4, G5, G6, G7 = compute_vol_and_b(
+                geom_vec(x0), geom_vec(x1), geom_vec(x2), geom_vec(x3), geom_vec(x4), geom_vec(x5), geom_vec(x6), geom_vec(x7)
             )
-            if not (min_det > f_t(0.0) and V > prop_p.vol_min_ratio * V_ref):
+            if not (min_det > geo(0.0) and Vg > geo(prop_p.vol_min_ratio * V_ref)):
                 for c in range(wp.static(n_state)):
                     state[e, c] = old_state[c]
                 for c in range(wp.static(n_fail)):
@@ -415,11 +424,23 @@ def _build_hex8_kernels(
                 wp.atomic_min(status_buf, 1, elem_ids[e])
                 return
 
+        # Integrated V and mean B are the work-conjugate material pair.
+        # Use the SZDERI3 center projection only for SZHOUR3 stabilization.
+        V = f_t(Vg)
+        B0, B1, B2, B3 = vec3_t(G0), vec3_t(G1), vec3_t(G2), vec3_t(G3)
+        B4, B5, B6, B7 = vec3_t(G4), vec3_t(G5), vec3_t(G6), vec3_t(G7)
+        if wp.static(heph):
+            Vc, C0, C1, C2, C3, C4, C5, C6, C7 = center(x0, x1, x2, x3, x4, x5, x6, x7)
+            if not (Vc > prop_p.vol_min_ratio * V_ref):
+                wp.atomic_max(status_buf, 0, 1)
+                wp.atomic_min(status_buf, 1, elem_ids[e])
+                return
+
         # stress[e] committed after finiteness checks below
 
         # 4. Bulk viscosity in compression only (trD < 0)
-        #    Uses consistent gradient-based length h_bv = 1 / sqrt(2 * sum |B_a|^2)
-        #    so thin/pancaked elements remain strictly stable.
+        #    FB uses the inverse gradient norm. HEPH uses the current cubic
+        #    length and a separate gradient-based stability cap on thin cells.
         sum_b2 = (
             wp.dot(B0, B0) + wp.dot(B1, B1) + wp.dot(B2, B2) + wp.dot(B3, B3)
             + wp.dot(B4, B4) + wp.dot(B5, B5) + wp.dot(B6, B6) + wp.dot(B7, B7)
@@ -431,7 +452,15 @@ def _build_hex8_kernels(
         h_char = wp.pow(V, f_t(1.0) / f_t(3.0))
 
         q_bv = f_t(0.0)
-        if trD < f_t(0.0):
+        if wp.static(heph):
+            # OpenCourant engine/source/materials/mat_share/mqviscb.F:181-216
+            # AD >= 0, pressure positive in compression. QX is a speed.
+            shortening = h_char * wp.max(f_t(0.0), -trD)
+            quadratic = prop_p.q1_quad * prop_p.q1_quad * shortening
+            qx = prop_p.q2_lin * c_sound + quadratic
+            q_bv = rho_cur * shortening * qx
+            tangent = h_char * (qx + quadratic)
+        elif trD < f_t(0.0):
             q_bv = rho_cur * h_bv * (
                 prop_p.q1_quad * h_bv * trD * trD - prop_p.q2_lin * c_sound * trD
             )
@@ -461,126 +490,148 @@ def _build_hex8_kernels(
         c_visc = prop_p.hg_visc * rho_cur * c_sound * (h_char * h_char) * f_t(0.25)
         k_hg_trace = f_t(0.0)
         has_hg = prop_p.hg_visc > f_t(0.0) or prop_p.hg_stiff > f_t(0.0)
-        if has_hg:
-            # D_i = grad(natural coordinate i)/2. For an affine brick the
-            # reciprocal-basis identity V |D_j x D_k| = |edge_i| makes work
-            # in the jk mode additive across subdivisions along i. This is
-            # a scalar FB approximation to the directional metric in SZHOUR3,
-            # not its coupled constitutive update. The xyz mode has no
-            # complementary axis. Promote before squaring inverse areas.
-            # Other responses retain the isotropic scale. Plastic HG control
-            # in SZHOUR3 requires an additional yield-limiting formulation.
-            if wp.static(directional_hg):
-                dx = wp.vec3d(f_t(0.5) * ((B1 - B0) + (B2 - B3) + (B5 - B4) + (B6 - B7)))
-                dy = wp.vec3d(f_t(0.5) * ((B2 - B1) + (B3 - B0) + (B6 - B5) + (B7 - B4)))
-                dz = wp.vec3d(f_t(0.5) * ((B4 - B0) + (B5 - B1) + (B6 - B2) + (B7 - B3)))
-                lengths = ModeLengths(
-                    f_t(wp.float64(V) * wp.length(wp.cross(dy, dz))),
-                    f_t(wp.float64(V) * wp.length(wp.cross(dz, dx))),
-                    f_t(wp.float64(V) * wp.length(wp.cross(dx, dy))),
-                    h_char,
-                )
-            else:
-                k_stiff_dt = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0)) * dt_old
-
-            for alpha in range(4):
-                g0 = gamma_base(alpha, 0)
-                g1 = gamma_base(alpha, 1)
-                g2 = gamma_base(alpha, 2)
-                g3 = gamma_base(alpha, 3)
-                g4 = gamma_base(alpha, 4)
-                g5 = gamma_base(alpha, 5)
-                g6 = gamma_base(alpha, 6)
-                g7 = gamma_base(alpha, 7)
-
-                xg = (
-                    g0 * x0 + g1 * x1 + g2 * x2 + g3 * x3
-                    + g4 * x4 + g5 * x5 + g6 * x6 + g7 * x7
-                )
-
-                gam0 = g0 - wp.dot(B0, xg)
-                gam1 = g1 - wp.dot(B1, xg)
-                gam2 = g2 - wp.dot(B2, xg)
-                gam3 = g3 - wp.dot(B3, xg)
-                gam4 = g4 - wp.dot(B4, xg)
-                gam5 = g5 - wp.dot(B5, xg)
-                gam6 = g6 - wp.dot(B6, xg)
-                gam7 = g7 - wp.dot(B7, xg)
-
-                g2_alpha = (
-                    gam0 * gam0 + gam1 * gam1 + gam2 * gam2 + gam3 * gam3
-                    + gam4 * gam4 + gam5 * gam5 + gam6 * gam6 + gam7 * gam7
-                )
-                sum_g2 = sum_g2 + g2_alpha
+        if wp.static(heph):
+            hg, work, bound, damping, distortion2, candidate = stabilize(
+                e, conn, x, v, hg_state, dt_old, g_eff, mat_p.nu, rho_cur, c_sound, h_char,
+                C0, C1, C2, C3,
+            )
+            if not (bound > f_t(0.0) and wp.isfinite(candidate)):
+                wp.atomic_max(status_buf, 0, 1)
+                wp.atomic_min(status_buf, 1, elem_ids[e])
+                return
+            dE_int = dE_int + work
+            f0, f1, f2, f3 = f0 + hg[0], f1 + hg[1], f2 + hg[2], f3 + hg[3]
+            f4, f5, f6, f7 = f4 + hg[4], f5 + hg[5], f6 + hg[6], f7 + hg[7]
+        else:
+            if has_hg:
+                # D_i = grad(natural coordinate i)/2. For an affine brick the
+                # reciprocal-basis identity V |D_j x D_k| = |edge_i| makes work
+                # in the jk mode additive across subdivisions along i. This is
+                # a scalar FB approximation to the directional metric in SZHOUR3,
+                # not its coupled constitutive update. The xyz mode has no
+                # complementary axis. Promote before squaring inverse areas.
+                # Other responses retain the isotropic scale. Plastic HG control
+                # in SZHOUR3 requires an additional yield-limiting formulation.
                 if wp.static(directional_hg):
-                    k_hg_rate = prop_p.hg_stiff * (g_eff * lengths[alpha] / f_t(12.0))
-                    k_stiff_dt = k_hg_rate * dt_old
-                    k_hg_trace = k_hg_trace + k_hg_rate * g2_alpha
+                    dx = wp.vec3d(f_t(0.5) * ((B1 - B0) + (B2 - B3) + (B5 - B4) + (B6 - B7)))
+                    dy = wp.vec3d(f_t(0.5) * ((B2 - B1) + (B3 - B0) + (B6 - B5) + (B7 - B4)))
+                    dz = wp.vec3d(f_t(0.5) * ((B4 - B0) + (B5 - B1) + (B6 - B2) + (B7 - B3)))
+                    lengths = ModeLengths(
+                        f_t(wp.float64(V) * wp.length(wp.cross(dy, dz))),
+                        f_t(wp.float64(V) * wp.length(wp.cross(dz, dx))),
+                        f_t(wp.float64(V) * wp.length(wp.cross(dx, dy))),
+                        h_char,
+                    )
+                else:
+                    k_stiff_dt = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0)) * dt_old
 
-                qd = (
-                    gam0 * v0_e + gam1 * v1_e + gam2 * v2_e + gam3 * v3_e
-                    + gam4 * v4_e + gam5 * v5_e + gam6 * v6_e + gam7 * v7_e
-                )
+                for alpha in range(4):
+                    g0 = gamma_base(alpha, 0)
+                    g1 = gamma_base(alpha, 1)
+                    g2 = gamma_base(alpha, 2)
+                    g3 = gamma_base(alpha, 3)
+                    g4 = gamma_base(alpha, 4)
+                    g5 = gamma_base(alpha, 5)
+                    g6 = gamma_base(alpha, 6)
+                    g7 = gamma_base(alpha, 7)
 
-                base = alpha * 3
-                qs_raw = vec3_t(hg_state[e, base], hg_state[e, base + 1], hg_state[e, base + 2])
-                # Corotate stored stiffness HG force for rigid-body covariance (H3 fix)
-                qs_rot = Q * qs_raw
-                qs_new = qs_rot + k_stiff_dt * qd
-                hg_state[e, base] = qs_new[0]
-                hg_state[e, base + 1] = qs_new[1]
-                hg_state[e, base + 2] = qs_new[2]
+                    xg = (
+                        g0 * x0 + g1 * x1 + g2 * x2 + g3 * x3
+                        + g4 * x4 + g5 * x5 + g6 * x6 + g7 * x7
+                    )
 
-                qv = c_visc * qd
-                q_tot = qs_new + qv
+                    gam0 = g0 - wp.dot(B0, xg)
+                    gam1 = g1 - wp.dot(B1, xg)
+                    gam2 = g2 - wp.dot(B2, xg)
+                    gam3 = g3 - wp.dot(B3, xg)
+                    gam4 = g4 - wp.dot(B4, xg)
+                    gam5 = g5 - wp.dot(B5, xg)
+                    gam6 = g6 - wp.dot(B6, xg)
+                    gam7 = g7 - wp.dot(B7, xg)
 
-                f0 = f0 - gam0 * q_tot
-                f1 = f1 - gam1 * q_tot
-                f2 = f2 - gam2 * q_tot
-                f3 = f3 - gam3 * q_tot
-                f4 = f4 - gam4 * q_tot
-                f5 = f5 - gam5 * q_tot
-                f6 = f6 - gam6 * q_tot
-                f7 = f7 - gam7 * q_tot
+                    g2_alpha = (
+                        gam0 * gam0 + gam1 * gam1 + gam2 * gam2 + gam3 * gam3
+                        + gam4 * gam4 + gam5 * gam5 + gam6 * gam6 + gam7 * gam7
+                    )
+                    sum_g2 = sum_g2 + g2_alpha
+                    if wp.static(directional_hg):
+                        k_hg_rate = prop_p.hg_stiff * (g_eff * lengths[alpha] / f_t(12.0))
+                        k_stiff_dt = k_hg_rate * dt_old
+                        k_hg_trace = k_hg_trace + k_hg_rate * g2_alpha
 
-                if dt_old > f_t(0.0):
-                    qs_mid = wp.float64(0.5) * (wp.vec3d(qs_rot) + wp.vec3d(qs_new))
-                    dE_hg = dE_hg + wp.dot(qs_mid + wp.vec3d(qv), wp.vec3d(qd)) * wp.float64(dt_old)
+                    qd = (
+                        gam0 * v0_e + gam1 * v1_e + gam2 * v2_e + gam3 * v3_e
+                        + gam4 * v4_e + gam5 * v5_e + gam6 * v6_e + gam7 * v7_e
+                    )
+
+                    base = alpha * 3
+                    qs_raw = vec3_t(hg_state[e, base], hg_state[e, base + 1], hg_state[e, base + 2])
+                    # Corotate stored stiffness HG force for rigid-body covariance (H3 fix)
+                    qs_rot = Q * qs_raw
+                    qs_new = qs_rot + k_stiff_dt * qd
+                    hg_state[e, base] = qs_new[0]
+                    hg_state[e, base + 1] = qs_new[1]
+                    hg_state[e, base + 2] = qs_new[2]
+
+                    qv = c_visc * qd
+                    q_tot = qs_new + qv
+
+                    f0 = f0 - gam0 * q_tot
+                    f1 = f1 - gam1 * q_tot
+                    f2 = f2 - gam2 * q_tot
+                    f3 = f3 - gam3 * q_tot
+                    f4 = f4 - gam4 * q_tot
+                    f5 = f5 - gam5 * q_tot
+                    f6 = f6 - gam6 * q_tot
+                    f7 = f7 - gam7 * q_tot
+
+                    if dt_old > f_t(0.0):
+                        qs_mid = wp.float64(0.5) * (wp.vec3d(qs_rot) + wp.vec3d(qs_new))
+                        dE_hg = dE_hg + wp.dot(qs_mid + wp.vec3d(qv), wp.vec3d(qd)) * wp.float64(dt_old)
 
         # 7. Courant stable time step with bulk-viscosity & coupled damped HG bound (H1/H2 fix)
-        b_eff = prop_p.q2_lin
-        if trD < f_t(0.0):
-            b_eff = b_eff + f_t(2.0) * prop_p.q1_quad * h_bv * (-trD) / c_sound
-        c_eff = c_sound * (wp.sqrt(f_t(1.0) + b_eff * b_eff) + b_eff)
-        dt_e = cfl / (c_eff * inv_l)
-
-        # Coupled damped central-difference HG stability using weighted Gram traces:
-        #   omega^2 <= k_hg / m_node,  2*zeta*omega <= c_hg / m_node
-        #   dt <= (sqrt(1 + zeta^2) - zeta) * (2 / omega) = 2 / (sqrt(omega^2 + (c_hg/(2m))^2) + c_hg/(2m))
-        if has_hg and sum_g2 > f_t(0.0):
-            m_node = f_t(0.125) * mat_p.rho * V_ref
-            # Trace bounds the largest eigenvalue even for nonorthogonal modes.
-            c_hg_max = c_visc * sum_g2
-            if wp.static(directional_hg):
-                # Acoustic and directional HG forces share nodal inertia.
-                # Add their spectral bounds before solving the damped root.
-                # Use the undamped speed here since b_eff enters only once.
-                two = wp.float64(2.0)
-                acoustic = two * wp.float64(c_sound) * wp.float64(inv_l)
-                omega2 = acoustic * acoustic + wp.float64(k_hg_trace) / wp.float64(m_node)
-                damp_half = (wp.float64(b_eff) * acoustic
-                             + wp.float64(c_hg_max) / (two * wp.float64(m_node)))
-                denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
-                dt_e = f_t(wp.float64(cfl) * two / denom)
-            else:
-                k_hg_max = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0)) * sum_g2
-                damp_half = c_hg_max / (f_t(2.0) * m_node)
-                omega2 = k_hg_max / m_node
-                denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
-                if denom > f_t(0.0):
-                    dt_hg = cfl * f_t(2.0) / denom
-                    if dt_hg < dt_e:
-                        dt_e = dt_hg
+        if wp.static(heph):
+            delta2 = (
+                wp.dot(B0-C0, B0-C0) + wp.dot(B1-C1, B1-C1)
+                + wp.dot(B2-C2, B2-C2) + wp.dot(B3-C3, B3-C3)
+                + wp.dot(B4-C4, B4-C4) + wp.dot(B5-C5, B5-C5)
+                + wp.dot(B6-C6, B6-C6) + wp.dot(B7-C7, B7-C7)
+            )
+            dt_e = stable_dt(C0, C1, C3, c_sound, g_eff, mat_p.rho, mat_p.rho * V_ref,
+                             V, delta2, qx, tangent, bound, damping, distortion2, cfl)
+        else:
+            b_eff = prop_p.q2_lin
+            if trD < f_t(0.0):
+                b_eff = b_eff + f_t(2.0) * prop_p.q1_quad * h_bv * (-trD) / c_sound
+            c_eff = c_sound * (wp.sqrt(f_t(1.0) + b_eff * b_eff) + b_eff)
+            dt_e = cfl / (c_eff * inv_l)
+            # Coupled damped central-difference HG stability using weighted Gram traces:
+            #   omega^2 <= k_hg / m_node,  2*zeta*omega <= c_hg / m_node
+            #   dt <= 2 / (sqrt(omega^2 + (c_hg/(2m))^2) + c_hg/(2m))
+            if has_hg and sum_g2 > f_t(0.0):
+                m_node = f_t(0.125) * mat_p.rho * V_ref
+                # Trace bounds the largest eigenvalue even for nonorthogonal modes.
+                c_hg_max = c_visc * sum_g2
+                if wp.static(directional_hg):
+                    # Acoustic and directional HG forces share nodal inertia.
+                    # Add their spectral bounds before solving the damped root.
+                    # Use the undamped speed here since b_eff enters only once.
+                    two = wp.float64(2.0)
+                    acoustic = two * wp.float64(c_sound) * wp.float64(inv_l)
+                    omega2 = acoustic * acoustic + wp.float64(k_hg_trace) / wp.float64(m_node)
+                    damp_half = (wp.float64(b_eff) * acoustic
+                                 + wp.float64(c_hg_max) / (two * wp.float64(m_node)))
+                    denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
+                    dt_e = f_t(wp.float64(cfl) * two / denom)
+                else:
+                    k_hg_max = prop_p.hg_stiff * (g_eff * h_char / f_t(12.0)) * sum_g2
+                    damp_half = c_hg_max / (f_t(2.0) * m_node)
+                    omega2 = k_hg_max / m_node
+                    denom = wp.sqrt(omega2 + damp_half * damp_half) + damp_half
+                    if denom > f_t(0.0):
+                        dt_hg = cfl * f_t(2.0) / denom
+                        if dt_hg < dt_e:
+                            dt_e = dt_hg
 
         if not (
             wp.isfinite(dt_e) and dt_e > f_t(0.0) and wp.isfinite(q_bv) and wp.isfinite(dE_int)
@@ -597,6 +648,9 @@ def _build_hex8_kernels(
             return
 
         # 8. Assemble nodal forces, energy increments, and dt_min
+        if wp.static(heph):
+            for slot in range(12):
+                hg_state[e, slot] = candidate[slot]
         stress[e] = sig_new
         wp.atomic_add(f, n0, f0)
         wp.atomic_add(f, n1, f1)
@@ -609,7 +663,7 @@ def _build_hex8_kernels(
 
         if dt_old > f_t(0.0):
             wp.atomic_add(energy_buf, 0, dE_int)
-            if has_hg:
+            if wp.static(not heph):
                 wp.atomic_add(energy_buf, 1, dE_hg)
 
         wp.atomic_min(dt_min_buf, 0, dt_e)

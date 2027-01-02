@@ -92,9 +92,12 @@ def _deck(law: int, case: str) -> tuple[str, str]:
 
 def _native(
     folder: Path, starter: str, engine: str, *,
-    starter_warnings: tuple[int, ...] = (), timeout: int = 60,
+    starter_warnings: tuple[int, ...] = (), timeout: int = 60, prewrite_engine: bool = False,
 ) -> tuple[bytes, str, int]:
     folder.mkdir()
+    if prewrite_engine:
+        # TETRA10 Starter checks the Engine deck for /DT1TET10 (warning 1606).
+        (folder / "xpull_0001.rad").write_text(engine, encoding="ascii")
     env = dict(os.environ, OPENRADIOSS_PATH=str(ROOT), RAD_CFG_PATH=str(ROOT / "hm_cfg_files"),
                OMP_NUM_THREADS="1")
     paths = [ROOT / "extlib" / lib / "win64" for lib in ("intelOneAPI_runtime", "hm_reader", "h3d/lib")]

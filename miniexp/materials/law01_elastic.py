@@ -128,6 +128,9 @@ def make_law01_spec(prec: Precision) -> MaterialLawSpec:
         membrane_speed=uniaxial_membrane_speed,
         tangent_shear=tangent_shear,
         directional_hourglass=True,
+        supports_heph=True,
+        supports_tet10=True,
+        supports_penta6=True,
         young_modulus=packed_young_modulus,
         uniaxial_update=uniaxial_update,
     )

@@ -1748,7 +1748,11 @@ def test_warp_decorator_aliases(statement: str, decorator: str, expected: str) -
 _HOST_ONLY_MODULES = {
     "miniexp/io/rad/distributed_loads.py",
     "miniexp/elements/hex8.py",
+    "miniexp/elements/penta6.py",
+    "miniexp/elements/_stabilized_solid.py",
     "miniexp/elements/tet4.py",
+    "miniexp/elements/tet10.py",
+    "miniexp/elements/_tet_common.py",
     "miniexp/elements/shell4.py",
     "miniexp/elements/tri3.py",
     "miniexp/elements/truss.py",
@@ -2130,7 +2134,7 @@ def test_warp_cache_denied_probe_falls_back_once(tmp_path: Path, monkeypatch: py
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 @pytest.mark.parametrize("family", [
-    "hex8", "tet4", "shell4", "qeph", "tri3", "truss", "beam", "spring4", "spring13",
+    "hex8", "tet4", "tet10", "penta6", "shell4", "qeph", "tri3", "truss", "beam", "spring4", "spring13",
 ])
 def test_unique_element_modules(device: str, precision: str, family: str) -> None:
     """Load real specializations and verify that geometry and mass are shared."""
@@ -2138,9 +2142,13 @@ def test_unique_element_modules(device: str, precision: str, family: str) -> Non
 
     from miniexp.elements._beam_kernels import _build_beam_kernels
     from miniexp.elements._hex8_kernels import _build_hex8_kernels
+    from miniexp.elements._penta6_kernels import (
+        build_penta6_kernels, make_penta6_geometry, penta6_reassemble_active_mass,
+    )
     from miniexp.elements._shell4_kernels import _build_shell4_kernels
     from miniexp.elements._shell4_qeph_kernels import _build_shell4_qeph_kernels
     from miniexp.elements._tet4_kernels import _build_tet4_kernels
+    from miniexp.elements._tet10_kernels import build_tet10_kernels, make_tet10_geometry
     from miniexp.elements._tri3_kernels import _build_tri3_kernels
     from miniexp.elements._truss_kernels import _build_truss_kernels
     from miniexp.elements._spring_kernels import _build_spring4_kernels, _build_spring13_kernels
@@ -2149,6 +2157,8 @@ def test_unique_element_modules(device: str, precision: str, family: str) -> Non
     factory = {
         "hex8": _build_hex8_kernels,
         "tet4": _build_tet4_kernels,
+        "tet10": build_tet10_kernels,
+        "penta6": build_penta6_kernels,
         "shell4": _build_shell4_kernels,
         "qeph": _build_shell4_qeph_kernels,
         "tri3": _build_tri3_kernels,
@@ -2167,6 +2177,20 @@ def test_unique_element_modules(device: str, precision: str, family: str) -> Non
         assert linear["internal_forces"].module is not tabulated["internal_forces"].module
         kernels = {name: linear[name] for name in names}
         kernels["tabulated internal_forces"] = tabulated["internal_forces"]
+    elif family in ("tet10", "penta6"):
+        elastic = factory("law01_elastic", None, prec)
+        kernels = {name: elastic[name] for name in names}
+        assert factory("law01_elastic", None, prec) is elastic
+        if family == "tet10":
+            init, mass = make_tet10_geometry(prec)[-2:]
+        else:
+            init, mass = make_penta6_geometry(prec)[-1], penta6_reassemble_active_mass
+        assert kernels["init_geom"] is init
+        assert kernels["reassemble_active_mass"] is mass
+        with pytest.raises(ValueError):
+            factory("law02_johnson_cook", None, prec)
+        with pytest.raises(ValueError):
+            factory("law01_elastic", "fail_plastic_strain", prec)
     elif family == "spring13":
         spring = factory(prec)
         kernels = {name: spring[name] for name in names}
@@ -2185,6 +2209,47 @@ def test_unique_element_modules(device: str, precision: str, family: str) -> Non
         assert kernel.module.options["fuse_fp"] is False, name
         assert kernel.module.options["enable_backward"] is False, name
         assert kernel.options["enable_backward"] is False, name
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("family", ["tet10", "penta6"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_solid_persistent_capacity(device: str, family: str, precision: str) -> None:
+    """Account for each array and the planner's common solid parameter reserve."""
+    import warp as wp
+
+    from miniexp.precision import get_precision
+    from miniexp.resources import _default_block_bytes
+
+    if family == "tet10":
+        corners = np.vstack((np.zeros(3), np.eye(3)))
+        edges = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]]
+        xyz = np.vstack((corners, corners[edges].mean(axis=1)))
+        prop = SolidProperty(1, isolid=1, itetra10=1000)
+    else:
+        base = np.vstack((np.zeros(3), np.eye(3)[:2]))
+        xyz = np.vstack((base, base + [0., 0., 1.]))
+        prop = SolidProperty(1, isolid=24)
+    model = Model()
+    model.add_material(ElasticMaterial(1, "test", 1., E=3., nu=.25))
+    model.add_property(prop)
+    model.add_part(Part(1, family, 1, 1))
+    model.add_nodes(np.vstack((xyz, xyz + [2., 0., 0.])))
+    model.add_elements(family, 1, np.arange(2*len(xyz)).reshape(2, -1))
+    model.validate()
+    block, = model.build_element_blocks()
+    prec = get_precision(precision)
+    handler = get_element_handler(family)
+    state = handler.init_block(block, model.nodes, device, prec)
+    actual = sum(a.capacity for key, a in vars(state).items()
+                 if key != "_x0_init" and isinstance(a, wp.array))
+    estimate = handler.estimate_block_bytes(block, prec)
+    # ElementBlock.fixed_material_bytes reserves 31 + 6 scalar slots
+    # for the largest padded solid material and failure structures.
+    reserve = (31 + 6)*np.dtype(precision).itemsize
+    unused = reserve - state.mat_params_arr.capacity - state.fail_params_arr.capacity
+    assert unused >= 0
+    assert actual + unused == estimate == _default_block_bytes(block, precision)
 
 
 @pytest.mark.host
@@ -2404,6 +2469,13 @@ def test_state_col_tables_match_registries(precision: str) -> None:
         spec = specs[law_type]
         assert cls.is_plane_stress == spec.is_plane_stress, cls.__name__
         assert cls.has_membrane_viscosity == spec.has_membrane_viscosity, cls.__name__
+        assert cls.supports_heph == spec.supports_heph, cls.__name__
+        assert cls.supports_tet10 == spec.supports_tet10, cls.__name__
+        assert cls.supports_penta6 == spec.supports_penta6, cls.__name__
+        if cls.supports_tet10 or cls.supports_penta6:
+            assert spec.n_state == 0
+        if cls.supports_heph or cls.supports_penta6:
+            assert hasattr(spec.param_struct(), "nu")
         assert cls.supports_variable_thickness == (spec.bt_thickness_index is not None), cls.__name__
         if cls.supports_truss or cls.supports_beam:
             assert spec.young_modulus is not None

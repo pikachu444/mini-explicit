@@ -107,12 +107,17 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
     )
     if isolid not in (0, 1, 24):
         raise ValueError(f"Unsupported Isolid={isolid} in {ctx}")
+    # For Lagrangian elastic HEPH, 0 defaults to 4 (hm_read_prop14.F:282).
+    # Both 4 and 2 follow srcoor3.F:329 with live geometry. The transition
+    # in smallgeo3.F:71-75 is disabled without unsupported /DT/BRICK/CST.
     if ismstr not in (0, 2):
         raise ValueError(f"Unsupported Ismstr={ismstr} in {ctx}")
     iale, icpre, itetra10, inpts, itetra4, iframe = flags
     if itetra4 not in (0, 1000):
         raise ValueError(f"Unsupported Itetra4={itetra4} in {ctx}")
-    for key, value in (("Iale", iale), ("Icpre", icpre), ("Itetra10", itetra10),
+    if itetra10 and (itetra10 != 1000 or isolid != 1 or ismstr != 2):
+        raise ValueError(f"Unsupported Itetra10={itetra10}, requires 1000, Isolid=1, Ismstr=2 in {ctx}")
+    for key, value in (("Iale", iale), ("Icpre", icpre),
                        ("Inpts", inpts), ("Iframe", iframe)):
         if value:
             raise ValueError(f"Unsupported {key}={value} in {ctx}")
@@ -120,11 +125,13 @@ def _parse_prop_solid(st: _RadState, hdr: List[str], lines: List[str], lineno: i
         raise ValueError(f"Unsupported Dn={dn} in {ctx}")
     ctx = _row_ctx(lines, 2, st._ctx(hdr, lineno))
     qa, qb, h, lam, mu = _parse_row_floats(lines[2] if len(lines) > 2 else "", 5, ctx=ctx)
+    st.solid_ismstr[prop_id] = ismstr
+    st.solid_viscosity[prop_id] = qa, qb, h
     if min(qa, qb, h) < 0 or lam or mu:
         raise ValueError(f"Unsupported viscosity Qa={qa}, Qb={qb}, h={h}, lambda={lam}, mu={mu} in {ctx}")
     _reject_extra_rows(lines, 3, st._ctx(hdr, lineno))
     st.model.add_property(SolidProperty(
-        prop_id=prop_id, name=name, hg_visc=h or 0.05, hg_stiff=0.0 if isolid == 1 else 0.15,
+        itetra10=int(itetra10), prop_id=prop_id, name=name, hg_visc=h or 0.05, hg_stiff=0.0 if isolid == 1 else 0.15,
         q1_quad=qa or 1.5, q2_lin=qb or 0.06, isolid=int(isolid), itetra4=int(itetra4),
     ))
 
