@@ -1,7 +1,7 @@
 # mini-explicit (`miniexp`)
 
 Python + NVIDIA Warp 기반의 경량 범용 explicit FEM 솔버입니다.  
-예제 특화 코드가 아니라, 입력 파일(`.rad` / 추후 `.k`)이나 범용 `Model` API로 격자·물성·요소·접촉을 바꿔 실행할 수 있는 읽기 쉬운 구조를 목표로 합니다.
+입력 파일(`.rad`, [제한된 LS-DYNA `.k`](docs/m20.md))이나 범용 `Model` API로 격자·물성·요소·접촉을 바꿔 실행할 수 있습니다.
 
 ## 라이선스 및 출처 (AGPL v3)
 
@@ -126,7 +126,19 @@ $env:MINIEXP_PRECISION="float32"
 1. **M12b** — `/RBODY` 강체 공구의 압입을 검증할 예정입니다.
 2. **M13 → M13.5** — 문제 규모별 CPU·CUDA 성능을 측정한 뒤 AMD Radeon 가속의 타당성을 검증합니다. Radeon 지원 여부는 아직 정해지지 않았습니다.
 3. **[M14](docs/m14.md)–M19** — 중력·압력과 하중 좌표계부터 기존 기능 조합, 요소·재료·파손·조립체 및 실제 입력 덱의 검증 범위를 넓힙니다.
-4. **M20** — 다른 기능의 개발을 마친 뒤 마지막으로 LS-DYNA `.k` 변환과 입력을 구현합니다.
+4. **[M20](docs/m20.md)** — LS-DYNA 쉼표 형식의 일부 카드를 공통 모델로 직접 읽습니다. 검증 범위는 [개발 현황](docs/project_status.md)을 참조하세요.
+
+### LS-DYNA 입력 예시
+
+질량·길이·시간의 단위를 순서대로 명시합니다. [인장 예제](examples/m12_tension/impvel/xpull.k)는 kg, m, s를 사용합니다.
+
+```python
+from miniexp.io.dyna import load_k
+
+model = load_k("examples/m12_tension/impvel/xpull.k", in_units=("kg", "m", "s"))
+```
+
+출력 카드는 mini-explicit의 출력 시점과 대상을 지정합니다. LS-DYNA 바이너리 출력과 상용 솔버의 수치 동등성은 검증 범위 밖입니다.
 
 ### M9 절점-면 접촉
 

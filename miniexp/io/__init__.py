@@ -7,6 +7,7 @@
 
 """Input/output readers and writers for mini-explicit."""
 
+from miniexp.io.dyna import load_k
 from miniexp.io.vtk import EnergyHistory, EnergyRecord, VtkWriter
 
-__all__ = ["EnergyHistory", "EnergyRecord", "VtkWriter"]
+__all__ = ["EnergyHistory", "EnergyRecord", "VtkWriter", "load_k"]
