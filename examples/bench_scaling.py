@@ -32,6 +32,8 @@ def _grid_dims(target_elems: int) -> Tuple[int, int, int]:
 
 
 def _build_box_model(nx: int, ny: int, nz: int, cycles: int) -> Model:
+    if (nx + 1) * (ny + 1) * (nz + 1) - 1 > np.iinfo(np.int32).max:
+        raise ValueError("Box node indices exceed int32 connectivity")
     lx, ly, lz = 0.04, 0.04, 0.04
     xs = np.linspace(0.0, lx, nx + 1)
     ys = np.linspace(0.0, ly, ny + 1)
@@ -39,25 +41,18 @@ def _build_box_model(nx: int, ny: int, nz: int, cycles: int) -> Model:
     gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
     nodes = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
 
-    def idx(i: int, j: int, k: int) -> int:
-        return (i * (ny + 1) + j) * (nz + 1) + k
+    del gx, gy, gz
 
-    conn = np.empty((nx * ny * nz, 8), dtype=np.int32)
-    e = 0
-    for i in range(nx):
-        for j in range(ny):
-            for k in range(nz):
-                conn[e] = [
-                    idx(i, j, k),
-                    idx(i + 1, j, k),
-                    idx(i + 1, j + 1, k),
-                    idx(i, j + 1, k),
-                    idx(i, j, k + 1),
-                    idx(i + 1, j, k + 1),
-                    idx(i + 1, j + 1, k + 1),
-                    idx(i, j + 1, k + 1),
-                ]
-                e += 1
+    # Slice the node grid in HEX8 winding order. C order keeps k fastest
+    # for both nodes and elements without eight flattened index copies.
+    grid = np.arange(len(nodes), dtype=np.int32).reshape(nx + 1, ny + 1, nz + 1)
+    conn = np.stack((
+        grid[:-1, :-1, :-1], grid[1:, :-1, :-1],
+        grid[1:, 1:, :-1], grid[:-1, 1:, :-1],
+        grid[:-1, :-1, 1:], grid[1:, :-1, 1:],
+        grid[1:, 1:, 1:], grid[:-1, 1:, 1:],
+    ), axis=-1).reshape(-1, 8)
+    del grid
 
     m = Model(title=f"bench_{nx}x{ny}x{nz}")
     m.add_nodes(nodes)
